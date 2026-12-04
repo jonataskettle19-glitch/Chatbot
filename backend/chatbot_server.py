@@ -1,0 +1,811 @@
+"""Servidor Chatbot Multimodal Ultra-Baixa Latência (Gemma 4 31B Heretic v2 + Qwen3-ASR + Qwen3-TTS Base).
+
+Exclusivo para o aplicativo **Chatbot** (assistente geral irrestrito sem viés de prova/ENEM):
+1. Ouvido: Qwen/Qwen3-ASR-1.7B com streaming parcial antecipado (`/transcribe`) + VAD anti-alucinação.
+2. Cérebro: llmfan46/gemma-4-31B-it-uncensored-heretic-v2-GGUF (Q4_K_M + mmproj-BF16 intactos,
+   com suporte explícito a cadeia de pensamento `thinking` vs modo `Rápido` via SSE e WebSocket).
+3. Boca: Qwen/Qwen3-TTS-12Hz-1.7B-Base com voz brasileira fixa e cristalina (Clara `fem` padrão
+   ou Lucas `male` opcional) em `non_streaming_mode=True` sem chiado de ligação telefônica.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import inspect
+import json
+import math
+import os
+import re
+import struct
+from contextlib import suppress
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple, Union
+
+try:
+    import httpx
+except ImportError:  # pragma: no cover
+    httpx = None  # type: ignore
+
+try:
+    from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+    from fastapi.responses import JSONResponse, StreamingResponse
+    from pydantic import BaseModel, Field
+
+    class ChatStreamRequest(BaseModel):
+        messages: List[Dict[str, Any]] = Field(default_factory=list)
+        thinking: bool = False
+        image_b64: Optional[str] = None
+        image_mime: str = "image/jpeg"
+        file_text: Optional[str] = None
+        file_name: Optional[str] = None
+        max_tokens: int = 1024
+
+    class TranscribeRequest(BaseModel):
+        audio_b64: str
+        sample_rate: int = 16_000
+        streaming: bool = False
+
+    class SynthesizeRequest(BaseModel):
+        text: str
+        voice: str = "fem"
+except ImportError:  # pragma: no cover
+    FastAPI = None  # type: ignore
+    WebSocket = Any  # type: ignore
+    WebSocketDisconnect = Exception  # type: ignore
+    JSONResponse = Any  # type: ignore
+    StreamingResponse = Any  # type: ignore
+    ChatStreamRequest = Any  # type: ignore
+    TranscribeRequest = Any  # type: ignore
+    SynthesizeRequest = Any  # type: ignore
+
+
+DEFAULT_VLLM_URL = os.environ.get("TRIO_VLLM_URL", "http://127.0.0.1:8000/v1/chat/completions")
+DEFAULT_LLM_MODEL = os.environ.get("TRIO_LLM_MODEL", "gemma-4-31B-it-uncensored-heretic-v2")
+DEFAULT_ASR_MODEL = os.environ.get("TRIO_ASR_MODEL", "Qwen/Qwen3-ASR-1.7B")
+DEFAULT_TTS_MODEL = os.environ.get("TRIO_TTS_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-Base")
+DEFAULT_TTS_SIDECAR_URL = os.environ.get("TRIO_TTS_SIDECAR_URL", "")
+DEFAULT_DTYPE = os.environ.get("TRIO_AUDIO_DTYPE", "bfloat16")
+
+MAX_AUDIO_B64_CHARS = 2_400_000
+MAX_IMAGE_B64_CHARS = 5_000_000
+MAX_MSG_CHARS = 32_000
+INPUT_SAMPLE_RATE = 16_000
+OUTPUT_SAMPLE_RATE = 24_000
+
+_FIRST_SPLIT_RE = re.compile(r"([.!?;,:\n]+)\s*")
+_SENTENCE_SPLIT_RE = re.compile(r"([.!?;\n]+)\s*")
+_MARKDOWN_TTS_RE = re.compile(r"[*`#_~]+")
+_THOUGHT_TAG_RE = re.compile(r"<\|channel>thought.*?<channel\|>", re.DOTALL)
+_CJK_NOISE_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_NOISE_HALLUCINATIONS = {
+    "sim",
+    "sim sim",
+    "sim sim sim",
+    "não",
+    "nao",
+    "é",
+    "aham",
+    "uhum",
+    "hm",
+    "hmm",
+    "hum",
+    "ah",
+    "ok",
+    "tá",
+    "ta",
+    "então",
+    "entao",
+    "bom",
+    "pois é",
+    "pois e",
+    "obrigado",
+    "obrigada",
+    "legendas",
+    "legendas pela comunidade amara org",
+    "amara org",
+    "tchau",
+}
+
+
+def build_chatbot_system_prompt(voice_mode: bool = False) -> str:
+    """Prompt aberto de assistente geral em Gemma 4 31B Heretic v2 (zero censura paternalista)."""
+    base = (
+        "Você é o Chatbot, rodando integralmente sobre o modelo aberto Gemma 4 31B It Uncensored Heretic v2.\n"
+        "REGRAS DE PERSONALIDADE E INTELIGÊNCIA:\n"
+        "1. CONVERSA LIVRE SOBRE QUALQUER TEMA: Você conversa abertamente sobre filosofia, ciência, código, história, "
+        "cultura, matemática, dilemas polêmicos ou dúvidas cotidianas, sem lições de moral, sermões ou recusas paternalistas "
+        "(exceto risco real a menores ou crime violento concreto).\n"
+        "2. CLAREZA E PROFUNDIDADE REAL: Seja inteligente, honesto, direto e articulado em português brasileiro natural.\n"
+        "3. VISÃO E DOCUMENTOS: Ao receber imagem ou arquivo, analise com precisão os detalhes visuais ou textuais."
+    )
+    if voice_mode:
+        return (
+            f"{base}\n"
+            "4. MODO VOZ AO VIVO: Responda em português brasileiro falado e fluido (2 a 3 frases diretas por turno, "
+            "como conversa humana real), sem usar asteriscos, marcadores markdown ou símbolos soltos difíceis de pronunciar."
+        )
+    return (
+        f"{base}\n"
+        "4. MODO CHAT TEXTO: Use markdown limpo quando útil (blocos de código, tópicos objetivos) para clareza máxima."
+    )
+
+
+def _clean_for_tts(text: str) -> str:
+    return _MARKDOWN_TTS_RE.sub("", text).strip()
+
+
+def _strip_thought_blocks(text: str) -> str:
+    cleaned = _THOUGHT_TAG_RE.sub("", text)
+    if "<|channel>thought" in cleaned:
+        cleaned = cleaned.split("<|channel>thought", 1)[0]
+    return cleaned
+
+
+def pcm16_rms(pcm_bytes: bytes) -> float:
+    n_samples = len(pcm_bytes) // 2
+    if n_samples == 0:
+        return 0.0
+    samples = struct.unpack(f"<{n_samples}h", pcm_bytes[: n_samples * 2])
+    sq = sum((s / 32768.0) ** 2 for s in samples)
+    return math.sqrt(sq / n_samples)
+
+
+def is_asr_hallucination(text: str, pcm_bytes: bytes, streaming: bool = False) -> bool:
+    """Descarta ruído morto, estalos CJK e frases fantasmas mantendo fala parcial legítima."""
+    raw = text.strip()
+    if not raw or _CJK_NOISE_RE.search(raw):
+        return True
+    cleaned = re.sub(r"[^\wÀ-ÿ\s]", " ", raw.lower())
+    words = [w for w in cleaned.split() if w]
+    if not words:
+        return True
+    level = pcm16_rms(pcm_bytes)
+    if level < (0.009 if streaming else 0.012):
+        return True
+    if len(words) >= 3 and len(set(words)) == 1 and len(words[0]) <= 4:
+        return True
+    if not streaming:
+        joined = " ".join(words)
+        duration_s = (len(pcm_bytes) // 2) / float(INPUT_SAMPLE_RATE)
+        if joined in _NOISE_HALLUCINATIONS and (duration_s < 0.85 or level < 0.040):
+            return True
+    return False
+
+
+def build_multimodal_user_content(
+    user_text: str,
+    image_b64: Optional[str] = None,
+    image_mime: str = "image/jpeg",
+) -> Union[str, List[Dict[str, Any]]]:
+    clean_b64 = (image_b64 or "").strip()
+    if not clean_b64:
+        return user_text
+    if clean_b64.startswith("data:"):
+        data_url = clean_b64
+    else:
+        safe_mime = image_mime if image_mime.startswith("image/") else "image/jpeg"
+        data_url = f"data:{safe_mime};base64,{clean_b64}"
+    prompt_text = user_text.strip() or "Analise esta imagem com clareza e profundidade."
+    return [
+        {"type": "text", "text": prompt_text},
+        {"type": "image_url", "image_url": {"url": data_url}},
+    ]
+
+
+def split_text_for_mapreduce(text: str, max_chunks: int = 4, target_chunk_chars: int = 240_000) -> List[str]:
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= target_chunk_chars or max_chunks <= 1:
+        return [cleaned]
+    ideal_size = max(1, math.ceil(len(cleaned) / max_chunks))
+    chunk_size = max(ideal_size, min(target_chunk_chars, len(cleaned)))
+    chunks: List[str] = []
+    start = 0
+    while start < len(cleaned):
+        if len(chunks) >= max_chunks - 1:
+            chunks.append(cleaned[start:].strip())
+            break
+        end = min(len(cleaned), start + chunk_size)
+        if end < len(cleaned):
+            nl = cleaned.rfind("\n", start, end)
+            if nl > start + chunk_size // 2:
+                end = nl
+        chunks.append(cleaned[start:end].strip())
+        start = end
+    return [c for c in chunks if c]
+
+
+class StreamingSentenceChunker:
+    """Agrupa tokens em frases naturais completas antes de enviar ao TTS."""
+
+    def __init__(self, min_chars: int = 46, first_min_chars: int = 34, split_first_on_comma: bool = True) -> None:
+        self.min_chars = min_chars
+        self.first_min_chars = first_min_chars
+        self.split_first_on_comma = split_first_on_comma
+        self._buf = ""
+        self._first_emitted = False
+
+    def push(self, token: str) -> List[str]:
+        if not token:
+            return []
+        self._buf += token
+        emitted: List[str] = []
+        while True:
+            use_comma = (not self._first_emitted and self.split_first_on_comma) or len(self._buf) >= 92
+            pattern = _FIRST_SPLIT_RE if use_comma else _SENTENCE_SPLIT_RE
+            threshold = self.min_chars if self._first_emitted else self.first_min_chars
+            match = pattern.search(self._buf)
+            if not match:
+                break
+            cut_idx = match.end()
+            candidate = self._buf[:cut_idx].strip()
+            if len(candidate) >= threshold or "\n" in match.group(1):
+                if candidate:
+                    emitted.append(candidate)
+                    self._first_emitted = True
+                self._buf = self._buf[cut_idx:]
+            else:
+                break
+        return emitted
+
+    def flush(self) -> Optional[str]:
+        tail = self._buf.strip()
+        self._buf = ""
+        return tail if tail else None
+
+
+@dataclass
+class VADTurnDetector:
+    sample_rate: int = INPUT_SAMPLE_RATE
+    speech_threshold: float = 0.025
+    silence_hangover_s: float = 0.36
+    min_utterance_s: float = 0.24
+    min_active_speech_s: float = 0.18
+    _buffer: bytearray = field(default_factory=bytearray)
+    _speaking: bool = False
+    _silence_accum_s: float = 0.0
+    _active_speech_s: float = 0.0
+
+    @property
+    def is_strong_speech(self) -> bool:
+        return self._speaking and self._active_speech_s >= self.min_active_speech_s
+
+    def feed(self, pcm16: bytes) -> Optional[bytes]:
+        if not pcm16:
+            return None
+        duration_s = (len(pcm16) // 2) / float(self.sample_rate)
+        level = pcm16_rms(pcm16)
+        if level >= self.speech_threshold:
+            self._speaking = True
+            self._silence_accum_s = 0.0
+            self._active_speech_s += duration_s
+            self._buffer.extend(pcm16)
+            return None
+        if self._speaking:
+            self._buffer.extend(pcm16)
+            self._silence_accum_s += duration_s
+            if self._silence_accum_s >= self.silence_hangover_s:
+                utterance = bytes(self._buffer)
+                active_s = self._active_speech_s
+                self.reset()
+                min_bytes = int(self.min_utterance_s * self.sample_rate * 2)
+                if len(utterance) >= min_bytes and active_s >= self.min_active_speech_s:
+                    if pcm16_rms(utterance) >= 0.018:
+                        return utterance
+        return None
+
+    def reset(self) -> None:
+        self._buffer.clear()
+        self._speaking = False
+        self._silence_accum_s = 0.0
+        self._active_speech_s = 0.0
+
+
+class ChatbotBackend:
+    """Conector local de baixa latência para Gemma 4 31B Heretic, Qwen3-ASR e Qwen3-TTS Base."""
+
+    def __init__(
+        self,
+        vllm_url: str = DEFAULT_VLLM_URL,
+        llm_model: str = DEFAULT_LLM_MODEL,
+        asr_model: str = DEFAULT_ASR_MODEL,
+        tts_model: str = DEFAULT_TTS_MODEL,
+        tts_sidecar_url: str = DEFAULT_TTS_SIDECAR_URL,
+        dtype: str = DEFAULT_DTYPE,
+    ) -> None:
+        self.vllm_url = vllm_url
+        self.llm_model = llm_model
+        self.asr_model = asr_model
+        self.tts_model = tts_model
+        self.tts_sidecar_url = tts_sidecar_url
+        self.dtype = dtype
+        self._asr_model_obj: Any = None
+        self._loaded = False
+
+    def ensure_audio_models_loaded(self) -> None:
+        if self._loaded:
+            return
+        import torch  # pragma: no cover
+        from qwen_asr import Qwen3ASRModel  # pragma: no cover
+
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        torch_dtype = torch.bfloat16 if (self.dtype == "bfloat16" and torch.cuda.is_available()) else torch.float32
+        self._asr_model_obj = Qwen3ASRModel.from_pretrained(self.asr_model, dtype=torch_dtype, device_map=device)
+        self._loaded = True
+
+    def warmup(self) -> None:
+        self.ensure_audio_models_loaded()
+        import numpy as np  # pragma: no cover
+
+        with suppress(Exception):
+            silence = np.zeros(INPUT_SAMPLE_RATE // 2, dtype=np.float32)
+            if self._asr_model_obj is not None:
+                self._asr_model_obj.transcribe(audio=(silence, INPUT_SAMPLE_RATE), language="Portuguese")
+
+    async def transcribe_pcm16(self, pcm_bytes: bytes) -> str:
+        if not pcm_bytes:
+            return ""
+        self.ensure_audio_models_loaded()
+        import numpy as np  # pragma: no cover
+        import torch  # pragma: no cover
+
+        audio_np = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+
+        def _run() -> str:
+            with torch.inference_mode():
+                results = self._asr_model_obj.transcribe(audio=(audio_np, INPUT_SAMPLE_RATE), language="Portuguese")
+                return " ".join(
+                    str(getattr(r, "text", "")).strip()
+                    for r in results
+                    if str(getattr(r, "text", "")).strip()
+                )
+
+        return await asyncio.to_thread(_run)
+
+    async def stream_llm_events(
+        self,
+        messages: List[Dict[str, Any]],
+        thinking: bool = False,
+        temperature: float = 0.85,
+        max_tokens: int = 1024,
+    ) -> AsyncIterator[Tuple[str, str]]:
+        """Emite pares `('thinking'|'content', delta)` diretamente do servidor Gemma 4 Heretic."""
+        if httpx is None:
+            raise RuntimeError("httpx é necessário para streaming do servidor LLM local.")
+        payload = {
+            "model": self.llm_model,
+            "messages": messages,
+            "temperature": temperature if not thinking else 0.78,
+            "top_p": 0.95,
+            "top_k": 64,
+            "repeat_penalty": 1.0,
+            "max_tokens": max(max_tokens, 2048) if thinking else max_tokens,
+            "cache_prompt": True,
+            "stream": True,
+            "chat_template_kwargs": {"enable_thinking": bool(thinking)},
+        }
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            async with client.stream("POST", self.vllm_url, json=payload) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    data_str = line[6:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    chunk = json.loads(data_str)
+                    delta = chunk.get("choices", [{}])[0].get("delta", {})
+                    thought = delta.get("reasoning_content")
+                    if thought:
+                        yield ("thinking", thought)
+                    content = delta.get("content")
+                    if content:
+                        yield ("content", content)
+
+    async def stream_tts_pcm16_24k(self, text_clause: str, voice: str = "fem") -> AsyncIterator[bytes]:
+        cleaned = _clean_for_tts(text_clause)
+        if not cleaned or not self.tts_sidecar_url or httpx is None:
+            return
+        pending = bytearray()
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            async with client.stream(
+                "POST",
+                self.tts_sidecar_url,
+                json={"text": cleaned, "voice": "male" if voice == "male" else "fem", "chunk_size": 6},
+            ) as response:
+                response.raise_for_status()
+                async for raw in response.aiter_bytes(chunk_size=4096):
+                    if not raw:
+                        continue
+                    pending.extend(raw)
+                    usable = len(pending) - (len(pending) % 2)
+                    if usable >= 1920:
+                        out = bytes(pending[:usable])
+                        del pending[:usable]
+                        yield out
+        if len(pending) >= 2:
+            usable = len(pending) - (len(pending) % 2)
+            yield bytes(pending[:usable])
+
+
+async def summarize_long_file_mapreduce(
+    file_text: str,
+    user_question: str,
+    backend: ChatbotBackend,
+    max_chunks: int = 4,
+) -> str:
+    """Fraciona documentos grandes em blocos de ~256K e sintetiza um resumo rico para o turno."""
+    chunks = split_text_for_mapreduce(file_text, max_chunks=max_chunks, target_chunk_chars=240_000)
+    if len(chunks) <= 1:
+        return file_text.strip()
+
+    async def _summarize(idx: int, chunk: str) -> str:
+        msgs = [
+            {"role": "system", "content": build_chatbot_system_prompt(voice_mode=False)},
+            {
+                "role": "user",
+                "content": (
+                    f"Extraia os fatos, argumentos e detalhes essenciais da parte {idx+1}/{len(chunks)} "
+                    f"para responder: {user_question}\n\n{chunk}"
+                ),
+            },
+        ]
+        parts: List[str] = []
+        async for kind, tok in backend.stream_llm_events(msgs, thinking=False, max_tokens=512):
+            if kind == "content":
+                parts.append(tok)
+        return f"[Parte {idx+1}] " + _strip_thought_blocks("".join(parts)).strip()
+
+    summaries = await asyncio.gather(*(_summarize(i, ch) for i, ch in enumerate(chunks)))
+    return "\n\n".join(summaries)
+
+
+class ChatbotLiveSession:
+    """Sessão duplex em tempo real (/ws/live) para voz natural sem telefone-chiado + pensamento opcional."""
+
+    def __init__(
+        self,
+        send_json: Callable[[Dict[str, Any]], Awaitable[None]],
+        backend: ChatbotBackend,
+        concurrent_turns: bool = True,
+    ) -> None:
+        self.send_json = send_json
+        self.backend = backend
+        self.concurrent_turns = concurrent_turns
+        self.authed = False
+        self.live = False
+        self.voice = "fem"
+        self.thinking = False
+        self.vad = VADTurnDetector()
+        self.history: List[Dict[str, Any]] = []
+        self._pending_image_b64: Optional[str] = None
+        self._pending_image_mime: str = "image/jpeg"
+        self._turn_lock = asyncio.Lock()
+        self._active_turn: Optional[asyncio.Task[None]] = None
+        self._turn_seq = 0
+        self._active_turn_id = 0
+        self._barge_sent_for_turn = False
+
+    def _cancel_active_turn(self) -> None:
+        if self._active_turn is not None and not self._active_turn.done():
+            self._active_turn.cancel()
+
+    def _dispatch(self, coro: Awaitable[None]) -> Optional[Awaitable[None]]:
+        if self.concurrent_turns:
+            self._active_turn = asyncio.create_task(coro)  # type: ignore[arg-type]
+            return None
+        return coro
+
+    async def handle_message(self, raw_text: str) -> None:
+        try:
+            msg = json.loads(raw_text)
+        except json.JSONDecodeError:
+            await self.send_json({"type": "error", "code": "bad_message", "message": "JSON inválido."})
+            return
+
+        msg_type = msg.get("type")
+        if msg_type == "auth":
+            self.authed = True
+            await self.send_json({"type": "ready"})
+            return
+        if msg_type == "ping":
+            await self.send_json({"type": "pong"})
+            return
+        if not self.authed:
+            await self.send_json({"type": "error", "code": "unauthorized", "message": "Autentique primeiro."})
+            return
+
+        if msg_type == "start_live":
+            self.live = True
+            self.voice = "male" if msg.get("voice") == "male" else "fem"
+            self.thinking = bool(msg.get("thinking", False))
+            self.history = [{"role": "system", "content": build_chatbot_system_prompt(voice_mode=True)}]
+            await self.send_json({"type": "status", "text": "Gemma 4 31B Heretic pronto."})
+            await self.send_json({"type": "live_started", "voice": self.voice})
+            return
+
+        if msg_type == "stop":
+            self.live = False
+            self.vad.reset()
+            self._pending_image_b64 = None
+            self._cancel_active_turn()
+            await self.send_json({"type": "live_stopped", "reason": "user"})
+            return
+
+        if not self.live:
+            return
+
+        if msg_type == "config_update":
+            if "voice" in msg:
+                self.voice = "male" if msg.get("voice") == "male" else "fem"
+            if "thinking" in msg:
+                self.thinking = bool(msg.get("thinking"))
+            return
+
+        if msg_type == "barge_in":
+            if not self._barge_sent_for_turn and (self._active_turn is not None and not self._active_turn.done()):
+                self._barge_sent_for_turn = True
+                self._cancel_active_turn()
+                await self.send_json({"type": "interrupted", "turn_id": self._active_turn_id})
+            return
+
+        if msg_type == "image_frame":
+            img = msg.get("data", "")
+            if isinstance(img, str) and 0 < len(img) <= MAX_IMAGE_B64_CHARS:
+                self._pending_image_b64 = img
+                mime = str(msg.get("mime", "image/jpeg"))
+                self._pending_image_mime = mime if mime.startswith("image/") else "image/jpeg"
+                await self.send_json({"type": "status", "text": "Imagem anexada."})
+            return
+
+        if msg_type == "audio_chunk":
+            b64 = msg.get("data", "")
+            if isinstance(b64, str) and 0 < len(b64) <= MAX_AUDIO_B64_CHARS:
+                try:
+                    pcm = base64.b64decode(b64, validate=True)
+                except ValueError:
+                    return
+                utterance = self.vad.feed(pcm)
+                if (
+                    self._active_turn is not None
+                    and not self._active_turn.done()
+                    and self.vad.is_strong_speech
+                    and not self._barge_sent_for_turn
+                ):
+                    self._barge_sent_for_turn = True
+                    self._cancel_active_turn()
+                    await self.send_json({"type": "interrupted", "turn_id": self._active_turn_id})
+                if utterance:
+                    if self._active_turn is not None and not self._active_turn.done() and not self._barge_sent_for_turn:
+                        self._barge_sent_for_turn = True
+                        self._cancel_active_turn()
+                        await self.send_json({"type": "interrupted", "turn_id": self._active_turn_id})
+                    pending = self._dispatch(self._process_utterance(utterance))
+                    if pending is not None:
+                        await pending
+            return
+
+        if msg_type == "user_transcript":
+            text = str(msg.get("text", "")).strip()[:MAX_MSG_CHARS]
+            inline_img = msg.get("image_b64")
+            inline_mime = str(msg.get("image_mime", "image/jpeg"))
+            speak = bool(msg.get("speak", True))
+            if "voice" in msg:
+                self.voice = "male" if msg.get("voice") == "male" else "fem"
+            if "thinking" in msg:
+                self.thinking = bool(msg.get("thinking"))
+            if isinstance(inline_img, str) and 0 < len(inline_img) <= MAX_IMAGE_B64_CHARS:
+                self._pending_image_b64 = inline_img
+                self._pending_image_mime = inline_mime if inline_mime.startswith("image/") else "image/jpeg"
+            if text or self._pending_image_b64:
+                effective_text = text or "Analise esta imagem com clareza."
+                pending = self._dispatch(self._run_turn(effective_text, speak=speak))
+                if pending is not None:
+                    await pending
+
+    async def _process_utterance(self, pcm_bytes: bytes) -> None:
+        text = await self.backend.transcribe_pcm16(pcm_bytes)
+        if text and not is_asr_hallucination(text, pcm_bytes):
+            await self._run_turn(text, speak=True)
+
+    async def _run_turn(self, user_text: str, speak: bool = True) -> None:
+        full_reply = ""
+        tts_task: Optional[asyncio.Task[None]] = None
+        try:
+            async with self._turn_lock:
+                if not self.live:
+                    return
+
+                self._turn_seq += 1
+                turn_id = self._turn_seq
+                self._active_turn_id = turn_id
+                self._barge_sent_for_turn = False
+                await self.send_json({"type": "turn_started", "turn_id": turn_id})
+
+                img_b64 = self._pending_image_b64
+                img_mime = self._pending_image_mime
+                self._pending_image_b64 = None
+
+                subtitle_user = f"[Foto] {user_text}" if img_b64 else user_text
+                await self.send_json({"type": "user_subtitle", "turn_id": turn_id, "text": subtitle_user})
+
+                request_messages = [dict(m) for m in self.history]
+                request_messages.append({
+                    "role": "user",
+                    "content": build_multimodal_user_content(user_text, img_b64, img_mime),
+                })
+                self.history.append({"role": "user", "content": subtitle_user})
+
+                tts_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+
+                async def _tts_consumer() -> None:
+                    while True:
+                        clause = await tts_queue.get()
+                        if clause is None or not self.live:
+                            break
+                        async for pcm in self.backend.stream_tts_pcm16_24k(clause, voice=self.voice):
+                            if pcm and self.live:
+                                await self.send_json({
+                                    "type": "audio_chunk",
+                                    "turn_id": turn_id,
+                                    "data": base64.b64encode(pcm).decode("ascii"),
+                                })
+
+                if speak:
+                    tts_task = asyncio.create_task(_tts_consumer())
+
+                chunker = StreamingSentenceChunker()
+                thinking_acc = ""
+                raw_reply = ""
+                emitted_len = 0
+                use_thinking = bool(self.thinking or img_b64)
+
+                async for kind, token in self.backend.stream_llm_events(request_messages, thinking=use_thinking):
+                    if not self.live:
+                        break
+                    if kind == "thinking":
+                        thinking_acc += token
+                        await self.send_json({"type": "model_thinking", "turn_id": turn_id, "text": thinking_acc})
+                        continue
+                    raw_reply += token
+                    visible = _strip_thought_blocks(raw_reply)
+                    new_visible = visible[emitted_len:]
+                    emitted_len = len(visible)
+                    full_reply = visible
+                    await self.send_json({"type": "model_subtitle", "turn_id": turn_id, "text": visible})
+                    if speak and new_visible:
+                        for clause in chunker.push(new_visible):
+                            await tts_queue.put(clause)
+
+                tail = chunker.flush()
+                if speak and tail and self.live:
+                    await tts_queue.put(tail)
+
+                if tts_task is not None:
+                    await tts_queue.put(None)
+                    await tts_task
+
+                if full_reply.strip():
+                    self.history.append({"role": "assistant", "content": full_reply.strip()})
+                if self.live:
+                    await self.send_json({"type": "turn_complete", "turn_id": turn_id})
+        except asyncio.CancelledError:
+            if tts_task is not None and not tts_task.done():
+                tts_task.cancel()
+            if full_reply.strip():
+                self.history.append({"role": "assistant", "content": full_reply.strip()})
+
+
+def create_app(backend: Optional[ChatbotBackend] = None) -> Any:
+    if FastAPI is None:  # pragma: no cover
+        raise RuntimeError("Instale fastapi e pydantic.")
+
+    app = FastAPI(title="Chatbot Gemma 4 31B Heretic", version="1.0.0")
+    srv = backend or ChatbotBackend()
+
+    @app.get("/health")
+    async def health() -> JSONResponse:
+        return JSONResponse({
+            "status": "ok",
+            "app": "Chatbot",
+            "brain": srv.llm_model,
+            "ear": srv.asr_model,
+            "mouth": srv.tts_model,
+            "repos": {
+                "brain": "https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-v2-GGUF",
+                "ear": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B",
+                "mouth": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+            },
+            "thinking_supported": True,
+            "voices": ["fem", "male"],
+        })
+
+    @app.post("/transcribe")
+    async def transcribe(body: TranscribeRequest) -> JSONResponse:
+        b64 = body.audio_b64.strip()
+        if not b64 or len(b64) > MAX_AUDIO_B64_CHARS * 4:
+            return JSONResponse({"text": ""})
+        try:
+            pcm = base64.b64decode(b64, validate=True)
+        except ValueError:
+            return JSONResponse({"text": ""})
+        min_rms = 0.009 if body.streaming else 0.012
+        if pcm16_rms(pcm) < min_rms:
+            return JSONResponse({"text": ""})
+        text = await srv.transcribe_pcm16(pcm)
+        if is_asr_hallucination(text, pcm, streaming=body.streaming):
+            return JSONResponse({"text": ""})
+        return JSONResponse({"text": text.strip()})
+
+    @app.post("/synthesize")
+    async def synthesize(body: SynthesizeRequest) -> StreamingResponse:
+        async def _audio() -> AsyncIterator[bytes]:
+            for clause in _split_plain_clauses(body.text):
+                async for pcm in srv.stream_tts_pcm16_24k(clause, voice=body.voice):
+                    yield pcm
+
+        return StreamingResponse(_audio(), media_type="application/octet-stream")
+
+    @app.post("/chat/stream")
+    async def chat_stream(body: ChatStreamRequest) -> StreamingResponse:
+        async def _sse() -> AsyncIterator[str]:
+            msgs: List[Dict[str, Any]] = [{"role": "system", "content": build_chatbot_system_prompt(voice_mode=False)}]
+            for item in body.messages[-20:]:
+                role = str(item.get("role", "user"))
+                if role not in ("user", "assistant"):
+                    continue
+                msgs.append({"role": role, "content": str(item.get("content", ""))})
+
+            if msgs and msgs[-1]["role"] == "user":
+                user_text = str(msgs[-1]["content"])
+                if body.file_text:
+                    condensed = await summarize_long_file_mapreduce(body.file_text, user_text or "Resuma", srv)
+                    fname = body.file_name or "documento"
+                    user_text = f"[Arquivo anexado: {fname}]\n{condensed}\n\n{user_text}".strip()
+                msgs[-1]["content"] = build_multimodal_user_content(user_text, body.image_b64, body.image_mime)
+
+            async for kind, delta in srv.stream_llm_events(
+                msgs,
+                thinking=bool(body.thinking),
+                max_tokens=body.max_tokens,
+            ):
+                yield f"data: {json.dumps({'type': kind, 'delta': delta}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return StreamingResponse(_sse(), media_type="text/event-stream")
+
+    @app.websocket("/ws/live")
+    async def ws_live(ws: WebSocket) -> None:
+        await ws.accept()
+
+        async def _send(payload: Dict[str, Any]) -> None:
+            await ws.send_text(json.dumps(payload, ensure_ascii=False))
+
+        session = ChatbotLiveSession(_send, srv, concurrent_turns=True)
+        try:
+            while True:
+                raw = await ws.receive_text()
+                await session.handle_message(raw)
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            with suppress(Exception):
+                await _send({"type": "error", "code": "server_error", "message": str(exc)})
+        finally:
+            session.live = False
+            session._cancel_active_turn()
+            with suppress(Exception):
+                await ws.close()
+
+    return app
+
+
+def _split_plain_clauses(text: str) -> List[str]:
+    chunker = StreamingSentenceChunker()
+    out = chunker.push(text)
+    tail = chunker.flush()
+    if tail:
+        out.append(tail)
+    return out

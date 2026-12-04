@@ -1,0 +1,1009 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:record/record.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+import '../audio/hifi_pcm_player.dart';
+import '../models/chat_models.dart';
+import '../services/chatbot_api.dart';
+import '../theme/chatbot_tokens.dart';
+import '../widgets/chatbot_emblem.dart';
+
+/// Tela de conversa por voz em tempo real (Full-Duplex Hi-Fi Media Audio, sem chiado de ligação).
+class ChatbotLiveScreen extends StatefulWidget {
+  const ChatbotLiveScreen({
+    super.key,
+    required this.settings,
+    required this.onSettingsChanged,
+    this.initialMessages = const <ChatMessage>[],
+    this.onMessagesSynced,
+  });
+
+  final ChatbotSettings settings;
+  final ValueChanged<ChatbotSettings> onSettingsChanged;
+  final List<ChatMessage> initialMessages;
+  final ValueChanged<List<ChatMessage>>? onMessagesSynced;
+
+  @override
+  State<ChatbotLiveScreen> createState() => _ChatbotLiveScreenState();
+}
+
+class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
+    with SingleTickerProviderStateMixin {
+  final AudioRecorder _recorder = AudioRecorder();
+  final ImagePicker _picker = ImagePicker();
+  final TextEditingController _textController = TextEditingController();
+  final ScrollController _transcriptScroll = ScrollController();
+  final HiFiStreamPlayer _player = HiFiStreamPlayer(sampleRate: 24000);
+
+  late ChatbotSettings _settings;
+  late final AnimationController _pulseCtrl;
+  late final List<ChatMessage> _messages;
+
+  WebSocketChannel? _channel;
+  StreamSubscription<dynamic>? _wsSub;
+  StreamSubscription<Uint8List>? _micSub;
+  Timer? _clockTimer;
+  Timer? _pingTimer;
+
+  bool _disposed = false;
+  bool _connected = false;
+  bool _connecting = true;
+  bool _paused = false;
+  bool _aiTurnActive = false;
+  bool _thinkingExpanded = false;
+  bool _hasError = false;
+
+  int _elapsedSeconds = 0;
+  int _activeTurnId = -1;
+  int _lastTurnId = 0;
+  double _voiceLevel = 0.0;
+  String _statusText = 'Acordando Gemma 4 31B...';
+  String _liveThinking = '';
+
+  Uint8List? _pendingImageBytes;
+  String _pendingImageMime = 'image/jpeg';
+
+  // Anel circular de ~180 ms para pré-rolagem de barge-in instantâneo sem captar eco do alto-falante.
+  final List<Uint8List> _bargePreRoll = <Uint8List>[];
+  int _bargePreRollBytes = 0;
+  int _consecutiveBargeSamples = 0;
+  DateTime _lastBargeAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  @override
+  void initState() {
+    super.initState();
+    _settings = widget.settings;
+    _messages = List<ChatMessage>.from(widget.initialMessages);
+    _pulseCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2200),
+    )..repeat(reverse: true);
+    _textController.addListener(() {
+      if (mounted) setState(() {});
+    });
+    unawaited(_bootSession());
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _clockTimer?.cancel();
+    _pingTimer?.cancel();
+    _wsSub?.cancel();
+    _micSub?.cancel();
+    unawaited(_shutdownAudioAndSocket());
+    _pulseCtrl.dispose();
+    _textController.dispose();
+    _transcriptScroll.dispose();
+    super.dispose();
+  }
+
+  Future<void> _shutdownAudioAndSocket() async {
+    try {
+      await _recorder.stop();
+    } catch (_) {}
+    try {
+      await _recorder.dispose();
+    } catch (_) {}
+    try {
+      _channel?.sink.add(jsonEncode(<String, Object?>{'type': 'stop'}));
+      await _channel?.sink.close();
+    } catch (_) {}
+    await _player.dispose();
+  }
+
+  Future<void> _bootSession() async {
+    _clockTimer?.cancel();
+    _pingTimer?.cancel();
+    await _wsSub?.cancel();
+    try {
+      await _channel?.sink.close();
+    } catch (_) {}
+    _channel = null;
+    _player.warmUp();
+    bool hasMic = false;
+    try {
+      hasMic = await _recorder.hasPermission();
+    } catch (_) {
+      hasMic = false;
+    }
+    if (_disposed || !mounted) return;
+    if (!hasMic) {
+      setState(() {
+        _connecting = false;
+        _hasError = true;
+        _statusText = 'Permita o acesso ao microfone nas configurações do Android.';
+      });
+      return;
+    }
+
+    setState(() {
+      _connecting = true;
+      _hasError = false;
+      _statusText = 'Conectando ao servidor GPU...';
+    });
+
+    final bool awake = await ChatbotApiClient.wakeServer(
+      _settings.serverUrl,
+      shouldContinue: () => !_disposed && mounted,
+      onStatus: (String s) {
+        if (mounted) {
+          setState(() => _statusText = s);
+        }
+      },
+    );
+    if (_disposed || !mounted) return;
+    if (!awake) {
+      setState(() {
+        _connecting = false;
+        _hasError = true;
+        _statusText = 'GPU indisponível no momento. Toque em Reconectar.';
+      });
+      return;
+    }
+
+    final Uri wsUri = ChatbotApiClient.buildEndpointUri(_settings.serverUrl, websocket: true);
+    try {
+      final WebSocketChannel ch = WebSocketChannel.connect(wsUri);
+      _channel = ch;
+      _wsSub = ch.stream.listen(
+        _onServerMessage,
+        onError: (_) => _handleDisconnect('Conexão de áudio interrompida.'),
+        onDone: () => _handleDisconnect('Sessão de voz encerrada.'),
+      );
+      ch.sink.add(jsonEncode(<String, Object?>{'type': 'auth'}));
+      _pingTimer?.cancel();
+      _pingTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+        if (_connected) {
+          _sendJson(<String, Object?>{'type': 'ping'});
+        }
+      });
+    } catch (_) {
+      _handleDisconnect('Falha ao abrir WebSocket de áudio.');
+    }
+  }
+
+  void _sendJson(Map<String, Object?> payload) {
+    try {
+      _channel?.sink.add(jsonEncode(payload));
+    } catch (_) {}
+  }
+
+  void _handleDisconnect(String reason) {
+    if (_disposed || !mounted) return;
+    _clockTimer?.cancel();
+    _pingTimer?.cancel();
+    setState(() {
+      _connected = false;
+      _connecting = false;
+      _aiTurnActive = false;
+      _hasError = true;
+      _statusText = reason;
+    });
+  }
+
+  Future<void> _startMicCapture() async {
+    await _micSub?.cancel();
+    try {
+      if (await _recorder.isRecording()) {
+        await _recorder.stop();
+      }
+      final Stream<Uint8List> micStream = await _recorder.startStream(
+        const RecordConfig(
+          encoder: AudioEncoder.pcm16bits,
+          sampleRate: 16000,
+          numChannels: 1,
+          autoGain: true,
+          echoCancel: true,
+          noiseSuppress: true,
+          androidConfig: AndroidRecordConfig(
+            audioSource: AndroidAudioSource.voiceRecognition,
+            audioManagerMode: AudioManagerMode.modeNormal,
+          ),
+        ),
+      );
+      _micSub = micStream.listen(_onMicChunk);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _statusText = 'Não foi possível iniciar o microfone.');
+      }
+    }
+  }
+
+  void _pushPreRoll(Uint8List chunk) {
+    _bargePreRoll.add(chunk);
+    _bargePreRollBytes += chunk.length;
+    while (_bargePreRollBytes > 6400 && _bargePreRoll.isNotEmpty) {
+      _bargePreRollBytes -= _bargePreRoll.removeAt(0).length;
+    }
+  }
+
+  void _onMicChunk(Uint8List chunk) {
+    if (_disposed || !_connected || _paused || chunk.isEmpty) return;
+
+    final PcmChunkStats stats = measurePcmChunk(chunk);
+    final double uiLevel = (stats.rms * 4.8).clamp(0.0, 1.0);
+    if (mounted && (uiLevel - _voiceLevel).abs() > 0.06) {
+      setState(() => _voiceLevel = uiLevel);
+    }
+
+    final bool aiBusy = _player.isSpeaking || _aiTurnActive;
+    if (!aiBusy) {
+      _consecutiveBargeSamples = 0;
+      _bargePreRoll.clear();
+      _bargePreRollBytes = 0;
+      _sendJson(<String, Object?>{
+        'type': 'audio_chunk',
+        'data': base64Encode(chunk),
+      });
+      return;
+    }
+
+    // Durante fala da IA: guarda pré-rolagem e interrompe em <60ms quando detectar voz humana real.
+    _pushPreRoll(chunk);
+    if (isVoiceBargeInChunk(stats)) {
+      _consecutiveBargeSamples += stats.samples;
+    } else {
+      _consecutiveBargeSamples = 0;
+    }
+
+    final DateTime now = DateTime.now();
+    final bool postBargeWindow = now.difference(_lastBargeAt) < const Duration(milliseconds: 350);
+    if (_consecutiveBargeSamples >= 960 && !postBargeWindow) {
+      _lastBargeAt = now;
+      _consecutiveBargeSamples = 0;
+      _activeTurnId = -1;
+      _aiTurnActive = false;
+      _player.flushImmediate();
+      _sendJson(<String, Object?>{'type': 'barge_in', 'turn_id': _lastTurnId});
+      for (final Uint8List pre in _bargePreRoll) {
+        _sendJson(<String, Object?>{'type': 'audio_chunk', 'data': base64Encode(pre)});
+      }
+      _bargePreRoll.clear();
+      _bargePreRollBytes = 0;
+      if (mounted) {
+        setState(() => _statusText = 'Ouvindo você...');
+      }
+      return;
+    }
+
+    if (postBargeWindow) {
+      _sendJson(<String, Object?>{'type': 'audio_chunk', 'data': base64Encode(chunk)});
+    }
+  }
+
+  void _onServerMessage(dynamic raw) {
+    if (_disposed || !mounted || raw is! String) return;
+    Map<String, dynamic> msg;
+    try {
+      msg = jsonDecode(raw) as Map<String, dynamic>;
+    } catch (_) {
+      return;
+    }
+
+    final String type = '${msg['type'] ?? ''}';
+    final int turnId = (msg['turn_id'] as num?)?.toInt() ?? 0;
+
+    switch (type) {
+      case 'ready':
+        _sendJson(<String, Object?>{
+          'type': 'start_live',
+          'voice': _settings.voice,
+          'thinking': _settings.mode == ChatMode.thinking,
+        });
+        break;
+
+      case 'live_started':
+        setState(() {
+          _connected = true;
+          _connecting = false;
+          _hasError = false;
+          _statusText = _paused ? 'Microfone pausado' : 'Ouvindo você';
+        });
+        _clockTimer?.cancel();
+        _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+          if (mounted && _connected && !_paused) {
+            setState(() => _elapsedSeconds++);
+          }
+        });
+        unawaited(_startMicCapture());
+        break;
+
+      case 'status':
+        final String s = '${msg['text'] ?? ''}';
+        if (s.isNotEmpty) {
+          setState(() => _statusText = s);
+        }
+        break;
+
+      case 'turn_started':
+        _lastTurnId = turnId;
+        _activeTurnId = turnId;
+        setState(() {
+          _aiTurnActive = true;
+          _liveThinking = '';
+          _statusText = _settings.mode == ChatMode.thinking ? 'Pensando...' : 'Processando...';
+        });
+        break;
+
+      case 'user_subtitle':
+        final String uText = '${msg['text'] ?? ''}'.trim();
+        if (uText.isNotEmpty) {
+          setState(() {
+            _messages.add(
+              ChatMessage(
+                id: 'live-u-$turnId-${DateTime.now().microsecondsSinceEpoch}',
+                isUser: true,
+                text: uText,
+              ),
+            );
+            _messages.add(
+              ChatMessage(
+                id: 'live-a-$turnId',
+                isUser: false,
+                text: '',
+                isStreaming: true,
+              ),
+            );
+          });
+          widget.onMessagesSynced?.call(List<ChatMessage>.from(_messages));
+          _scrollToBottom();
+        }
+        break;
+
+      case 'model_thinking':
+        if (turnId != _activeTurnId) return;
+        final String tDelta = '${msg['text'] ?? ''}';
+        if (tDelta.isNotEmpty) {
+          setState(() {
+            _liveThinking += tDelta;
+            final ChatMessage? target = _findAssistantTurn(turnId);
+            if (target != null) {
+              target.thinking = _liveThinking;
+            }
+          });
+        }
+        break;
+
+      case 'model_subtitle':
+        if (turnId != _activeTurnId) return;
+        final String sub = '${msg['text'] ?? ''}';
+        setState(() {
+          final ChatMessage? target = _findAssistantTurn(turnId);
+          if (target != null) {
+            target.text = sub;
+          }
+          _statusText = 'Respondendo...';
+        });
+        _scrollToBottom();
+        break;
+
+      case 'audio_chunk':
+        if (turnId != _activeTurnId) return;
+        final String b64 = '${msg['data'] ?? ''}';
+        if (b64.isEmpty) return;
+        final Uint8List pcm = base64Decode(b64);
+        _player.add(pcm);
+        if (mounted && _statusText != 'Falando...') {
+          setState(() => _statusText = 'Falando...');
+        }
+        break;
+
+      case 'interrupted':
+        _activeTurnId = -1;
+        _aiTurnActive = false;
+        _player.flushImmediate();
+        setState(() {
+          final ChatMessage? target = _findAssistantTurn(turnId);
+          if (target != null) {
+            target.isStreaming = false;
+          }
+          _statusText = 'Ouvindo você';
+        });
+        widget.onMessagesSynced?.call(List<ChatMessage>.from(_messages));
+        break;
+
+      case 'turn_complete':
+        if (turnId == _activeTurnId) {
+          _player.endTurn();
+        }
+        setState(() {
+          _aiTurnActive = false;
+          final ChatMessage? target = _findAssistantTurn(turnId);
+          if (target != null) {
+            target.isStreaming = false;
+          }
+          _statusText = _paused ? 'Microfone pausado' : 'Ouvindo você';
+        });
+        widget.onMessagesSynced?.call(List<ChatMessage>.from(_messages));
+        break;
+
+      case 'error':
+        setState(() {
+          _aiTurnActive = false;
+          _statusText = '${msg['message'] ?? 'Erro no servidor.'}';
+        });
+        break;
+    }
+  }
+
+  ChatMessage? _findAssistantTurn(int turnId) {
+    final String expectedId = 'live-a-$turnId';
+    for (int i = _messages.length - 1; i >= 0; i--) {
+      if (_messages[i].id == expectedId) return _messages[i];
+    }
+    return null;
+  }
+
+  void _scrollToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_transcriptScroll.hasClients) {
+        _transcriptScroll.animateTo(
+          _transcriptScroll.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  void _selectFixedVoice(String newVoice) {
+    if (_settings.voice == newVoice) return;
+    final ChatbotSettings updated = _settings.copyWith(voice: newVoice);
+    setState(() => _settings = updated);
+    widget.onSettingsChanged(updated);
+    unawaited(updated.save());
+    if (_connected) {
+      _sendJson(<String, Object?>{'type': 'config_update', 'voice': newVoice});
+    }
+  }
+
+  void _toggleThinkingMode() {
+    final ChatMode nextMode =
+        _settings.mode == ChatMode.thinking ? ChatMode.fast : ChatMode.thinking;
+    final ChatbotSettings updated = _settings.copyWith(mode: nextMode);
+    setState(() => _settings = updated);
+    widget.onSettingsChanged(updated);
+    unawaited(updated.save());
+    if (_connected) {
+      _sendJson(<String, Object?>{
+        'type': 'config_update',
+        'thinking': nextMode == ChatMode.thinking,
+      });
+    }
+  }
+
+  Future<void> _pickImage(ImageSource source) async {
+    try {
+      final XFile? file = await _picker.pickImage(
+        source: source,
+        maxWidth: 1600,
+        imageQuality: 84,
+      );
+      if (file == null || !mounted) return;
+      final Uint8List bytes = await file.readAsBytes();
+      final String lower = file.name.toLowerCase();
+      setState(() {
+        _pendingImageBytes = bytes;
+        _pendingImageMime = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
+      });
+    } catch (_) {}
+  }
+
+  void _sendInlineMessage() {
+    final String text = _textController.text.trim();
+    if (!_connected || (text.isEmpty && _pendingImageBytes == null)) return;
+    _activeTurnId = -1;
+    _player.flushImmediate();
+    _sendJson(<String, Object?>{'type': 'barge_in', 'turn_id': _lastTurnId});
+    _sendJson(<String, Object?>{
+      'type': 'user_transcript',
+      'text': text.isNotEmpty ? text : 'O que você vê nesta imagem?',
+      if (_pendingImageBytes != null) 'image_b64': base64Encode(_pendingImageBytes!),
+      if (_pendingImageBytes != null) 'image_mime': _pendingImageMime,
+      'speak': true,
+      'voice': _settings.voice,
+      'thinking': _settings.mode == ChatMode.thinking,
+    });
+    setState(() {
+      _textController.clear();
+      _pendingImageBytes = null;
+    });
+  }
+
+  void _openAttachmentSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: ChatbotColors.surfaceElevated,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (BuildContext ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            ListTile(
+              leading: const Icon(Icons.photo_camera_outlined, color: ChatbotColors.label),
+              title: const Text('Câmera', style: ChatbotType.subhead),
+              onTap: () {
+                Navigator.pop(ctx);
+                unawaited(_pickImage(ImageSource.camera));
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_outlined, color: ChatbotColors.label),
+              title: const Text('Galeria', style: ChatbotType.subhead),
+              onTap: () {
+                Navigator.pop(ctx);
+                unawaited(_pickImage(ImageSource.gallery));
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _formatClock(int sec) {
+    final String m = (sec ~/ 60).toString().padLeft(2, '0');
+    final String s = (sec % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool isThinking = _settings.mode == ChatMode.thinking;
+    final bool isClara = _settings.voice != 'male';
+
+    return Scaffold(
+      backgroundColor: ChatbotColors.background,
+      body: SafeArea(
+        child: Column(
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+              child: Row(
+                children: <Widget>[
+                  SizedBox(
+                    width: kMinTouchTarget,
+                    height: kMinTouchTarget,
+                    child: IconButton(
+                      tooltip: 'Voltar ao chat',
+                      onPressed: () => Navigator.of(context).pop(_messages),
+                      icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 18),
+                      color: ChatbotColors.label,
+                    ),
+                  ),
+                  Expanded(
+                    child: Column(
+                      children: <Widget>[
+                        const Text('Modo Voz ao Vivo', style: ChatbotType.title),
+                        const SizedBox(height: 2),
+                        Text(
+                          _statusText,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ChatbotType.caption.copyWith(
+                            color: _hasError
+                                ? ChatbotColors.danger
+                                : (_connected ? ChatbotColors.activeGreen : ChatbotColors.secondary),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: ChatbotColors.surfaceElevated,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: ChatbotColors.hairline),
+                    ),
+                    child: Text(
+                      _formatClock(_elapsedSeconds),
+                      style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            // Controles explícitos: Voz fixa travada (nunca alterna sozinha) + Modo Pensar
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: <Widget>[
+                    _VoiceChip(
+                      label: 'Voz Clara (Fixa)',
+                      selected: isClara,
+                      onTap: () => _selectFixedVoice('fem'),
+                    ),
+                    const SizedBox(width: 8),
+                    _VoiceChip(
+                      label: 'Voz Lucas (Fixa)',
+                      selected: !isClara,
+                      onTap: () => _selectFixedVoice('male'),
+                    ),
+                    const SizedBox(width: 8),
+                    _VoiceChip(
+                      label: isThinking ? 'Pensar Ativo' : 'Rápido',
+                      icon: isThinking ? Icons.psychology_outlined : Icons.bolt_rounded,
+                      selected: isThinking,
+                      accentColor: ChatbotColors.thinkingAccent,
+                      onTap: _toggleThinkingMode,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            // Orbe Reativo OLED Hi-Fi
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: AnimatedBuilder(
+                animation: _pulseCtrl,
+                builder: (BuildContext context, _) {
+                  final double scale = 1.0 +
+                      (_pulseCtrl.value * 0.04) +
+                      (_voiceLevel * 0.14) +
+                      (_aiTurnActive ? 0.05 : 0.0);
+                  final Color ringColor = _aiTurnActive
+                      ? ChatbotColors.label
+                      : (_connected ? ChatbotColors.thinkingAccent : ChatbotColors.tertiary);
+                  return Transform.scale(
+                    scale: scale,
+                    child: Container(
+                      width: 118,
+                      height: 118,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: ChatbotColors.surface,
+                        border: Border.all(color: ringColor.withAlpha(185), width: 2.5),
+                        boxShadow: <BoxShadow>[
+                          BoxShadow(
+                            color: ringColor.withAlpha(45),
+                            blurRadius: 34,
+                            spreadRadius: 4,
+                          ),
+                        ],
+                      ),
+                      alignment: Alignment.center,
+                      child: ChatbotEmblem(size: 56, color: ringColor),
+                    ),
+                  );
+                },
+              ),
+            ),
+
+            // Transcrição ao vivo + Cadeia de pensamento
+            Expanded(
+              child: Container(
+                margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: ChatbotColors.surface,
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: ChatbotColors.hairline),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    if (_liveThinking.isNotEmpty) ...<Widget>[
+                      InkWell(
+                        onTap: () => setState(() => _thinkingExpanded = !_thinkingExpanded),
+                        borderRadius: BorderRadius.circular(10),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child: Row(
+                            children: <Widget>[
+                              const Icon(
+                                Icons.psychology_outlined,
+                                size: 16,
+                                color: ChatbotColors.thinkingAccent,
+                              ),
+                              const SizedBox(width: 6),
+                              const Expanded(
+                                child: Text(
+                                  'Cadeia de pensamento (Gemma 4)',
+                                  style: ChatbotType.caption,
+                                ),
+                              ),
+                              Icon(
+                                _thinkingExpanded ? Icons.expand_less : Icons.expand_more,
+                                size: 18,
+                                color: ChatbotColors.secondary,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (_thinkingExpanded)
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 110),
+                          child: SingleChildScrollView(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Text(
+                              _liveThinking,
+                              style: ChatbotType.caption.copyWith(fontStyle: FontStyle.italic),
+                            ),
+                          ),
+                        ),
+                      const Divider(color: ChatbotColors.hairline, height: 12),
+                    ],
+                    Expanded(
+                      child: _messages.isEmpty
+                          ? Center(
+                              child: Text(
+                                _connecting
+                                    ? 'Preparando áudio Hi-Fi sem ruído de chamada...'
+                                    : 'Pode falar naturalmente. Se você interromper no meio, eu paro na hora.',
+                                textAlign: TextAlign.center,
+                                style: ChatbotType.caption,
+                              ),
+                            )
+                          : ListView.builder(
+                              controller: _transcriptScroll,
+                              itemCount: _messages.length,
+                              itemBuilder: (BuildContext ctx, int idx) {
+                                final ChatMessage m = _messages[idx];
+                                return Padding(
+                                  padding: const EdgeInsets.only(bottom: 10),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: <Widget>[
+                                      Text(
+                                        m.isUser ? 'Você' : 'Chatbot',
+                                        style: ChatbotType.caption.copyWith(
+                                          color: m.isUser
+                                              ? ChatbotColors.thinkingAccent
+                                              : ChatbotColors.label,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        m.text.isEmpty ? '...' : m.text,
+                                        style: ChatbotType.subhead.copyWith(
+                                          color: ChatbotColors.body,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            if (_pendingImageBytes != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                child: Row(
+                  children: <Widget>[
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: Image.memory(
+                        _pendingImageBytes!,
+                        width: 48,
+                        height: 48,
+                        fit: BoxFit.cover,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    const Expanded(
+                      child: Text('Foto pronta para enviar na voz ao vivo', style: ChatbotType.caption),
+                    ),
+                    IconButton(
+                      onPressed: () => setState(() => _pendingImageBytes = null),
+                      icon: const Icon(Icons.close_rounded, color: ChatbotColors.secondary),
+                    ),
+                  ],
+                ),
+              ),
+
+            // Barra inferior: Enviar foto/texto + Pausar/Reconectar + Encerrar
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+              child: Column(
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      SizedBox(
+                        width: kMinTouchTarget,
+                        height: kMinTouchTarget,
+                        child: IconButton(
+                          onPressed: _openAttachmentSheet,
+                          style: IconButton.styleFrom(
+                            backgroundColor: ChatbotColors.surfaceElevated,
+                          ),
+                          icon: const Icon(Icons.add_photo_alternate_outlined, size: 20),
+                          color: ChatbotColors.label,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: _textController,
+                          style: ChatbotType.subhead,
+                          textInputAction: TextInputAction.send,
+                          onSubmitted: (_) => _sendInlineMessage(),
+                          decoration: InputDecoration(
+                            hintText: 'Enviar mensagem na voz ao vivo...',
+                            hintStyle: ChatbotType.caption,
+                            filled: true,
+                            fillColor: ChatbotColors.surfaceElevated,
+                            isDense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 12,
+                            ),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(22),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: kMinTouchTarget,
+                        height: kMinTouchTarget,
+                        child: IconButton(
+                          onPressed: _sendInlineMessage,
+                          style: IconButton.styleFrom(
+                            backgroundColor: ChatbotColors.pillWhite,
+                          ),
+                          icon: const Icon(Icons.arrow_upward_rounded, color: ChatbotColors.pillInk),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: SizedBox(
+                          height: 46,
+                          child: OutlinedButton.icon(
+                            onPressed: _hasError
+                                ? () => unawaited(_bootSession())
+                                : () {
+                                    setState(() {
+                                      _paused = !_paused;
+                                      _statusText =
+                                          _paused ? 'Microfone pausado' : 'Ouvindo você';
+                                    });
+                                  },
+                            style: OutlinedButton.styleFrom(
+                              backgroundColor: ChatbotColors.surfaceElevated,
+                              side: const BorderSide(color: ChatbotColors.hairline),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(23),
+                              ),
+                            ),
+                            icon: Icon(
+                              _hasError
+                                  ? Icons.refresh_rounded
+                                  : (_paused ? Icons.mic_rounded : Icons.pause_rounded),
+                              color: ChatbotColors.label,
+                              size: 18,
+                            ),
+                            label: Text(
+                              _hasError
+                                  ? 'Reconectar'
+                                  : (_paused ? 'Retomar microfone' : 'Pausar microfone'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ChatbotType.subhead,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      SizedBox(
+                        height: 46,
+                        child: FilledButton.icon(
+                          onPressed: () => Navigator.of(context).pop(_messages),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: ChatbotColors.danger.withAlpha(42),
+                            foregroundColor: ChatbotColors.danger,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(23),
+                            ),
+                          ),
+                          icon: const Icon(Icons.call_end_rounded, size: 18),
+                          label: const Text('Encerrar'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _VoiceChip extends StatelessWidget {
+  const _VoiceChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    this.icon,
+    this.accentColor = ChatbotColors.label,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+  final IconData? icon;
+  final Color accentColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 36),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        decoration: BoxDecoration(
+          color: selected ? accentColor.withAlpha(28) : ChatbotColors.surfaceElevated,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: selected ? accentColor : ChatbotColors.hairline,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            if (icon != null) ...<Widget>[
+              Icon(icon, size: 15, color: selected ? accentColor : ChatbotColors.secondary),
+              const SizedBox(width: 5),
+            ],
+            Text(
+              label,
+              style: ChatbotType.caption.copyWith(
+                color: selected ? ChatbotColors.label : ChatbotColors.secondary,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
