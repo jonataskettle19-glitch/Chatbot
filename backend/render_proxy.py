@@ -214,8 +214,9 @@ def create_render_app(
     async def proxy_chat_stream(request: Request, background_tasks: BackgroundTasks) -> Any:
         target_base = await ctrl.ensure_tunnel_url()
         if not target_base:
+            status_info = await ctrl.check_status()
             return JSONResponse(
-                {"detail": "GPU Kaggle desligada ou aguardando túnel Cloudflare. Toque em 'Ligar GPU'."},
+                {"detail": status_info.get("reason") or "GPU Kaggle desligada ou aguardando túnel Cloudflare. Toque em 'Ligar GPU'."},
                 status_code=503,
             )
         body = await request.json()
@@ -226,20 +227,27 @@ def create_render_app(
         think_acc: list[str] = []
 
         async def _relay_sse() -> AsyncIterator[bytes]:
-            async with httpx.AsyncClient(timeout=240.0) as client:
-                async with client.stream("POST", f"{target_base}/chat/stream", json=body) as resp:
-                    resp.raise_for_status()
-                    async for line in resp.aiter_lines():
-                        if not line:
-                            continue
-                        if line.startswith("data: "):
-                            with suppress(Exception):
-                                ev = json.loads(line[6:])
-                                if ev.get("type") == "thinking":
-                                    think_acc.append(ev.get("delta", ""))
-                                elif ev.get("type") == "content":
-                                    reply_acc.append(ev.get("delta", ""))
-                        yield (line + "\n\n").encode("utf-8")
+            try:
+                async with httpx.AsyncClient(timeout=240.0) as client:
+                    async with client.stream("POST", f"{target_base}/chat/stream", json=body) as resp:
+                        resp.raise_for_status()
+                        async for line in resp.aiter_lines():
+                            if not line:
+                                continue
+                            if line.startswith("data: "):
+                                with suppress(Exception):
+                                    ev = json.loads(line[6:])
+                                    if ev.get("type") == "thinking":
+                                        think_acc.append(ev.get("delta", ""))
+                                    elif ev.get("type") == "content":
+                                        reply_acc.append(ev.get("delta", ""))
+                            yield (line + "\n\n").encode("utf-8")
+            except httpx.TimeoutException:
+                err = "Tempo esgotado no túnel Kaggle. Motivo: a resposta ou o carregamento da GPU demorou além do limite."
+                yield f"data: {json.dumps({'type': 'error', 'delta': err}, ensure_ascii=False)}\n\n".encode("utf-8")
+            except Exception as exc:
+                err = f"O proxy no Render perdeu contato com o Kaggle ({target_base}). Motivo: túnel expirado ou GPU desligada ({exc})."
+                yield f"data: {json.dumps({'type': 'error', 'delta': err}, ensure_ascii=False)}\n\n".encode("utf-8")
 
         async def _persist() -> None:
             if not db.configured:

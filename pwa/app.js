@@ -502,7 +502,14 @@ async function sendTextMessage(overrideText = null) {
         thinking: state.mode === 'thinking',
       }),
     });
-    if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
+    if (!resp.ok || !resp.body) {
+      let detail = '';
+      try {
+        const errJson = await resp.json();
+        detail = errJson.detail || errJson.reason || errJson.error || '';
+      } catch {}
+      throw new Error(detail || `HTTP ${resp.status} no servidor proxy`);
+    }
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -521,12 +528,14 @@ async function sendTextMessage(overrideText = null) {
         } else if (ev.type === 'content') {
           assistant.replyDiv.textContent += ev.delta || '';
           els.chatStream.scrollTop = els.chatStream.scrollHeight;
+        } else if (ev.type === 'error') {
+          throw new Error(ev.delta || 'Erro retornado pelo servidor Kaggle.');
         }
       }
     }
   } catch (err) {
     if (err?.name !== 'AbortError') {
-      assistant.replyDiv.textContent = `Falha ao conectar na GPU Kaggle (${err.message}).`;
+      assistant.replyDiv.textContent = `Não foi possível responder. Motivo: ${err.message}`;
     }
   } finally {
     state.textAbort = null;
@@ -549,7 +558,10 @@ async function refreshGpuStatus() {
     els.gpuDot.className = `dot ${state.gpuOnline ? 'on' : 'off'}`;
     els.gpuPillText.textContent = state.gpuOnline
       ? `GPU KAGGLE: ATIVA • ${fmtClock(state.gpuUptimeSec)}`
-      : 'GPU KAGGLE: DESLIGADA';
+      : (d.kaggle_session_state === 'QUEUED'
+          ? 'GPU KAGGLE: NA FILA (QUEUED)'
+          : (d.kaggle_session_state === 'RUNNING' ? 'GPU KAGGLE: INICIANDO...' : 'GPU KAGGLE: DESLIGADA'));
+    els.gpuPill.title = d.reason || '';
     els.powerBtn.className = `power-btn ${state.gpuOnline ? 'on' : 'off'}`;
     els.powerBtn.textContent = state.gpuOnline ? 'Desligar GPU' : 'Ligar GPU';
     if (d.kaggle_llm_url && !els.cfgUrl.value) els.cfgUrl.value = d.kaggle_llm_url;
@@ -663,10 +675,19 @@ els.powerBtn.onclick = async () => {
     stopHandsFreeLoop();
     await refreshGpuStatus();
   } else {
-    const r = await fetch('/gpu/start', { method: 'POST' });
-    const d = await r.json();
-    if (!d.ok) els.gpuModal.classList.remove('hidden');
-    else setTimeout(refreshGpuStatus, 2500);
+    try {
+      const r = await fetch('/gpu/start', { method: 'POST' });
+      const d = await r.json();
+      if (!d.ok) {
+        appendBubble('assistant', `Não foi possível ligar a GPU Kaggle. Motivo: ${d.detail || 'verifique KAGGLE_KEY ou URL do túnel.'}`);
+        els.gpuModal.classList.remove('hidden');
+      } else {
+        els.gpuPillText.textContent = 'GPU KAGGLE: INICIANDO...';
+        setTimeout(refreshGpuStatus, 2500);
+      }
+    } catch (err) {
+      appendBubble('assistant', `Falha ao chamar /gpu/start no Render. Motivo: ${err.message}`);
+    }
   }
 };
 

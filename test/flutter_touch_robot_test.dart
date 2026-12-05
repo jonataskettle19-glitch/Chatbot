@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:chatbot/models/chat_models.dart';
 import 'package:chatbot/screens/chatbot_home_screen.dart';
+import 'package:chatbot/services/chatbot_api.dart';
 import 'package:chatbot/theme/chatbot_tokens.dart';
 
 void _mockNativeAudioChannels() {
@@ -39,23 +40,36 @@ void main() {
   });
 
   group('Zero Localhost + Nuvem em Primeiro Lugar', () {
-    test('ChatbotSettings descarta localhost/127.0.0.1 e modal.run legados das prefs', () async {
+    test('ChatbotSettings descarta localhost/127.0.0.1 e usa URL Render padrão + mensagens PT-BR', () async {
+      expect(kDefaultChatbotUrl, 'https://chatbot-008g.onrender.com');
       SharedPreferences.setMockInitialValues(<String, Object>{
         'chatbot_server_url': 'http://localhost:8080',
         'chatbot_voice': 'male',
         'chatbot_mode': 'thinking',
       });
       final ChatbotSettings loaded = await ChatbotSettings.load();
-      expect(loaded.serverUrl, isEmpty);
+      expect(loaded.serverUrl, kDefaultChatbotUrl);
       expect(loaded.serverUrl.contains('localhost'), isFalse);
       expect(loaded.voice, 'male');
       expect(loaded.mode, ChatMode.thinking);
 
+      expect(
+        ChatbotApiClient.explainHttpStatus(503, '{"detail":"GPU Kaggle na fila (QUEUED)."}'),
+        contains('QUEUED'),
+      );
+      expect(
+        ChatbotApiClient.explainError(
+          const SocketException('Failed host lookup'),
+          serverUrl: 'https://chatbot-008g.onrender.com',
+        ),
+        contains('Motivo:'),
+      );
+
       SharedPreferences.setMockInitialValues(<String, Object>{
-        'chatbot_server_url': 'https://chatbot-kaggle-proxy.onrender.com',
+        'chatbot_server_url': 'https://meu-vps-custom.com',
       });
       final ChatbotSettings cloud = await ChatbotSettings.load();
-      expect(cloud.serverUrl, 'https://chatbot-kaggle-proxy.onrender.com');
+      expect(cloud.serverUrl, 'https://meu-vps-custom.com');
     });
 
     testWidgets('Sem URL na nuvem, tocar Ligar GPU ou enviar prompt abre diálogo sem tentar localhost',
@@ -64,7 +78,7 @@ void main() {
         MaterialApp(
           theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
           home: const ChatbotHomeScreen(
-            initialSettings: ChatbotSettings.defaults,
+            initialSettings: ChatbotSettings(serverUrl: '', voice: 'fem', mode: ChatMode.fast),
             initialHistory: <ChatConversation>[],
             autoWarmOnStart: false,
           ),
@@ -181,7 +195,7 @@ void main() {
         MaterialApp(
           theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
           home: const ChatbotHomeScreen(
-            initialSettings: ChatbotSettings.defaults,
+            initialSettings: ChatbotSettings(serverUrl: '', voice: 'fem', mode: ChatMode.fast),
             initialHistory: <ChatConversation>[],
             autoWarmOnStart: false,
           ),

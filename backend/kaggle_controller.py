@@ -165,6 +165,29 @@ class KaggleGpuController:
         discovered = await self.discover_tunnel_from_kaggle()
         return discovered or ""
 
+    async def get_kaggle_session_state(self) -> Optional[str]:
+        """Consulta o estado atual do notebook no Kaggle (`QUEUED`, `RUNNING`, `COMPLETE`, `ERROR`)."""
+        if httpx is None or not (self.kaggle_username and self.kaggle_key):
+            return None
+        owner, kslug = self._split_slug()
+        if not (owner and kslug):
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=6.0, auth=(self.kaggle_username, self.kaggle_key)) as client:
+                resp = await client.post(
+                    "https://api.kaggle.com/v1/kernels.KernelsApiService/GetKernelSessionStatus",
+                    json={"userName": owner, "kernelSlug": kslug},
+                )
+                if resp.status_code != 200:
+                    return None
+                data = resp.json()
+                raw_status = str(data.get("status") or "").strip().upper()
+                if not raw_status:
+                    return "QUEUED"
+                return raw_status.replace("KERNELWORKERSTATUS.", "")
+        except Exception:
+            return None
+
     async def check_status(self) -> Dict[str, Any]:
         base = self.llm_base_url
         if not base and self.kaggle_username and self.kaggle_key:
@@ -187,15 +210,29 @@ class KaggleGpuController:
                             "uptime_seconds": uptime,
                             "idle_seconds": int(data.get("idle_seconds", 0)),
                             "idle_timeout_seconds": int(data.get("idle_timeout_seconds", 600)),
+                            "reason": "GPU Kaggle T4 x2 ativa e respondendo normalmente.",
                         }
                         return self.last_status
             except Exception:
                 pass
+        session_state = await self.get_kaggle_session_state()
+        if session_state == "QUEUED":
+            reason = "GPU Kaggle na fila aguardando 2x T4 disponíveis (status: QUEUED)."
+        elif session_state == "RUNNING":
+            reason = "Notebook Kaggle em execução carregando Gemma 4 + Qwen3 e abrindo túnel Cloudflare (status: RUNNING)."
+        elif session_state == "ERROR":
+            reason = "Sessão Kaggle terminou com erro no último boot (status: ERROR). Toque em 'Ligar GPU' novamente."
+        elif not (self.kaggle_username and self.kaggle_key) and not base:
+            reason = "Credenciais KAGGLE_USERNAME/KAGGLE_KEY e URL do túnel ainda não configuradas neste proxy."
+        else:
+            reason = "GPU Kaggle desligada ou o túnel trycloudflare anterior expirou. Toque em 'Ligar GPU'."
         self.session_started_at = None
         self.last_status = {
             "active": False,
             "state": "off",
             "kaggle_llm_url": base,
+            "kaggle_session_state": session_state or "",
+            "reason": reason,
             "uptime_seconds": 0,
         }
         return self.last_status

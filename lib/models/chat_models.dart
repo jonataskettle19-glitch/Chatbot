@@ -5,7 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 const String kDefaultChatbotUrl = String.fromEnvironment(
   'CHATBOT_SERVER_URL',
-  defaultValue: '',
+  defaultValue: 'https://chatbot-008g.onrender.com',
 );
 
 enum ChatMode { fast, thinking }

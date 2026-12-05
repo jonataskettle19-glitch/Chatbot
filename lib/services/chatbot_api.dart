@@ -53,6 +53,69 @@ class ChatbotApiClient {
     return rawUrl.trim().isNotEmpty;
   }
 
+  static String _extractServerDetail(String rawBody) {
+    final String trimmed = rawBody.trim();
+    if (trimmed.isEmpty) return '';
+    try {
+      final Object? parsed = jsonDecode(trimmed);
+      if (parsed is Map) {
+        final Object? candidate = parsed['detail'] ?? parsed['message'] ?? parsed['reason'] ?? parsed['error'];
+        if (candidate != null && '$candidate'.trim().isNotEmpty) {
+          return '$candidate'.trim();
+        }
+      }
+    } catch (_) {}
+    return trimmed.length > 220 ? '${trimmed.substring(0, 220)}...' : trimmed;
+  }
+
+  static String explainHttpStatus(int statusCode, String rawBody, {String serverUrl = ''}) {
+    final String detail = _extractServerDetail(rawBody);
+    final String hostLabel = serverUrl.trim().isEmpty ? 'servidor na nuvem' : serverUrl.trim();
+    if (detail.isNotEmpty &&
+        (detail.contains('Motivo:') || detail.contains('GPU') || detail.contains('Kaggle') || detail.contains('Render'))) {
+      return '$detail (HTTP $statusCode)';
+    }
+    switch (statusCode) {
+      case 401:
+      case 403:
+        return 'Acesso negado pelo servidor (HTTP $statusCode). Motivo: GPU_CONTROL_TOKEN ou credenciais do Kaggle inválidos.';
+      case 404:
+        return 'Endpoint não encontrado em $hostLabel (HTTP 404). Motivo: o serviço na nuvem não tem esta rota ou o túnel trycloudflare expirou.';
+      case 429:
+        return 'Limite temporário atingido (HTTP 429). Motivo: excesso de chamadas no proxy ou na fila do Kaggle; aguarde alguns segundos.';
+      case 502:
+      case 503:
+        return 'Proxy na nuvem ativo, mas a GPU Kaggle T4 x2 não respondeu (HTTP $statusCode). '
+            'Motivo: a GPU está desligada, na fila do Kaggle (QUEUED) ou carregando os modelos.${detail.isNotEmpty ? ' Detalhe: $detail' : ''}';
+      case 504:
+        return 'Tempo esgotado no servidor proxy (HTTP 504). Motivo: a GPU Kaggle demorou mais que o limite do Render para responder.';
+      default:
+        return 'Erro no servidor ($hostLabel • HTTP $statusCode). Motivo: ${detail.isNotEmpty ? detail : 'resposta inesperada do servidor.'}';
+    }
+  }
+
+  static String explainError(Object err, {String serverUrl = ''}) {
+    if (err is HttpException) {
+      return err.message;
+    }
+    final String raw = '$err';
+    final String lower = raw.toLowerCase();
+    final String target = serverUrl.trim().isEmpty ? 'servidor não configurado' : serverUrl.trim();
+    if (lower.contains('failed host lookup') || lower.contains('socketexception') || lower.contains('network is unreachable')) {
+      return 'Sem conexão com "$target". Motivo: celular sem internet, falha de DNS ou URL na nuvem incorreta.';
+    }
+    if (lower.contains('connection refused')) {
+      return 'Conexão recusada por "$target". Motivo: o servidor não está respondendo nesse endereço ou porta.';
+    }
+    if (lower.contains('handshakeexception') || lower.contains('certificate')) {
+      return 'Falha de certificado HTTPS ao conectar em "$target". Motivo: erro TLS/SSL na conexão segura.';
+    }
+    if (err is TimeoutException || lower.contains('timeout')) {
+      return 'Tempo esgotado aguardando "$target". Motivo: o Render gratuito pode estar acordando do modo sleep (~50s) ou a GPU Kaggle ainda está na fila/carregando.';
+    }
+    return 'Falha de comunicação com "$target". Motivo técnico: $raw';
+  }
+
   static Uri buildEndpointUri(String rawUrl, {required bool websocket, String httpPath = '/health'}) {
     final String trimmed = rawUrl.trim();
     if (trimmed.isEmpty) {
@@ -217,6 +280,31 @@ class ChatbotApiClient {
     }
   }
 
+  static Future<String> fetchProxyReason(String serverUrl) async {
+    if (!isConfiguredUrl(serverUrl)) {
+      return 'Nenhuma URL na nuvem configurada. Motivo: informe o link do Render/VPS ou KAGGLE_KEY em "Configurar Nuvem".';
+    }
+    final HttpClient client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+    try {
+      final Uri statusUri = buildEndpointUri(serverUrl, websocket: false, httpPath: '/gpu/status');
+      final HttpClientRequest req = await client.getUrl(statusUri);
+      req.headers.set(HttpHeaders.connectionHeader, 'close');
+      final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 8));
+      final String body = await utf8.decodeStream(res).catchError((_) => '');
+      if (res.statusCode == 200) {
+        final Object? parsed = jsonDecode(body);
+        if (parsed is Map && parsed['reason'] != null && '${parsed['reason']}'.trim().isNotEmpty) {
+          return '${parsed['reason']}'.trim();
+        }
+      }
+      return '';
+    } catch (_) {
+      return '';
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   static Future<bool> wakeServer(
     String serverUrl, {
     required bool Function() shouldContinue,
@@ -313,7 +401,7 @@ class ChatbotApiClient {
       }
       if (res.statusCode != 200) {
         final String errBody = await utf8.decodeStream(res).catchError((_) => '');
-        throw HttpException('HTTP ${res.statusCode} $errBody'.trim());
+        throw HttpException(explainHttpStatus(res.statusCode, errBody, serverUrl: serverUrl));
       }
       await for (final String line
           in res.transform(utf8.decoder).transform(const LineSplitter()).timeout(const Duration(seconds: 180))) {
@@ -386,7 +474,7 @@ class ChatbotApiClient {
       final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 180));
       if (res.statusCode != 200) {
         final String errBody = await utf8.decodeStream(res).catchError((_) => '');
-        throw HttpException('HTTP ${res.statusCode} $errBody'.trim());
+        throw HttpException(explainHttpStatus(res.statusCode, errBody, serverUrl: serverUrl));
       }
       await for (final String line
           in res.transform(utf8.decoder).transform(const LineSplitter()).timeout(const Duration(seconds: 180))) {
@@ -446,16 +534,16 @@ class ChatbotApiClient {
         if (res.statusCode == 403) {
           return const GpuControlResult(
             ok: false,
-            message: 'Token GPU_CONTROL_TOKEN inválido. Confira o token exibido no log do Kaggle.',
+            message: 'Acesso negado (HTTP 403). Motivo: GPU_CONTROL_TOKEN não confere com o token configurado no Kaggle/Render.',
           );
         }
         if (res.statusCode != 404) {
-          return GpuControlResult(ok: false, message: 'Falha HTTP ${res.statusCode}: $body');
+          return GpuControlResult(ok: false, message: explainHttpStatus(res.statusCode, body, serverUrl: serverUrl));
         }
       }
       return const GpuControlResult(ok: true, message: 'Servidor já estava desligado.');
     } catch (e) {
-      return GpuControlResult(ok: false, message: 'Não foi possível alcançar o túnel: $e');
+      return GpuControlResult(ok: false, message: explainError(e, serverUrl: serverUrl));
     } finally {
       client.close(force: true);
     }
@@ -485,8 +573,30 @@ class ChatbotApiClient {
             if (decoded['ok'] == true) {
               return GpuControlResult(ok: true, message: '${decoded['detail'] ?? 'Sessão Kaggle iniciada!'}');
             }
+            if ('${decoded['detail'] ?? ''}'.trim().isNotEmpty &&
+                (kaggleUsername.trim().isEmpty || kaggleKey.trim().isEmpty)) {
+              return GpuControlResult(
+                ok: false,
+                needsManualTunnel: decoded['needs_manual_start'] == true,
+                message: 'Falha ao ligar GPU pelo proxy na nuvem. Motivo: ${decoded['detail']}',
+              );
+            }
+          } else if (kaggleUsername.trim().isEmpty || kaggleKey.trim().isEmpty) {
+            return GpuControlResult(
+              ok: false,
+              needsManualTunnel: true,
+              message: explainHttpStatus(res.statusCode, body, serverUrl: serverUrl),
+            );
           }
-        } catch (_) {}
+        } catch (err) {
+          if (kaggleUsername.trim().isEmpty || kaggleKey.trim().isEmpty) {
+            return GpuControlResult(
+              ok: false,
+              needsManualTunnel: true,
+              message: explainError(err, serverUrl: serverUrl),
+            );
+          }
+        }
       }
 
       // 2. Se possuir credenciais Kaggle configuradas no app, dispara `kernels/push` direto na API oficial.
@@ -597,7 +707,8 @@ class ChatbotApiClient {
       await req.flush();
       final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 90));
       if (res.statusCode != 200) {
-        throw HttpException('Erro no áudio HTTP ${res.statusCode}');
+        final String errBody = await utf8.decodeStream(res).catchError((_) => '');
+        throw HttpException(explainHttpStatus(res.statusCode, errBody, serverUrl: serverUrl));
       }
       await for (final List<int> chunk in res) {
         if (chunk.isNotEmpty) yield Uint8List.fromList(chunk);

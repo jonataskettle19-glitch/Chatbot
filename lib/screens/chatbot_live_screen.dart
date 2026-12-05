@@ -168,10 +168,14 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
     );
     if (_disposed || !mounted) return;
     if (!awake) {
+      final String reason = await ChatbotApiClient.fetchProxyReason(_settings.serverUrl);
+      if (_disposed || !mounted) return;
       setState(() {
         _connecting = false;
         _hasError = true;
-        _statusText = 'GPU indisponível no momento. Toque em Reconectar.';
+        _statusText = reason.isNotEmpty
+            ? 'Voz indisponível agora. Motivo: $reason'
+            : 'GPU indisponível no momento em ${_settings.serverUrl}. Motivo: GPU Kaggle desligada ou na fila. Toque em Reconectar.';
       });
       return;
     }
@@ -182,8 +186,10 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
       _channel = ch;
       _wsSub = ch.stream.listen(
         _onServerMessage,
-        onError: (_) => _handleDisconnect('Conexão de áudio interrompida.'),
-        onDone: () => _handleDisconnect('Sessão de voz encerrada.'),
+        onError: (Object err) => _handleDisconnect(
+          ChatbotApiClient.explainError(err, serverUrl: _settings.serverUrl),
+        ),
+        onDone: () => _handleDisconnect('Sessão de voz encerrada pelo servidor.'),
       );
       ch.sink.add(jsonEncode(<String, Object?>{'type': 'auth'}));
       _pingTimer?.cancel();
@@ -192,8 +198,8 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
           _sendJson(<String, Object?>{'type': 'ping'});
         }
       });
-    } catch (_) {
-      _handleDisconnect('Falha ao abrir WebSocket de áudio.');
+    } catch (err) {
+      _handleDisconnect(ChatbotApiClient.explainError(err, serverUrl: _settings.serverUrl));
     }
   }
 

@@ -709,12 +709,17 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     if (!mounted) return;
     if (!serverReady) {
       final bool missingUrl = !ChatbotApiClient.isConfiguredUrl(_settings.serverUrl);
+      final String proxyReason =
+          missingUrl ? '' : await ChatbotApiClient.fetchProxyReason(_settings.serverUrl);
+      if (!mounted) return;
       setState(() {
         assistantMsg.isStreaming = false;
         assistantMsg.statusText = '';
         assistantMsg.text = missingUrl
-            ? 'Nenhum servidor na nuvem configurado. Toque em "Configurar Nuvem" e informe a URL do Render, VPS ou túnel Cloudflare (sem localhost).'
-            : 'O servidor na nuvem não respondeu (${_settings.serverUrl}). Confira se a GPU Kaggle está ligada.';
+            ? 'Nenhum servidor na nuvem configurado. Motivo: informe a URL do Render, VPS ou túnel Cloudflare em "Configurar Nuvem" (nunca localhost).'
+            : (proxyReason.isNotEmpty
+                ? 'Servidor na nuvem ativo (${_settings.serverUrl}), mas a GPU não respondeu.\nMotivo: $proxyReason'
+                : 'O servidor na nuvem não respondeu (${_settings.serverUrl}). Motivo: Render pode estar acordando (~50s), URL incorreta ou GPU Kaggle desligada.');
         _isSending = false;
       });
       _saveActiveChatToHistory();
@@ -770,8 +775,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
           assistantMsg.isStreaming = false;
           assistantMsg.statusText = '';
           if (assistantMsg.text.trim().isEmpty) {
-            assistantMsg.text =
-                'Falha na resposta ($err). Verifique a conexão ou toque no selo Gemma 4 acima e tente novamente.';
+            assistantMsg.text = ChatbotApiClient.explainError(err, serverUrl: _settings.serverUrl);
           }
           _isSending = false;
         });
@@ -813,10 +817,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       voice: _settings.voice,
     ).listen(
       (Uint8List pcm) => _ttsPlayer.add(pcm),
-      onError: (_) {
+      onError: (Object err) {
         if (mounted) {
           setState(() => _speakingMessageId = null);
-          _showNotice('Erro ao reproduzir áudio Hi-Fi.');
+          _showNotice(ChatbotApiClient.explainError(err, serverUrl: _settings.serverUrl));
         }
       },
       onDone: () {
