@@ -134,10 +134,23 @@ def warmup_sidecar() -> None:
     import torch
     from faster_qwen3_tts import FasterQwen3TTS
 
+    use_cuda = torch.cuda.is_available()
+    env_dtype = os.environ.get("TTS_DTYPE", "").strip().lower()
+    if env_dtype == "float16":
+        torch_dtype = torch.float16
+    elif env_dtype == "bfloat16":
+        torch_dtype = torch.bfloat16
+    elif use_cuda:
+        # Turing (T4 sm_75) usa float16 nativo; Ampere/Ada/Hopper (sm >= 80) usam bfloat16.
+        major, _ = torch.cuda.get_device_capability(0)
+        torch_dtype = torch.bfloat16 if major >= 8 else torch.float16
+    else:
+        torch_dtype = torch.float32
+
     _tts_model = FasterQwen3TTS.from_pretrained(
         TTS_MODEL_ID,
-        device="cuda" if torch.cuda.is_available() else "cpu",
-        dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+        device="cuda" if use_cuda else "cpu",
+        dtype=torch_dtype,
         attn_implementation="sdpa",
         local_files_only=os.path.isdir(TTS_MODEL_ID),
     )

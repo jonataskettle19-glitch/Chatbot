@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: chatbot-kaggle-proxy
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.render.txt
+    startCommand: uvicorn backend.render_proxy:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: KAGGLE_LLM_URL
+        sync: false
+      - key: GPU_CONTROL_TOKEN
+        generateValue: true
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: KAGGLE_USERNAME
+        sync: false
+      - key: KAGGLE_KEY
+        sync: false
+      - key: KAGGLE_KERNEL_SLUG
+        value: jonataskettlebarbosa/chatbot-heretic-kaggle

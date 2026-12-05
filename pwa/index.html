@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#000000" />
+  <title>Chatbot — Gemma 4 31B Heretic</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.19/dist/bundle.min.js" defer></script>
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside id="drawer" class="drawer hidden">
+      <div class="drawer-header">
+        <span class="drawer-title">Chatbot</span>
+        <button id="close-drawer" class="icon-btn" aria-label="Fechar">✕</button>
+      </div>
+      <button id="new-chat-btn" class="primary-pill full">+ Nova conversa</button>
+
+      <div class="section-label">VOZ FIXA (QWEN3-TTS BASE)</div>
+      <div class="voice-grid">
+        <button id="voice-fem" class="seg-btn active" data-voice="fem">Clara (Fem)</button>
+        <button id="voice-male" class="seg-btn" data-voice="male">Lucas (Masc)</button>
+      </div>
+
+      <div class="section-label">HISTÓRICO (SUPABASE)</div>
+      <div id="history-list" class="history-list"></div>
+    </aside>
+
+    <header class="topbar">
+      <button id="menu-btn" class="circle-btn" aria-label="Menu">=</button>
+      <button id="gpu-pill" class="status-pill" type="button">
+        <span id="gpu-dot" class="dot off"></span>
+        <span id="gpu-pill-text">GPU KAGGLE: DESLIGADA</span>
+      </button>
+      <button id="power-btn" class="power-btn off" type="button">Ligar GPU</button>
+    </header>
+
+    <main id="chat-stream" class="chat-stream">
+      <div id="empty-state" class="empty-state">
+        <div class="emblem">Ø</div>
+        <p class="subtitle">Gemma 4 31B Heretic + Qwen3-ASR + Qwen3-TTS Base<br/>Loop mãos-livres com Silero VAD (750ms) e Barge-In</p>
+        <div class="quick-chips">
+          <button class="chip-btn" data-prompt="Explique o essencial sobre arquitetura serverless em GPU sem rodeios.">⚡ Gemma 4 31B Heretic</button>
+          <button class="chip-btn" data-prompt="Pense passo a passo sobre determinismo vs livre-arbítrio.">🧠 Testar Cadeia de Pensamento</button>
+        </div>
+      </div>
+    </main>
+
+    <footer class="composer-wrap">
+      <div id="voice-banner" class="voice-banner hidden">
+        <span id="voice-state-label">Ouvindo mãos-livres (Silero VAD • silêncio 750ms)...</span>
+      </div>
+
+      <div class="composer">
+        <div id="wave-row" class="wave-row hidden" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span>
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+
+        <textarea id="prompt-input" rows="1" placeholder="Fazer uma pergunta"></textarea>
+
+        <div class="composer-actions">
+          <button id="mode-btn" class="mode-pill" type="button" data-mode="fast">
+            <span id="mode-icon">⚡</span>
+            <span id="mode-label">Rápido</span>
+          </button>
+
+          <button id="mic-btn" class="circle-btn mic-btn" type="button" title="Voz mãos-livres contínua">🎤</button>
+
+          <div class="spacer"></div>
+
+          <button id="stop-loop-btn" class="stop-btn hidden" type="button" title="Encerrar loop de voz">■</button>
+          <button id="send-btn" class="send-btn" type="button" title="Enviar / finalizar fala agora">↑</button>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <div id="gpu-modal" class="modal hidden">
+    <div class="modal-card">
+      <h3>Configurar Túnel Kaggle T4 x2</h3>
+      <label>URL do Túnel Cloudflare (Kaggle)</label>
+      <input id="cfg-url" type="url" placeholder="https://xxxx.trycloudflare.com" />
+      <label>GPU_CONTROL_TOKEN</label>
+      <input id="cfg-token" type="password" placeholder="Token para /shutdown" />
+      <div class="modal-actions">
+        <button id="cfg-cancel" class="seg-btn" type="button">Cancelar</button>
+        <button id="cfg-save" class="primary-pill" type="button">Conectar</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
