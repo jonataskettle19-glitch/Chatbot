@@ -138,6 +138,21 @@ def create_render_app(
 
     @app.post("/gpu/start")
     async def gpu_start(request: Request) -> JSONResponse:
+        status_now = await ctrl.check_status()
+        if status_now.get("active"):
+            return JSONResponse({
+                "ok": True,
+                "state": "active",
+                "detail": "GPU Kaggle T4 x2 já está ativa e conectada.",
+            })
+        sess_state = status_now.get("kaggle_session_state") or ""
+        if sess_state in ("QUEUED", "RUNNING"):
+            return JSONResponse({
+                "ok": False,
+                "state": sess_state.lower(),
+                "detail": status_now.get("reason")
+                or f"Sessão Kaggle já está em andamento ({sess_state}). Aguarde liberar a fila sem reenviar.",
+            })
         return JSONResponse(ctrl.start_gpu(render_url=_derive_public_origin(request)))
 
     @app.post("/gpu/stop")

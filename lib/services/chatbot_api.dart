@@ -632,16 +632,35 @@ class ChatbotApiClient {
         await kReq.flush();
         final HttpClientResponse kRes = await kResTimeout(kReq);
         final String kBody = await utf8.decodeStream(kRes).catchError((_) => '');
-        if (kRes.statusCode >= 200 && kRes.statusCode < 300) {
+        String kApiErr = '';
+        bool hasKApiErr = false;
+        try {
+          final Object? parsed = jsonDecode(kBody);
+          if (parsed is Map) {
+            hasKApiErr = parsed['hasError'] == true;
+            kApiErr = '${parsed['error'] ?? parsed['errorNullable'] ?? ''}'.trim();
+          }
+        } catch (_) {}
+        if (kRes.statusCode >= 200 && kRes.statusCode < 300 && !hasKApiErr && kApiErr.isEmpty) {
           return GpuControlResult(
             ok: true,
             message: 'Notebook "$slug" iniciado na nuvem Kaggle (2x T4). Buscando túnel automaticamente...',
             needsManualTunnel: false,
           );
         }
+        if (kApiErr.contains('Maximum batch GPU session count')) {
+          return GpuControlResult(
+            ok: false,
+            message: 'Kaggle bloqueou novo boot: limite de 2 sessões GPU na fila/ativas atingido. '
+                'Motivo: cancele as sessões antigas em kaggle.com -> Active Events.',
+            needsManualTunnel: false,
+          );
+        }
         return GpuControlResult(
           ok: false,
-          message: 'Erro na API Kaggle (HTTP ${kRes.statusCode}): $kBody',
+          message: kApiErr.isNotEmpty
+              ? 'Kaggle recusou o início da GPU: $kApiErr'
+              : explainHttpStatus(kRes.statusCode, kBody, serverUrl: 'https://www.kaggle.com'),
           needsManualTunnel: true,
         );
       }
@@ -659,12 +678,17 @@ class ChatbotApiClient {
   static Future<HttpClientResponse> kResTimeout(HttpClientRequest req) =>
       req.close().timeout(const Duration(seconds: 25));
 
-  static Future<String> transcribePcm16({
+  static Future<({String text, String errorReason})> transcribePcm16WithReason({
     required String serverUrl,
     required Uint8List pcmBytes,
     bool streaming = false,
   }) async {
-    if (!isConfiguredUrl(serverUrl) || pcmBytes.length < 1600) return '';
+    if (!isConfiguredUrl(serverUrl)) {
+      return (text: '', errorReason: 'URL na nuvem não configurada para transcrição.');
+    }
+    if (pcmBytes.length < 1600) {
+      return (text: '', errorReason: '');
+    }
     final Uri uri = buildEndpointUri(serverUrl, websocket: false, httpPath: '/transcribe');
     final HttpClient client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15)
@@ -679,13 +703,33 @@ class ChatbotApiClient {
       });
       await req.flush();
       final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 40));
-      if (res.statusCode != 200) return '';
-      final String body = await utf8.decodeStream(res);
+      final String body = await utf8.decodeStream(res).catchError((_) => '');
+      if (res.statusCode != 200) {
+        return (
+          text: '',
+          errorReason: explainHttpStatus(res.statusCode, body, serverUrl: serverUrl),
+        );
+      }
       final Map<String, Object?> decoded = (jsonDecode(body) as Map).cast<String, Object?>();
-      return '${decoded['text'] ?? ''}'.trim();
+      return (text: '${decoded['text'] ?? ''}'.trim(), errorReason: '');
+    } catch (err) {
+      return (text: '', errorReason: explainError(err, serverUrl: serverUrl));
     } finally {
       client.close(force: true);
     }
+  }
+
+  static Future<String> transcribePcm16({
+    required String serverUrl,
+    required Uint8List pcmBytes,
+    bool streaming = false,
+  }) async {
+    final ({String text, String errorReason}) res = await transcribePcm16WithReason(
+      serverUrl: serverUrl,
+      pcmBytes: pcmBytes,
+      streaming: streaming,
+    );
+    return res.text;
   }
 
   static Stream<Uint8List> streamSpeech({

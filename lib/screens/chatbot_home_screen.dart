@@ -35,6 +35,8 @@ class ChatbotHomeScreen extends StatefulWidget {
 }
 
 class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
+  static const MethodChannel _nativeSpeechChannel = MethodChannel('com.chatbot/speech_asr');
+
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final TextEditingController _controller = TextEditingController();
   final ScrollController _chatScroll = ScrollController();
@@ -49,6 +51,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   ChatAttachment? _attachment;
   bool _isSending = false;
   bool _isDictating = false;
+  bool _nativeSpeechActive = false;
+  bool _dictationErrorShown = false;
   bool _asrInFlight = false;
   bool _gpuOnline = false;
   bool _wakingGpu = false;
@@ -77,7 +81,33 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     _controller.addListener(() {
       if (mounted) setState(() {});
     });
+    _nativeSpeechChannel.setMethodCallHandler(_handleNativeSpeechEvent);
     unawaited(_initAppStartup());
+  }
+
+  Future<dynamic> _handleNativeSpeechEvent(MethodCall call) async {
+    if (!mounted || !_isDictating || !_nativeSpeechActive) return null;
+    switch (call.method) {
+      case 'onPartial':
+      case 'onFinal':
+        final String txt = '${call.arguments ?? ''}'.trim();
+        if (txt.isNotEmpty) {
+          setState(() => _dictationPreview = txt);
+        }
+        break;
+      case 'onRms':
+        final double rms = (call.arguments is num) ? (call.arguments as num).toDouble() : 0.08;
+        setState(() => _dictationLevel = rms.clamp(0.06, 1.0));
+        break;
+      case 'onError':
+        final String err = '${call.arguments ?? ''}'.trim();
+        if (err.isNotEmpty && _dictationPreview.trim().isEmpty && !_dictationErrorShown) {
+          _dictationErrorShown = true;
+          _showNotice(err);
+        }
+        break;
+    }
+    return null;
   }
 
   Future<void> _initAppStartup() async {
@@ -310,6 +340,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
 
   @override
   void dispose() {
+    _nativeSpeechChannel.setMethodCallHandler(null);
+    unawaited(_stopNativeSpeech(cancel: true));
     _chatSub?.cancel();
     _ttsSub?.cancel();
     _dictationTimer?.cancel();
@@ -320,6 +352,14 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     _controller.dispose();
     _chatScroll.dispose();
     super.dispose();
+  }
+
+  Future<void> _stopNativeSpeech({bool cancel = false}) async {
+    if (!_nativeSpeechActive && !cancel) return;
+    _nativeSpeechActive = false;
+    try {
+      await _nativeSpeechChannel.invokeMethod<void>(cancel ? 'cancelListening' : 'stopListening');
+    } catch (_) {}
   }
 
   Future<void> _disposeAudio() async {
@@ -491,6 +531,18 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     }
   }
 
+  Future<bool> _tryStartNativeSpeech() async {
+    _nativeSpeechActive = true;
+    try {
+      final bool? started = await _nativeSpeechChannel.invokeMethod<bool>('startListening');
+      if (started == true && mounted) {
+        return true;
+      }
+    } catch (_) {}
+    _nativeSpeechActive = false;
+    return false;
+  }
+
   Future<void> _startDictation() async {
     if (_isDictating || _isSending) return;
     bool granted = false;
@@ -501,23 +553,32 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     }
     if (!mounted) return;
     if (!granted) {
-      _showNotice('Conceda permissão de microfone para usar o ditado ao vivo.');
+      _showNotice('Permita o acesso ao microfone nas configurações do Android para usar o ditado.');
       return;
     }
 
     _dictationPcm.clear();
+    _dictationErrorShown = false;
+    _nativeSpeechActive = false;
     setState(() {
       _isDictating = true;
       _dictationPreview = '';
       _dictationLevel = 0.0;
     });
 
-    unawaited(
-      ChatbotApiClient.wakeServer(
-        _settings.serverUrl,
-        shouldContinue: () => mounted && _isDictating,
-      ),
-    );
+    // Quando a GPU Kaggle está dormindo/na fila, ativa o reconhecimento nativo PT-BR no celular imediatamente.
+    if (!_gpuOnline && await _tryStartNativeSpeech()) {
+      return;
+    }
+
+    if (!_gpuOnline) {
+      unawaited(
+        ChatbotApiClient.wakeServer(
+          _settings.serverUrl,
+          shouldContinue: () => mounted && _isDictating,
+        ),
+      );
+    }
 
     try {
       final Stream<Uint8List> stream = await _dictationRecorder.startStream(
@@ -529,7 +590,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
           echoCancel: true,
           noiseSuppress: true,
           androidConfig: AndroidRecordConfig(
-            audioSource: AndroidAudioSource.voiceRecognition,
+            audioSource: AndroidAudioSource.mic,
             audioManagerMode: AudioManagerMode.modeNormal,
           ),
         ),
@@ -537,7 +598,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       _dictationMicSub = stream.listen((Uint8List chunk) {
         if (!_isDictating || chunk.isEmpty) return;
         _dictationPcm.add(chunk);
-        final double level = (measurePcmChunk(chunk).rms * 4.6).clamp(0.0, 1.0);
+        final double level = (measurePcmChunk(chunk).rms * 14.0).clamp(0.06, 1.0);
         if (mounted) {
           setState(() => _dictationLevel = level);
         }
@@ -548,30 +609,45 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
         const Duration(milliseconds: 520),
         (_) => unawaited(_pollStreamingTranscript()),
       );
-    } catch (_) {
+    } catch (err) {
       await _cancelDictation();
-      _showNotice('Não foi possível abrir o microfone.');
+      _showNotice(ChatbotApiClient.explainError(err, serverUrl: _settings.serverUrl));
     }
   }
 
   Future<void> _pollStreamingTranscript() async {
-    if (!_isDictating || _asrInFlight || _dictationPcm.length < 6400) return;
+    if (!_isDictating || _nativeSpeechActive || _asrInFlight || _dictationPcm.length < 6400) return;
     _asrInFlight = true;
     try {
       final Uint8List all = _dictationPcm.toBytes();
       const int maxWindowBytes = 12 * 32000;
       final Uint8List slice =
           all.length > maxWindowBytes ? all.sublist(all.length - maxWindowBytes) : all;
-      final String partial = await ChatbotApiClient.transcribePcm16(
+      final ({String text, String errorReason}) res = await ChatbotApiClient.transcribePcm16WithReason(
         serverUrl: _settings.serverUrl,
         pcmBytes: slice,
         streaming: true,
       );
-      if (mounted && _isDictating && partial.isNotEmpty) {
-        setState(() => _dictationPreview = partial);
+      if (!mounted || !_isDictating) return;
+      if (res.text.isNotEmpty) {
+        setState(() => _dictationPreview = res.text);
+        return;
       }
-    } catch (_) {
-      // Ignora erro transitório enquanto a GPU acorda.
+      if (res.errorReason.isNotEmpty) {
+        _dictationTimer?.cancel();
+        await _dictationMicSub?.cancel();
+        _dictationMicSub = null;
+        try {
+          await _dictationRecorder.stop();
+        } catch (_) {}
+        if (await _tryStartNativeSpeech()) {
+          return;
+        }
+        if (!_dictationErrorShown && mounted) {
+          _dictationErrorShown = true;
+          _showNotice('Transcrição indisponível. Motivo: ${res.errorReason}');
+        }
+      }
     } finally {
       _asrInFlight = false;
     }
@@ -581,6 +657,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     _dictationTimer?.cancel();
     await _dictationMicSub?.cancel();
     _dictationMicSub = null;
+    await _stopNativeSpeech(cancel: true);
     try {
       await _dictationRecorder.stop();
     } catch (_) {}
@@ -598,6 +675,11 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     _dictationTimer?.cancel();
     await _dictationMicSub?.cancel();
     _dictationMicSub = null;
+    final bool wasNative = _nativeSpeechActive;
+    await _stopNativeSpeech(cancel: false);
+    if (wasNative) {
+      await Future<void>.delayed(const Duration(milliseconds: 220));
+    }
     try {
       await _dictationRecorder.stop();
     } catch (_) {}
@@ -614,22 +696,24 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       }
     }
 
-    if (captured.length >= 6400) {
-      final String refined = await ChatbotApiClient.transcribePcm16(
+    if (!wasNative && captured.length >= 6400) {
+      final ({String text, String errorReason}) refined = await ChatbotApiClient.transcribePcm16WithReason(
         serverUrl: _settings.serverUrl,
         pcmBytes: captured,
         streaming: false,
       );
-      if (mounted && refined.trim().isNotEmpty && refined.trim() != fallbackPreview) {
+      if (mounted && refined.text.trim().isNotEmpty && refined.text.trim() != fallbackPreview) {
         // Substitui o preview parcial pela transcrição final refinada se já estiver no campo.
         if (fallbackPreview.isNotEmpty && _controller.text.endsWith(fallbackPreview)) {
           final String prefix = _controller.text
               .substring(0, _controller.text.length - fallbackPreview.length);
-          _controller.text = '$prefix${refined.trim()}';
+          _controller.text = '$prefix${refined.text.trim()}';
           _controller.selection = TextSelection.collapsed(offset: _controller.text.length);
         } else if (fallbackPreview.isEmpty) {
-          _insertDictatedText(refined.trim());
+          _insertDictatedText(refined.text.trim());
         }
+      } else if (mounted && fallbackPreview.isEmpty && refined.errorReason.isNotEmpty) {
+        _showNotice('Não foi possível transcrever. Motivo: ${refined.errorReason}');
       }
     }
     if (mounted) {

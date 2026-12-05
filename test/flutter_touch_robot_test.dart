@@ -31,6 +31,31 @@ void _mockNativeAudioChannels() {
     const MethodChannel('com.chatbot/hifi_audio'),
     (MethodCall call) async => null,
   );
+  messenger.setMockMethodCallHandler(
+    const MethodChannel('com.chatbot/speech_asr'),
+    (MethodCall call) async {
+      if (call.method == 'startListening') {
+        Future<void>.microtask(() async {
+          await messenger.handlePlatformMessage(
+            'com.chatbot/speech_asr',
+            const StandardMethodCodec().encodeMethodCall(
+              const MethodCall('onPartial', 'Qual a capital da França'),
+            ),
+            (_) {},
+          );
+          await messenger.handlePlatformMessage(
+            'com.chatbot/speech_asr',
+            const StandardMethodCodec().encodeMethodCall(
+              const MethodCall('onRms', 0.8),
+            ),
+            (_) {},
+          );
+        });
+        return true;
+      }
+      return true;
+    },
+  );
 }
 
 void main() {
@@ -309,6 +334,60 @@ void main() {
       await tester.pump(const Duration(seconds: 12));
       expect(shutdownTokenSeen, 'token-robo-99');
       expect(find.text('Ligar GPU'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Ditado por microfone transcreve ao vivo via fallback PT-BR mesmo com GPU desligada e expõe erro 503',
+        (WidgetTester tester) async {
+      final HttpOverrides? prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+
+      late HttpServer srv503;
+      await tester.runAsync(() async {
+        srv503 = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        srv503.listen((HttpRequest req) async {
+          req.response.statusCode = HttpStatus.serviceUnavailable;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write('{"detail":"GPU Kaggle na fila aguardando 2x T4 disponíveis (status: QUEUED)."}');
+          await req.response.close();
+        });
+      });
+      addTearDown(() => srv503.close(force: true));
+
+      final ({String text, String errorReason}) asrRes = await tester.runAsync(
+        () => ChatbotApiClient.transcribePcm16WithReason(
+          serverUrl: 'http://127.0.0.1:${srv503.port}',
+          pcmBytes: Uint8List(3200),
+        ),
+      ) as ({String text, String errorReason});
+      expect(asrRes.text, isEmpty);
+      expect(asrRes.errorReason, contains('QUEUED'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: const ChatbotHomeScreen(
+            initialSettings: ChatbotSettings.defaults,
+            initialHistory: <ChatConversation>[],
+            autoWarmOnStart: false,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Toca no microfone, fala e confirma com ✓
+      await tester.tap(find.byTooltip('Ditar pergunta ao vivo'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.text('Qual a capital da França'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Confirmar texto ditado'));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
+
+      final TextField input = tester.widget<TextField>(find.byType(TextField));
+      expect(input.controller?.text, 'Qual a capital da França');
       expect(tester.takeException(), isNull);
     });
   });

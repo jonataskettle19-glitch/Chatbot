@@ -315,18 +315,33 @@ class KaggleGpuController:
                 json=payload,
                 timeout=30.0,
             )
-            ok = 200 <= resp.status_code < 300
+            data: Dict[str, Any] = {}
+            with suppress(Exception):
+                data = resp.json() if resp.content else {}
+            kaggle_err = str(data.get("error") or data.get("errorNullable") or "").strip()
+            has_err = bool(data.get("hasError")) or bool(kaggle_err)
+            ok = (200 <= resp.status_code < 300) and not has_err
             self.session_started_at = time.monotonic() if ok else None
+            if not ok:
+                if "Maximum batch GPU session count" in kaggle_err:
+                    detail = (
+                        "Kaggle bloqueou novo início: limite de 2 sessões GPU na fila/ativas atingido "
+                        "(Maximum batch GPU session count of 2 reached). Motivo: abra "
+                        f"https://www.kaggle.com/code/{owner}/{kslug} -> 'Active Events' (canto inferior esquerdo) "
+                        "e cancele as sessões antigas presas na fila."
+                    )
+                elif kaggle_err:
+                    detail = f"Kaggle recusou a sessão: {kaggle_err}"
+                else:
+                    detail = f"Kaggle HTTP {resp.status_code}: {resp.text[:300]}"
+            else:
+                detail = f"Sessão GPU T4 x2 iniciada no Kaggle ({owner}/{kslug})."
             return {
                 "ok": ok,
                 "state": "starting" if ok else "error",
                 "slug": f"{owner}/{kslug}",
                 "render_url": effective_render,
-                "detail": (
-                    f"Sessão GPU T4 x2 iniciada no Kaggle ({owner}/{kslug})."
-                    if ok
-                    else f"Kaggle HTTP {resp.status_code}: {resp.text[:300]}"
-                ),
+                "detail": detail,
             }
         except Exception as exc:
             return {"ok": False, "state": "error", "slug": slug, "detail": f"Erro ao chamar API Kaggle: {exc}"}

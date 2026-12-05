@@ -419,7 +419,27 @@ def test_cloud_only_proxy_never_uses_localhost_and_discovers_kaggle(tmp_path, mo
         assert err["type"] == "error"
         assert "Ligar GPU" in err["message"]
 
-    # Testa /gpu/start via API HTTP do Kaggle + descoberta automática do túnel via tunnel_info.json
+    # Simula descoberta automática pelo Kaggle ListKernelSessionOutput -> tunnel_info.json + guarda contra QUEUED/hasError
+    session_status_payload = {"status": "COMPLETE"}
+
+    def kaggle_handler(request: httpx.Request) -> httpx.Response:
+        if "GetKernelSessionStatus" in request.url.path:
+            return httpx.Response(200, json=session_status_payload)
+        if "ListKernelSessionOutput" in request.url.path:
+            return httpx.Response(200, json={
+                "files": [{"fileName": "tunnel_info.json", "url": "https://kaggle-dl.test/tunnel_info.json"}]
+            })
+        if request.url.host == "kaggle-dl.test":
+            return httpx.Response(200, json={
+                "tunnel_url": "https://descoberto-auto.trycloudflare.com",
+                "control_token": "tok-auto-77",
+            })
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(kaggle_handler)
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr("kaggle_controller.httpx.AsyncClient", lambda *a, **kw: real_client(*a, transport=transport, **kw))
+
     pushed_payloads = []
 
     def fake_post(url, auth=None, json=None, timeout=30.0):
@@ -436,22 +456,22 @@ def test_cloud_only_proxy_never_uses_localhost_and_discovers_kaggle(tmp_path, mo
     assert start_res["render_url"] == "https://meu-chatbot.onrender.com"
     assert "meu-chatbot.onrender.com" in pushed_payloads[0][2]["text"]
 
-    # Simula descoberta automática pelo Kaggle ListKernelSessionOutput -> tunnel_info.json
-    def kaggle_handler(request: httpx.Request) -> httpx.Response:
-        if "ListKernelSessionOutput" in request.url.path:
-            return httpx.Response(200, json={
-                "files": [{"fileName": "tunnel_info.json", "url": "https://kaggle-dl.test/tunnel_info.json"}]
-            })
-        if request.url.host == "kaggle-dl.test":
-            return httpx.Response(200, json={
-                "tunnel_url": "https://descoberto-auto.trycloudflare.com",
-                "control_token": "tok-auto-77",
-            })
-        return httpx.Response(404)
+    # Se já estiver na fila QUEUED, /gpu/start não envia push duplicado
+    session_status_payload = {"status": "QUEUED"}
+    queued_res = client.post("/gpu/start").json()
+    assert queued_res["ok"] is False
+    assert "QUEUED" in queued_res["detail"]
+    assert len(pushed_payloads) == 1
 
-    transport = httpx.MockTransport(kaggle_handler)
-    real_client = httpx.AsyncClient
-    monkeypatch.setattr("kaggle_controller.httpx.AsyncClient", lambda *a, **kw: real_client(*a, transport=transport, **kw))
+    # Kaggle HTTP 200 com hasError=true deve falhar com mensagem clara em português
+    session_status_payload = {"status": "COMPLETE"}
+    monkeypatch.setattr(
+        "kaggle_controller.httpx.post",
+        lambda *a, **kw: httpx.Response(200, json={"hasError": True, "error": "Maximum batch GPU session count of 2 reached."}),
+    )
+    err_res = client.post("/gpu/start").json()
+    assert err_res["ok"] is False
+    assert "Active Events" in err_res["detail"]
 
     found = asyncio.run(ctrl.discover_tunnel_from_kaggle())
     assert found == "https://descoberto-auto.trycloudflare.com"
