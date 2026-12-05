@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/cupertino.dart' show CupertinoActivityIndicator, CupertinoPageRoute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -12,10 +13,12 @@ import 'package:record/record.dart';
 import '../audio/hifi_pcm_player.dart';
 import '../models/chat_models.dart';
 import '../services/chatbot_api.dart';
+import '../theme/chatbot_motion.dart';
 import '../theme/chatbot_tokens.dart';
 import '../widgets/chat_message_bubble.dart';
 import '../widgets/chatbot_emblem.dart';
 import '../widgets/grok_composer.dart';
+import '../widgets/spring_pressable.dart';
 import 'chatbot_live_screen.dart';
 
 class ChatbotHomeScreen extends StatefulWidget {
@@ -39,6 +42,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
 
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final TextEditingController _controller = TextEditingController();
+  final TextEditingController _drawerSearchCtrl = TextEditingController();
   final ScrollController _chatScroll = ScrollController();
   final ImagePicker _imagePicker = ImagePicker();
   final AudioRecorder _dictationRecorder = AudioRecorder();
@@ -64,6 +68,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   String _dictationPreview = '';
   double _dictationLevel = 0.0;
   String? _speakingMessageId;
+  String _drawerQuery = '';
+  bool _showScrollToBottom = false;
 
   StreamSubscription<ChatStreamEvent>? _chatSub;
   StreamSubscription<Uint8List>? _ttsSub;
@@ -83,8 +89,58 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     _controller.addListener(() {
       if (mounted) setState(() {});
     });
+    _drawerSearchCtrl.addListener(() {
+      final String q = _drawerSearchCtrl.text.trim();
+      if (q != _drawerQuery && mounted) {
+        setState(() => _drawerQuery = q);
+      }
+    });
+    _chatScroll.addListener(_onChatScrollChanged);
     _nativeSpeechChannel.setMethodCallHandler(_handleNativeSpeechEvent);
     unawaited(_initAppStartup());
+  }
+
+  void _onChatScrollChanged() {
+    if (!_chatScroll.hasClients) return;
+    final double dist = _chatScroll.position.maxScrollExtent - _chatScroll.position.pixels;
+    final bool shouldShow = dist > 140 && _activeChat.messages.isNotEmpty;
+    if (shouldShow != _showScrollToBottom && mounted) {
+      setState(() => _showScrollToBottom = shouldShow);
+    }
+  }
+
+  void _stopGeneration() {
+    _chatSub?.cancel();
+    _chatSub = null;
+    if (!mounted) return;
+    setState(() {
+      for (final ChatMessage m in _activeChat.messages) {
+        if (m.isStreaming) {
+          m.isStreaming = false;
+          m.statusText = '';
+          if (m.text.trim().isEmpty) {
+            m.text = 'Geração interrompida.';
+          }
+        }
+      }
+      _isSending = false;
+    });
+    _saveActiveChatToHistory();
+  }
+
+  void _regenerateAssistantAt(int assistantIndex) {
+    if (_isSending || assistantIndex <= 0 || assistantIndex >= _activeChat.messages.length) return;
+    int userIdx = assistantIndex - 1;
+    while (userIdx >= 0 && !_activeChat.messages[userIdx].isUser) {
+      userIdx--;
+    }
+    if (userIdx < 0) return;
+    final String prompt = _activeChat.messages[userIdx].text.trim();
+    if (prompt.isEmpty) return;
+    setState(() {
+      _activeChat.messages.removeRange(userIdx, assistantIndex + 1);
+    });
+    unawaited(_sendMessage(prompt));
   }
 
   Future<dynamic> _handleNativeSpeechEvent(MethodCall call) async {
@@ -481,6 +537,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     _dictationMicSub?.cancel();
     unawaited(_disposeAudio());
     _controller.dispose();
+    _drawerSearchCtrl.dispose();
+    _chatScroll.removeListener(_onChatScrollChanged);
     _chatScroll.dispose();
     super.dispose();
   }
@@ -1051,7 +1109,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   Future<void> _openLiveVoice() async {
     _stopSpeaking();
     await Navigator.of(context).push<List<ChatMessage>>(
-      MaterialPageRoute<List<ChatMessage>>(
+      CupertinoPageRoute<List<ChatMessage>>(
         builder: (BuildContext ctx) => ChatbotLiveScreen(
           settings: _settings,
           onSettingsChanged: _updateSettings,
@@ -1076,8 +1134,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       if (_chatScroll.hasClients) {
         _chatScroll.animateTo(
           _chatScroll.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOut,
+          duration: ChatbotMotion.layoutDuration,
+          curve: ChatbotMotion.smooth,
         );
       }
     });
@@ -1090,10 +1148,19 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       ..showSnackBar(
         SnackBar(
           behavior: SnackBarBehavior.floating,
+          elevation: 12,
           margin: const EdgeInsets.fromLTRB(16, 0, 16, 128),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          shape: higSquircle(
+            18,
+            side: const BorderSide(color: ChatbotColors.specular, width: 0.6),
+          ),
           duration: const Duration(seconds: 2),
-          content: Text(text, style: ChatbotType.subhead),
-          backgroundColor: ChatbotColors.surfaceHighlight,
+          content: Text(
+            text,
+            style: ChatbotType.subhead.copyWith(color: ChatbotColors.label),
+          ),
+          backgroundColor: ChatbotColors.surfaceTertiary,
         ),
       );
   }
@@ -1128,9 +1195,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       body: SafeArea(
         child: Column(
           children: <Widget>[
-            // Barra superior estilo Grok: botão circular [=] à esquerda e Voz ao Vivo à direita
+            // Barra superior Apple HIG: [=] à esquerda, pill central sem truncamento, Voz ao Vivo à direita
             Padding(
-              padding: const EdgeInsets.fromLTRB(14, 10, 14, 6),
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
               child: Row(
                 children: <Widget>[
                   _TopCircleButton(
@@ -1138,6 +1205,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
                     onTap: () => _scaffoldKey.currentState?.openDrawer(),
                     child: const _TwoBarMenuGlyph(),
                   ),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: Center(
                       child: FittedBox(
@@ -1149,61 +1217,119 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
                                   ? 'GPU KAGGLE: ATIVA • ${_formatSessionClock(_gpuSessionSeconds)}'
                                   : _gpuStatusLabel),
                           online: _gpuOnline,
-                          waking: _wakingGpu,
+                          waking: _wakingGpu || _gpuSessionState == 'RUNNING',
+                          queued: !_gpuOnline && !_wakingGpu && _gpuSessionState == 'QUEUED',
                           onTap: _showServerSettingsDialog,
                         ),
                       ),
                     ),
                   ),
+                  const SizedBox(width: 8),
                   if (hasMessages)
                     Padding(
                       padding: const EdgeInsets.only(right: 8),
                       child: _TopCircleButton(
                         tooltip: 'Nova conversa',
                         onTap: _startNewConversation,
-                        child: const Icon(Icons.edit_square, size: 19, color: ChatbotColors.label),
+                        child: const Icon(Icons.edit_square, size: 18, color: ChatbotColors.label),
                       ),
                     ),
                   _TopCircleButton(
                     tooltip: 'Conversar em tempo real',
                     onTap: _openLiveVoice,
-                    child: const Icon(Icons.graphic_eq_rounded, size: 22, color: ChatbotColors.label),
+                    child: const Icon(Icons.graphic_eq_rounded, size: 21, color: ChatbotColors.label),
                   ),
                 ],
               ),
             ),
 
-            // Barra mestre de controle da GPU Kaggle (Ligar / Desligar GPU + Colar Túnel em 1 clique)
+            // Faixa de controle discreta e centralizada (Liquid Glass contido, 44pt de toque)
             Padding(
-              padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: <Widget>[
-                    _KagglePowerButton(
-                      online: _gpuOnline,
-                      waking: _wakingGpu,
-                      sessionState: _gpuSessionState,
-                      sessionClock: _formatSessionClock(_gpuSessionSeconds),
-                      onTap: () => unawaited(_gpuOnline ? _handleStopGpu() : _handleStartGpu()),
-                    ),
-                    const SizedBox(width: 8),
-                    _KaggleTunnelButton(
-                      hasCustomUrl: ChatbotApiClient.isConfiguredUrl(_settings.serverUrl) &&
-                          !_settings.serverUrl.contains('localhost'),
-                      onTap: _showServerSettingsDialog,
-                    ),
-                  ],
+              padding: const EdgeInsets.fromLTRB(14, 0, 14, 4),
+              child: Center(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  physics: ChatbotMotion.scrollPhysics,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      _KagglePowerButton(
+                        online: _gpuOnline,
+                        waking: _wakingGpu,
+                        sessionState: _gpuSessionState,
+                        sessionClock: _formatSessionClock(_gpuSessionSeconds),
+                        onTap: () => unawaited(_gpuOnline ? _handleStopGpu() : _handleStartGpu()),
+                      ),
+                      const SizedBox(width: 8),
+                      _KaggleTunnelButton(
+                        hasCustomUrl: ChatbotApiClient.isConfiguredUrl(_settings.serverUrl) &&
+                            !_settings.serverUrl.contains('localhost'),
+                        onTap: _showServerSettingsDialog,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
 
-            // Área principal: estado vazio estilo Grok OU conversa ativa
+            // Área principal: estado vazio limpo OU conversa ativa com botão flutuante ↓
             Expanded(
-              child: hasMessages ? _buildMessageList() : _buildGrokEmptyState(),
+              child: Stack(
+                children: <Widget>[
+                  Positioned.fill(
+                    child: hasMessages ? _buildMessageList() : _buildGrokEmptyState(),
+                  ),
+                  if (hasMessages)
+                    Positioned(
+                      right: 16,
+                      bottom: 10,
+                      child: IgnorePointer(
+                        ignoring: !_showScrollToBottom,
+                        child: AnimatedOpacity(
+                          opacity: _showScrollToBottom ? 1.0 : 0.0,
+                          duration: ChatbotMotion.microDuration,
+                          curve: ChatbotMotion.smooth,
+                          child: AnimatedScale(
+                            scale: _showScrollToBottom ? 1.0 : 0.84,
+                            duration: ChatbotMotion.microDuration,
+                            curve: ChatbotMotion.smooth,
+                            child: Tooltip(
+                              message: 'Ir para o final',
+                              child: SpringPressable(
+                                onTap: _scrollToBottom,
+                                semanticLabel: 'Ir para o final',
+                                child: Container(
+                                  width: 38,
+                                  height: 38,
+                                  decoration: BoxDecoration(
+                                    color: ChatbotColors.surfaceTertiary,
+                                    shape: BoxShape.circle,
+                                    border: Border.all(color: ChatbotColors.specular, width: 0.6),
+                                    boxShadow: <BoxShadow>[
+                                      BoxShadow(
+                                        color: Colors.black.withAlpha(110),
+                                        blurRadius: 12,
+                                        offset: const Offset(0, 4),
+                                      ),
+                                    ],
+                                  ),
+                                  child: const Icon(
+                                    Icons.arrow_downward_rounded,
+                                    size: 18,
+                                    color: ChatbotColors.label,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
 
-            // Compositor Grok inferior
+            // Compositor inferior fluido
             GrokComposer(
               controller: _controller,
               mode: _settings.mode,
@@ -1224,6 +1350,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
               onConfirmDictation: () => unawaited(_confirmDictation()),
               onSend: () => unawaited(_sendMessage()),
               onOpenLiveVoice: _openLiveVoice,
+              onStopGeneration: _stopGeneration,
             ),
           ],
         ),
@@ -1232,60 +1359,111 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   }
 
   Widget _buildGrokEmptyState() {
+    final double textScale = MediaQuery.textScalerOf(context).scale(16.0) / 16.0;
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
+        final bool useGrid = constraints.maxWidth >= 340 && textScale <= 1.35;
+        final List<Widget> actions = <Widget>[
+          _ActionChipPill(
+            icon: Icons.auto_awesome_rounded,
+            label: 'Explorar uma ideia',
+            subtitle: 'Direto ao ponto',
+            accentColor: ChatbotColors.systemBlue,
+            stacked: useGrid,
+            onTap: () => unawaited(
+              _sendMessage('Apresente suas capacidades com objetividade total.'),
+            ),
+          ),
+          _ActionChipPill(
+            icon: Icons.psychology_outlined,
+            label: 'Pensar passo a passo',
+            subtitle: 'Raciocínio profundo',
+            accentColor: ChatbotColors.thinkingAccent,
+            stacked: useGrid,
+            onTap: () {
+              _updateSettings(_settings.copyWith(mode: ChatMode.thinking));
+              _controller.text = 'Pense passo a passo e me explique: ';
+              _controller.selection =
+                  TextSelection.collapsed(offset: _controller.text.length);
+            },
+          ),
+          _ActionChipPill(
+            icon: Icons.image_outlined,
+            label: 'Analisar uma foto',
+            subtitle: 'Imagem ou arquivo',
+            stacked: useGrid,
+            onTap: () => unawaited(_pickImage(ImageSource.gallery)),
+          ),
+          _ActionChipPill(
+            icon: Icons.graphic_eq_rounded,
+            label: 'Conversar por voz',
+            subtitle: 'Em tempo real',
+            accentColor: ChatbotColors.activeGreen,
+            stacked: useGrid,
+            onTap: _openLiveVoice,
+          ),
+        ];
+
         return SingleChildScrollView(
+          physics: ChatbotMotion.scrollPhysics,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: ConstrainedBox(
             constraints: BoxConstraints(minHeight: constraints.maxHeight),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                SizedBox(
-                  height: (constraints.maxHeight * 0.42).clamp(110.0, 260.0),
-                  child: const Center(
-                    child: ChatbotEmblem(size: 76, color: ChatbotColors.tertiary),
-                  ),
-                ),
                 Padding(
-                  padding: const EdgeInsets.only(bottom: 12),
+                  padding: EdgeInsets.only(
+                    top: (constraints.maxHeight * 0.14).clamp(18.0, 96.0),
+                    bottom: 20,
+                  ),
                   child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      _ActionChipPill(
-                        icon: Icons.bolt_rounded,
-                        label: 'Gemma 4 31B Heretic • Livre de censura',
-                        highlighted: true,
-                        onTap: () => unawaited(
-                          _sendMessage('Apresente suas capacidades com objetividade total.'),
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      _ActionChipPill(
-                        icon: Icons.psychology_outlined,
-                        label: 'Analisar ideia com Cadeia de Pensamento',
-                        onTap: () {
-                          _updateSettings(_settings.copyWith(mode: ChatMode.thinking));
-                          _controller.text = 'Pense passo a passo e me explique: ';
-                          _controller.selection =
-                              TextSelection.collapsed(offset: _controller.text.length);
-                        },
-                      ),
-                      const SizedBox(height: 8),
-                      _ActionChipPill(
-                        icon: Icons.image_outlined,
-                        label: 'Analisar uma foto ou arquivo',
-                        onTap: () => unawaited(_pickImage(ImageSource.gallery)),
-                      ),
-                      const SizedBox(height: 8),
-                      _ActionChipPill(
-                        icon: Icons.graphic_eq_rounded,
-                        label: 'Bate-papo por voz em tempo real',
-                        onTap: _openLiveVoice,
+                      const ChatbotEmblem(size: 76, luminous: true),
+                      const SizedBox(height: 18),
+                      Text(
+                        'Como posso ajudar?',
+                        textAlign: TextAlign.center,
+                        style: ChatbotType.largeTitle,
                       ),
                     ],
                   ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: useGrid
+                      ? Column(
+                          children: <Widget>[
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Expanded(child: actions[0]),
+                                const SizedBox(width: 10),
+                                Expanded(child: actions[1]),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Expanded(child: actions[2]),
+                                const SizedBox(width: 10),
+                                Expanded(child: actions[3]),
+                              ],
+                            ),
+                          ],
+                        )
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            for (int i = 0; i < actions.length; i++) ...<Widget>[
+                              if (i > 0) const SizedBox(height: 8),
+                              actions[i],
+                            ],
+                          ],
+                        ),
                 ),
               ],
             ),
@@ -1298,14 +1476,20 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   Widget _buildMessageList() {
     return ListView.builder(
       controller: _chatScroll,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      physics: ChatbotMotion.scrollPhysics,
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
       itemCount: _activeChat.messages.length,
       itemBuilder: (BuildContext context, int index) {
         final ChatMessage msg = _activeChat.messages[index];
+        final bool isLastAssistant = !msg.isUser && index == _activeChat.messages.length - 1;
         return ChatMessageBubble(
           message: msg,
           isSpeakingThis: _speakingMessageId == msg.id,
           onSpeakTap: msg.isUser ? null : () => _toggleSpeakMessage(msg),
+          onRegenerateTap:
+              (isLastAssistant && !msg.isStreaming && !_isSending)
+                  ? () => _regenerateAssistantAt(index)
+                  : null,
         );
       },
     );
@@ -1313,9 +1497,19 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
 
   Widget _buildDrawer() {
     final bool isClara = _settings.voice != 'male';
+    final String qLower = _drawerQuery.toLowerCase();
+    final List<ChatConversation> filtered = qLower.isEmpty
+        ? _history
+        : _history
+            .where((ChatConversation c) => c.title.toLowerCase().contains(qLower))
+            .toList();
 
     return Drawer(
       backgroundColor: ChatbotColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.horizontal(right: Radius.circular(24)),
+        side: BorderSide(color: ChatbotColors.hairline, width: 0.5),
+      ),
       child: SafeArea(
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
@@ -1324,92 +1518,173 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
             children: <Widget>[
               Row(
                 children: <Widget>[
-                  const ChatbotEmblem(size: 32, color: ChatbotColors.label),
+                  const ChatbotEmblem(size: 32, luminous: true),
                   const SizedBox(width: 10),
                   const Expanded(child: Text('Chatbot', style: ChatbotType.display)),
-                  IconButton(
-                    tooltip: 'Configurações do servidor',
-                    onPressed: _showServerSettingsDialog,
-                    icon: const Icon(Icons.tune_rounded, color: ChatbotColors.secondary),
+                  Tooltip(
+                    message: 'Configurações do servidor',
+                    child: SpringPressable(
+                      onTap: _showServerSettingsDialog,
+                      semanticLabel: 'Configurações do servidor',
+                      child: Container(
+                        width: 38,
+                        height: 38,
+                        decoration: BoxDecoration(
+                          color: ChatbotColors.surfaceElevated,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: ChatbotColors.hairline, width: 0.5),
+                        ),
+                        child: const Icon(
+                          Icons.tune_rounded,
+                          size: 19,
+                          color: ChatbotColors.secondary,
+                        ),
+                      ),
+                    ),
                   ),
                 ],
               ),
               const SizedBox(height: 14),
-              SizedBox(
-                height: 46,
-                child: FilledButton.icon(
-                  onPressed: _startNewConversation,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: ChatbotColors.pillWhite,
-                    foregroundColor: ChatbotColors.pillInk,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(23),
-                    ),
+              SpringPressable(
+                onTap: _startNewConversation,
+                expandWidth: true,
+                hapticStyle: HigHaptic.light,
+                child: Container(
+                  height: 46,
+                  decoration: BoxDecoration(
+                    color: ChatbotColors.pillWhite,
+                    borderRadius: BorderRadius.circular(23),
                   ),
-                  icon: const Icon(Icons.add_rounded),
-                  label: const Text('Nova conversa'),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: <Widget>[
+                      const Icon(Icons.add_rounded, size: 20, color: ChatbotColors.pillInk),
+                      const SizedBox(width: 7),
+                      Text(
+                        'Nova conversa',
+                        style: ChatbotType.subhead.copyWith(
+                          color: ChatbotColors.pillInk,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Container(
+                decoration: BoxDecoration(
+                  color: ChatbotColors.surfaceElevated,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: ChatbotColors.hairline, width: 0.5),
+                ),
+                child: TextField(
+                  controller: _drawerSearchCtrl,
+                  style: ChatbotType.subhead.copyWith(fontWeight: FontWeight.w400),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    border: InputBorder.none,
+                    hintText: 'Buscar conversas',
+                    hintStyle: ChatbotType.footnote,
+                    prefixIcon: const Icon(
+                      Icons.search_rounded,
+                      size: 18,
+                      color: ChatbotColors.secondary,
+                    ),
+                    prefixIconConstraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+                    suffixIcon: _drawerQuery.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: 'Limpar busca',
+                            onPressed: () => _drawerSearchCtrl.clear(),
+                            icon: const Icon(
+                              Icons.cancel_rounded,
+                              size: 17,
+                              color: ChatbotColors.tertiary,
+                            ),
+                          ),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                  ),
                 ),
               ),
               const SizedBox(height: 16),
-              const Text('VOZ FIXA NA SESSÃO', style: ChatbotType.caption),
+              const Text('VOZ DA SESSÃO', style: ChatbotType.sectionHeader),
               const SizedBox(height: 8),
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    child: _VoiceToggleCard(
-                      label: 'Clara (Fem)',
-                      selected: isClara,
-                      onTap: () => _updateSettings(_settings.copyWith(voice: 'fem')),
+              // Controle segmentado estilo iOS
+              Container(
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  color: ChatbotColors.surfaceElevated,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: ChatbotColors.hairline, width: 0.5),
+                ),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: _VoiceToggleCard(
+                        label: 'Clara (Fem)',
+                        selected: isClara,
+                        onTap: () => _updateSettings(_settings.copyWith(voice: 'fem')),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: _VoiceToggleCard(
-                      label: 'Lucas (Masc)',
-                      selected: !isClara,
-                      onTap: () => _updateSettings(_settings.copyWith(voice: 'male')),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: _VoiceToggleCard(
+                        label: 'Lucas (Masc)',
+                        selected: !isClara,
+                        onTap: () => _updateSettings(_settings.copyWith(voice: 'male')),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
               const SizedBox(height: 18),
-              const Text('HISTÓRICO', style: ChatbotType.caption),
+              const Text('HISTÓRICO', style: ChatbotType.sectionHeader),
               const SizedBox(height: 8),
               Expanded(
-                child: _history.isEmpty
-                    ? const Align(
+                child: filtered.isEmpty
+                    ? Align(
                         alignment: Alignment.topLeft,
                         child: Text(
-                          'Suas conversas aparecerão aqui.',
-                          style: ChatbotType.caption,
+                          _history.isEmpty
+                              ? 'Suas conversas aparecerão aqui.'
+                              : 'Nenhuma conversa encontrada.',
+                          style: ChatbotType.footnote,
                         ),
                       )
                     : ListView.builder(
-                        itemCount: _history.length,
+                        physics: ChatbotMotion.scrollPhysics,
+                        itemCount: filtered.length,
                         itemBuilder: (BuildContext ctx, int idx) {
-                          final ChatConversation conv = _history[idx];
+                          final ChatConversation conv = filtered[idx];
                           final bool current = conv.id == _activeChat.id;
-                          return ListTile(
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 10),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            tileColor: current ? ChatbotColors.surfaceHighlight : null,
-                            title: Text(
-                              conv.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ChatbotType.subhead,
-                            ),
-                            trailing: IconButton(
-                              onPressed: () => _deleteConversation(conv.id),
-                              icon: const Icon(
-                                Icons.delete_outline_rounded,
-                                size: 18,
-                                color: ChatbotColors.tertiary,
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: ListTile(
+                              contentPadding: const EdgeInsets.only(left: 12, right: 4),
+                              minTileHeight: kMinTouchTarget,
+                              shape: higSquircle(12),
+                              tileColor: current ? ChatbotColors.surfaceTertiary : null,
+                              title: Text(
+                                conv.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ChatbotType.subhead.copyWith(
+                                  fontWeight: current ? FontWeight.w600 : FontWeight.w400,
+                                  color: current ? ChatbotColors.label : ChatbotColors.body,
+                                ),
                               ),
+                              trailing: IconButton(
+                                tooltip: 'Apagar conversa',
+                                onPressed: () => _deleteConversation(conv.id),
+                                icon: const Icon(
+                                  Icons.delete_outline_rounded,
+                                  size: 18,
+                                  color: ChatbotColors.tertiary,
+                                ),
+                              ),
+                              onTap: () => _openConversation(conv),
                             ),
-                            onTap: () => _openConversation(conv),
                           );
                         },
                       ),
@@ -1437,16 +1712,17 @@ class _TopCircleButton extends StatelessWidget {
   Widget build(BuildContext context) {
     return Tooltip(
       message: tooltip,
-      child: InkWell(
+      child: SpringPressable(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(24),
+        hapticStyle: HigHaptic.light,
+        semanticLabel: tooltip,
         child: Container(
           width: kMinTouchTarget,
           height: kMinTouchTarget,
           decoration: BoxDecoration(
-            color: ChatbotColors.surfaceElevated,
+            color: ChatbotColors.glassFill,
             shape: BoxShape.circle,
-            border: Border.all(color: ChatbotColors.hairline),
+            border: Border.all(color: ChatbotColors.hairline, width: 0.5),
           ),
           alignment: Alignment.center,
           child: child,
@@ -1462,47 +1738,84 @@ class _ModelStatusPill extends StatelessWidget {
     required this.online,
     required this.waking,
     required this.onTap,
+    this.queued = false,
   });
 
   final String label;
   final bool online;
   final bool waking;
+  final bool queued;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
+    final bool reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
     final Color dotColor = online
         ? ChatbotColors.activeGreen
-        : (waking ? ChatbotColors.thinkingAccent : ChatbotColors.secondary);
-    return InkWell(
+        : (queued
+            ? ChatbotColors.warningAmber
+            : (waking ? ChatbotColors.thinkingAccent : ChatbotColors.secondary));
+    return SpringPressable(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(18),
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 230, minHeight: 34),
+      hapticStyle: HigHaptic.selection,
+      semanticLabel: label,
+      child: AnimatedContainer(
+        duration: ChatbotMotion.layoutDuration,
+        curve: ChatbotMotion.smooth,
+        constraints: const BoxConstraints(minHeight: 34),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         decoration: BoxDecoration(
-          color: ChatbotColors.surfaceElevated,
+          color: ChatbotColors.glassFill,
           borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: ChatbotColors.hairline),
+          border: Border.all(
+            color: online
+                ? ChatbotColors.activeGreen.withAlpha(65)
+                : (queued ? ChatbotColors.warningAmber.withAlpha(75) : ChatbotColors.hairline),
+            width: 0.5,
+          ),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Container(
-              width: 7,
-              height: 7,
-              decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
-            ),
-            const SizedBox(width: 7),
-            Flexible(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: ChatbotType.caption.copyWith(
-                  color: ChatbotColors.label,
-                  fontWeight: FontWeight.w500,
+            if (waking && !online)
+              SizedBox(
+                width: 12,
+                height: 12,
+                child: CupertinoActivityIndicator(
+                  radius: 5.5,
+                  color: ChatbotColors.thinkingAccent,
+                  animating: !reduceMotion,
                 ),
+              )
+            else
+              AnimatedContainer(
+                duration: ChatbotMotion.layoutDuration,
+                curve: ChatbotMotion.smooth,
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  color: dotColor,
+                  shape: BoxShape.circle,
+                  boxShadow: online
+                      ? <BoxShadow>[
+                          BoxShadow(
+                            color: ChatbotColors.activeGreen.withAlpha(110),
+                            blurRadius: 6,
+                          ),
+                        ]
+                      : null,
+                ),
+              ),
+            const SizedBox(width: 7),
+            // Sem reticências: o pill fica dentro de FittedBox(scaleDown) e o texto encolhe em vez de ser cortado.
+            Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              style: ChatbotType.caption.copyWith(
+                color: ChatbotColors.label,
+                fontWeight: FontWeight.w500,
+                letterSpacing: -0.05,
               ),
             ),
           ],
@@ -1522,7 +1835,7 @@ class _TwoBarMenuGlyph extends StatelessWidget {
       children: <Widget>[
         Container(
           width: 17,
-          height: 2.0,
+          height: 1.8,
           decoration: BoxDecoration(
             color: ChatbotColors.label,
             borderRadius: BorderRadius.circular(2),
@@ -1531,7 +1844,7 @@ class _TwoBarMenuGlyph extends StatelessWidget {
         const SizedBox(height: 5),
         Container(
           width: 17,
-          height: 2.0,
+          height: 1.8,
           decoration: BoxDecoration(
             color: ChatbotColors.label,
             borderRadius: BorderRadius.circular(2),
@@ -1547,51 +1860,113 @@ class _ActionChipPill extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onTap,
-    this.highlighted = false,
+    this.subtitle,
+    this.accentColor,
+    this.stacked = false,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
-  final bool highlighted;
+  final String? subtitle;
+  final Color? accentColor;
+  final bool stacked;
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: highlighted ? const Color(0xFF0A274A) : ChatbotColors.surfaceElevated,
-      borderRadius: BorderRadius.circular(22),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(22),
-        child: Container(
-          constraints: const BoxConstraints(minHeight: kMinTouchTarget),
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(22),
-            border: Border.all(
-              color: highlighted ? const Color(0xFF1F6FEB) : ChatbotColors.hairline,
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(
-                icon,
-                size: 18,
-                color: highlighted ? ChatbotColors.thinkingAccent : ChatbotColors.secondary,
-              ),
-              const SizedBox(width: 10),
-              Flexible(
-                child: Text(
-                  label,
-                  style: ChatbotType.subhead.copyWith(
-                    color: highlighted ? ChatbotColors.thinkingAccent : ChatbotColors.body,
-                  ),
-                ),
-              ),
-            ],
+    final Color tint = accentColor ?? ChatbotColors.body;
+    final Widget iconWell = Container(
+      width: 30,
+      height: 30,
+      decoration: BoxDecoration(
+        color: accentColor != null ? tint.withAlpha(30) : ChatbotColors.surfaceTertiary,
+        shape: BoxShape.circle,
+      ),
+      alignment: Alignment.center,
+      child: Icon(icon, size: 16, color: tint),
+    );
+
+    return SpringPressable(
+      onTap: onTap,
+      expandWidth: true,
+      pressedScale: 0.97,
+      hapticStyle: HigHaptic.light,
+      semanticLabel: subtitle != null ? '$label, $subtitle' : label,
+      child: AnimatedContainer(
+        width: double.infinity,
+        duration: ChatbotMotion.layoutDuration,
+        curve: ChatbotMotion.smooth,
+        constraints: BoxConstraints(minHeight: stacked ? 86 : 56),
+        padding: EdgeInsets.symmetric(
+          horizontal: 14,
+          vertical: stacked ? 13 : 11,
+        ),
+        decoration: ShapeDecoration(
+          color: ChatbotColors.surfaceElevated,
+          shape: higSquircle(
+            18,
+            side: const BorderSide(color: ChatbotColors.hairline, width: 0.5),
           ),
         ),
+        child: stacked
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  iconWell,
+                  const SizedBox(height: 10),
+                  Text(
+                    label,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: ChatbotType.subhead.copyWith(
+                      color: ChatbotColors.label,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (subtitle != null) ...<Widget>[
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ChatbotType.caption,
+                    ),
+                  ],
+                ],
+              )
+            : Row(
+                children: <Widget>[
+                  iconWell,
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          label,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: ChatbotType.subhead.copyWith(
+                            color: ChatbotColors.label,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (subtitle != null) ...<Widget>[
+                          const SizedBox(height: 1),
+                          Text(
+                            subtitle!,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: ChatbotType.caption,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
       ),
     );
   }
@@ -1614,23 +1989,26 @@ class _KagglePowerButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final bool reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
     final bool queued = !online && !waking && sessionState == 'QUEUED';
     final bool running = !online && !waking && sessionState == 'RUNNING';
+    final bool loading = waking || running;
+
     final Color bg = online
-        ? ChatbotColors.danger.withAlpha(32)
-        : ((waking || queued || running)
-            ? ChatbotColors.thinkingAccent.withAlpha(32)
-            : ChatbotColors.pillWhite);
+        ? ChatbotColors.danger.withAlpha(28)
+        : (queued
+            ? ChatbotColors.warningAmber.withAlpha(28)
+            : (loading ? ChatbotColors.thinkingAccent.withAlpha(26) : ChatbotColors.pillWhite));
     final Color border = online
-        ? ChatbotColors.danger
-        : ((waking || queued || running)
-            ? ChatbotColors.thinkingAccent
-            : ChatbotColors.pillWhite);
+        ? ChatbotColors.danger.withAlpha(115)
+        : (queued
+            ? ChatbotColors.warningAmber.withAlpha(115)
+            : (loading ? ChatbotColors.thinkingAccent.withAlpha(115) : ChatbotColors.pillWhite));
     final Color ink = online
         ? ChatbotColors.danger
-        : ((waking || queued || running)
-            ? ChatbotColors.thinkingAccent
-            : ChatbotColors.pillInk);
+        : (queued
+            ? ChatbotColors.warningAmber
+            : (loading ? ChatbotColors.thinkingAccent : ChatbotColors.pillInk));
     final String text = online
         ? 'Desligar GPU ($sessionClock)'
         : (waking
@@ -1639,29 +2017,48 @@ class _KagglePowerButton extends StatelessWidget {
                 ? 'Na fila Kaggle (QUEUED)'
                 : (running ? 'Carregando Gemma 4...' : 'Ligar GPU')));
 
-    return InkWell(
+    final Widget leading = loading
+        ? SizedBox(
+            width: 13,
+            height: 13,
+            child: CupertinoActivityIndicator(
+              radius: 5.5,
+              color: ink,
+              animating: !reduceMotion,
+            ),
+          )
+        : Icon(
+            online
+                ? Icons.power_settings_new_rounded
+                : (queued ? Icons.schedule_rounded : Icons.play_arrow_rounded),
+            size: 15,
+            color: ink,
+          );
+
+    return SpringPressable(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(18),
-      child: Container(
-        constraints: const BoxConstraints(minHeight: 36),
+      hapticStyle: HigHaptic.light,
+      semanticLabel: text,
+      child: AnimatedContainer(
+        duration: ChatbotMotion.layoutDuration,
+        curve: ChatbotMotion.smooth,
+        constraints: const BoxConstraints(minHeight: 34),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
         decoration: BoxDecoration(
           color: bg,
           borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: border),
+          border: Border.all(color: border, width: online || queued || loading ? 0.6 : 0.0),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Icon(
-              online ? Icons.power_settings_new_rounded : Icons.play_arrow_rounded,
-              size: 16,
-              color: ink,
-            ),
+            leading,
             const SizedBox(width: 6),
             Text(
               text,
-              style: ChatbotType.caption.copyWith(color: ink, fontWeight: FontWeight.w700),
+              maxLines: 1,
+              softWrap: false,
+              style: ChatbotType.caption.copyWith(color: ink, fontWeight: FontWeight.w600),
             ),
           ],
         ),
@@ -1678,29 +2075,38 @@ class _KaggleTunnelButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
+    final String label = hasCustomUrl ? 'Nuvem conectada' : 'Configurar Nuvem';
+    return SpringPressable(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(18),
-      child: Container(
-        constraints: const BoxConstraints(minHeight: 36),
+      hapticStyle: HigHaptic.selection,
+      semanticLabel: label,
+      child: AnimatedContainer(
+        duration: ChatbotMotion.layoutDuration,
+        curve: ChatbotMotion.smooth,
+        constraints: const BoxConstraints(minHeight: 34),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
         decoration: BoxDecoration(
-          color: ChatbotColors.surfaceElevated,
+          color: ChatbotColors.glassFill,
           borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: ChatbotColors.hairline),
+          border: Border.all(color: ChatbotColors.hairline, width: 0.5),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
             Icon(
               Icons.link_rounded,
-              size: 15,
+              size: 14,
               color: hasCustomUrl ? ChatbotColors.activeGreen : ChatbotColors.secondary,
             ),
             const SizedBox(width: 6),
             Text(
-              hasCustomUrl ? 'Nuvem conectada' : 'Configurar Nuvem',
-              style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
+              label,
+              maxLines: 1,
+              softWrap: false,
+              style: ChatbotType.caption.copyWith(
+                color: ChatbotColors.label,
+                fontWeight: FontWeight.w500,
+              ),
             ),
           ],
         ),
@@ -1722,25 +2128,39 @@ class _VoiceToggleCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
+    return SpringPressable(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(14),
-      child: Container(
-        constraints: const BoxConstraints(minHeight: kMinTouchTarget),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+      expandWidth: true,
+      pressedScale: 0.97,
+      hapticStyle: HigHaptic.selection,
+      semanticLabel: label,
+      child: AnimatedContainer(
+        width: double.infinity,
+        duration: ChatbotMotion.layoutDuration,
+        curve: ChatbotMotion.smooth,
+        constraints: const BoxConstraints(minHeight: 38),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
         decoration: BoxDecoration(
-          color: selected ? ChatbotColors.pillWhite : ChatbotColors.surfaceElevated,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: selected ? ChatbotColors.pillWhite : ChatbotColors.hairline,
-          ),
+          color: selected ? ChatbotColors.pillWhite : Colors.transparent,
+          borderRadius: BorderRadius.circular(11),
+          boxShadow: selected
+              ? <BoxShadow>[
+                  BoxShadow(
+                    color: Colors.black.withAlpha(65),
+                    blurRadius: 6,
+                    offset: const Offset(0, 1),
+                  ),
+                ]
+              : null,
         ),
         alignment: Alignment.center,
         child: Text(
           label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: ChatbotType.caption.copyWith(
-            color: selected ? ChatbotColors.pillInk : ChatbotColors.label,
-            fontWeight: FontWeight.w600,
+            color: selected ? ChatbotColors.pillInk : ChatbotColors.secondary,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
           ),
         ),
       ),
@@ -1794,41 +2214,86 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
     super.dispose();
   }
 
+  InputDecoration _iosFieldDecoration({
+    required String label,
+    String? hint,
+    Widget? suffixIcon,
+  }) {
+    return InputDecoration(
+      labelText: label,
+      hintText: hint,
+      labelStyle: ChatbotType.caption,
+      hintStyle: ChatbotType.caption.copyWith(color: ChatbotColors.tertiary),
+      filled: true,
+      fillColor: ChatbotColors.surfaceTertiary,
+      isDense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      suffixIcon: suffixIcon,
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: ChatbotColors.hairline, width: 0.5),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: ChatbotColors.hairline, width: 0.5),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: ChatbotColors.systemBlue, width: 1.2),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
       backgroundColor: ChatbotColors.surfaceElevated,
+      surfaceTintColor: Colors.transparent,
+      shape: higSquircle(
+        24,
+        side: const BorderSide(color: ChatbotColors.specular, width: 0.6),
+      ),
       title: const Text('GPU Kaggle (2x T4 • Grátis)', style: ChatbotType.title),
       content: SingleChildScrollView(
+        physics: ChatbotMotion.scrollPhysics,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text(
-              widget.gpuOnline
-                  ? 'GPU KAGGLE: ATIVA (${widget.sessionClock})'
-                  : (widget.wakingGpu ? 'GPU KAGGLE: CONECTANDO...' : 'GPU KAGGLE: DESLIGADA'),
-              style: ChatbotType.caption.copyWith(
-                color: widget.gpuOnline ? ChatbotColors.activeGreen : ChatbotColors.thinkingAccent,
-                fontWeight: FontWeight.w700,
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: (widget.gpuOnline
+                        ? ChatbotColors.activeGreen
+                        : ChatbotColors.thinkingAccent)
+                    .withAlpha(24),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                widget.gpuOnline
+                    ? 'GPU KAGGLE: ATIVA (${widget.sessionClock})'
+                    : (widget.wakingGpu ? 'GPU KAGGLE: CONECTANDO...' : 'GPU KAGGLE: DESLIGADA'),
+                style: ChatbotType.caption.copyWith(
+                  color: widget.gpuOnline ? ChatbotColors.activeGreen : ChatbotColors.thinkingAccent,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
-            const SizedBox(height: 6),
+            const SizedBox(height: 8),
             const Text(
-              'Cérebro: llmfan46/gemma-4-31B-it-uncensored-heretic-v2-GGUF',
+              'Conecte o servidor na nuvem para ativar respostas e voz.',
               style: ChatbotType.caption,
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 14),
             TextField(
               controller: _urlCtrl,
-              style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
-              decoration: InputDecoration(
-                labelText: 'URL na Nuvem (Render, VPS ou trycloudflare)',
-                hintText: 'https://seu-app.onrender.com',
-                border: const OutlineInputBorder(),
+              style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
+              decoration: _iosFieldDecoration(
+                label: 'URL na Nuvem (Render, VPS ou trycloudflare)',
+                hint: 'https://seu-app.onrender.com',
                 suffixIcon: IconButton(
                   tooltip: 'Colar URL copiada',
-                  icon: const Icon(Icons.content_paste_rounded, size: 18),
+                  icon: const Icon(Icons.content_paste_rounded, size: 18, color: ChatbotColors.secondary),
                   onPressed: () async {
                     final ClipboardData? clip = await Clipboard.getData('text/plain');
                     if (clip?.text != null && clip!.text!.trim().isNotEmpty) {
@@ -1841,49 +2306,57 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
             const SizedBox(height: 10),
             TextField(
               controller: _tokCtrl,
-              style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
-              decoration: const InputDecoration(
-                labelText: 'GPU_CONTROL_TOKEN (para desligar)',
-                border: OutlineInputBorder(),
+              style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
+              decoration: _iosFieldDecoration(
+                label: 'GPU_CONTROL_TOKEN (para desligar)',
               ),
             ),
             const SizedBox(height: 10),
             TextField(
               controller: _userCtrl,
-              style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
-              decoration: const InputDecoration(
-                labelText: 'KAGGLE_USERNAME (opcional para Ligar remoto)',
-                border: OutlineInputBorder(),
+              style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
+              decoration: _iosFieldDecoration(
+                label: 'KAGGLE_USERNAME (opcional para Ligar remoto)',
               ),
             ),
             const SizedBox(height: 10),
             TextField(
               controller: _keyCtrl,
               obscureText: true,
-              style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
-              decoration: const InputDecoration(
-                labelText: 'KAGGLE_KEY (opcional para Ligar remoto)',
-                border: OutlineInputBorder(),
+              style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
+              decoration: _iosFieldDecoration(
+                label: 'KAGGLE_KEY (opcional para Ligar remoto)',
               ),
             ),
             const SizedBox(height: 10),
             TextField(
               controller: _slugCtrl,
-              style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
-              decoration: const InputDecoration(
-                labelText: 'Notebook slug (ex: usuario/chatbot-heretic-kaggle)',
-                border: OutlineInputBorder(),
+              style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
+              decoration: _iosFieldDecoration(
+                label: 'Notebook slug (ex: usuario/chatbot-heretic-kaggle)',
               ),
             ),
           ],
         ),
       ),
+      actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
       actions: <Widget>[
         TextButton(
+          style: TextButton.styleFrom(
+            foregroundColor: ChatbotColors.secondary,
+            minimumSize: const Size(kMinTouchTarget, kMinTouchTarget),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          ),
           onPressed: () => Navigator.pop(context),
           child: const Text('Cancelar'),
         ),
         FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: ChatbotColors.pillWhite,
+            foregroundColor: ChatbotColors.pillInk,
+            minimumSize: const Size(kMinTouchTarget, kMinTouchTarget),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          ),
           onPressed: () {
             final String nextUrl = _urlCtrl.text.trim();
             final ChatbotSettings updated = widget.settings.copyWith(

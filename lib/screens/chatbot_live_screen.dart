@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/cupertino.dart' show CupertinoActivityIndicator;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:record/record.dart';
@@ -10,8 +11,10 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import '../audio/hifi_pcm_player.dart';
 import '../models/chat_models.dart';
 import '../services/chatbot_api.dart';
+import '../theme/chatbot_motion.dart';
 import '../theme/chatbot_tokens.dart';
 import '../widgets/chatbot_emblem.dart';
+import '../widgets/spring_pressable.dart';
 
 /// Tela de conversa por voz em tempo real (Full-Duplex Hi-Fi Media Audio, sem chiado de ligação).
 class ChatbotLiveScreen extends StatefulWidget {
@@ -556,29 +559,36 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
       context: context,
       backgroundColor: ChatbotColors.surfaceElevated,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+        side: BorderSide(color: ChatbotColors.specular, width: 0.5),
       ),
       builder: (BuildContext ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            ListTile(
-              leading: const Icon(Icons.photo_camera_outlined, color: ChatbotColors.label),
-              title: const Text('Câmera', style: ChatbotType.subhead),
-              onTap: () {
-                Navigator.pop(ctx);
-                unawaited(_pickImage(ImageSource.camera));
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.photo_outlined, color: ChatbotColors.label),
-              title: const Text('Galeria', style: ChatbotType.subhead),
-              onTap: () {
-                Navigator.pop(ctx);
-                unawaited(_pickImage(ImageSource.gallery));
-              },
-            ),
-          ],
+        child: Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              const HigSheetGrabber(),
+              ListTile(
+                minTileHeight: 50,
+                leading: const Icon(Icons.photo_camera_outlined, color: ChatbotColors.label),
+                title: const Text('Câmera', style: ChatbotType.subhead),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  unawaited(_pickImage(ImageSource.camera));
+                },
+              ),
+              ListTile(
+                minTileHeight: 50,
+                leading: const Icon(Icons.photo_outlined, color: ChatbotColors.label),
+                title: const Text('Galeria', style: ChatbotType.subhead),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  unawaited(_pickImage(ImageSource.gallery));
+                },
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -594,6 +604,8 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
   Widget build(BuildContext context) {
     final bool isThinking = _settings.mode == ChatMode.thinking;
     final bool isClara = _settings.voice != 'male';
+    final bool reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final bool hasDraft = _textController.text.trim().isNotEmpty || _pendingImageBytes != null;
 
     return Scaffold(
       backgroundColor: ChatbotColors.background,
@@ -601,47 +613,86 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
         child: Column(
           children: <Widget>[
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
               child: Row(
                 children: <Widget>[
-                  SizedBox(
-                    width: kMinTouchTarget,
-                    height: kMinTouchTarget,
-                    child: IconButton(
-                      tooltip: 'Voltar ao chat',
-                      onPressed: () => Navigator.of(context).pop(_messages),
-                      icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 18),
-                      color: ChatbotColors.label,
+                  Tooltip(
+                    message: 'Voltar ao chat',
+                    child: SpringPressable(
+                      onTap: () => Navigator.of(context).pop(_messages),
+                      hapticStyle: HigHaptic.light,
+                      semanticLabel: 'Voltar ao chat',
+                      child: Container(
+                        width: kMinTouchTarget,
+                        height: kMinTouchTarget,
+                        decoration: BoxDecoration(
+                          color: ChatbotColors.glassFill,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: ChatbotColors.hairline, width: 0.5),
+                        ),
+                        alignment: Alignment.center,
+                        child: const Icon(
+                          Icons.arrow_back_ios_new_rounded,
+                          size: 17,
+                          color: ChatbotColors.label,
+                        ),
+                      ),
                     ),
                   ),
+                  const SizedBox(width: 10),
                   Expanded(
                     child: Column(
                       children: <Widget>[
                         const Text('Modo Voz ao Vivo', style: ChatbotType.title),
                         const SizedBox(height: 2),
-                        Text(
-                          _statusText,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ChatbotType.caption.copyWith(
-                            color: _hasError
-                                ? ChatbotColors.danger
-                                : (_connected ? ChatbotColors.activeGreen : ChatbotColors.secondary),
-                          ),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: <Widget>[
+                            if (_connecting) ...<Widget>[
+                              CupertinoActivityIndicator(
+                                radius: 5.5,
+                                color: ChatbotColors.thinkingAccent,
+                                animating: !reduceMotion,
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            Flexible(
+                              child: Text(
+                                _statusText,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ChatbotType.caption.copyWith(
+                                  color: _hasError
+                                      ? ChatbotColors.danger
+                                      : (_connected
+                                          ? ChatbotColors.activeGreen
+                                          : ChatbotColors.secondary),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ],
                     ),
                   ),
+                  const SizedBox(width: 10),
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    constraints: const BoxConstraints(minHeight: 32),
+                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
                     decoration: BoxDecoration(
-                      color: ChatbotColors.surfaceElevated,
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: ChatbotColors.hairline),
+                      color: ChatbotColors.glassFill,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: ChatbotColors.hairline, width: 0.5),
                     ),
+                    alignment: Alignment.center,
                     child: Text(
                       _formatClock(_elapsedSeconds),
-                      style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
+                      style: ChatbotType.caption.copyWith(
+                        color: ChatbotColors.label,
+                        fontWeight: FontWeight.w500,
+                        fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+                      ),
                     ),
                   ),
                 ],
@@ -650,68 +701,111 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
 
             // Controles explícitos: Voz fixa travada (nunca alterna sozinha) + Modo Pensar
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: <Widget>[
-                    _VoiceChip(
-                      label: 'Voz Clara (Fixa)',
-                      selected: isClara,
-                      onTap: () => _selectFixedVoice('fem'),
-                    ),
-                    const SizedBox(width: 8),
-                    _VoiceChip(
-                      label: 'Voz Lucas (Fixa)',
-                      selected: !isClara,
-                      onTap: () => _selectFixedVoice('male'),
-                    ),
-                    const SizedBox(width: 8),
-                    _VoiceChip(
-                      label: isThinking ? 'Pensar Ativo' : 'Rápido',
-                      icon: isThinking ? Icons.psychology_outlined : Icons.bolt_rounded,
-                      selected: isThinking,
-                      accentColor: ChatbotColors.thinkingAccent,
-                      onTap: _toggleThinkingMode,
-                    ),
-                  ],
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              child: Center(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  physics: ChatbotMotion.scrollPhysics,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      _VoiceChip(
+                        label: 'Voz Clara (Fixa)',
+                        selected: isClara,
+                        onTap: () => _selectFixedVoice('fem'),
+                      ),
+                      const SizedBox(width: 8),
+                      _VoiceChip(
+                        label: 'Voz Lucas (Fixa)',
+                        selected: !isClara,
+                        onTap: () => _selectFixedVoice('male'),
+                      ),
+                      const SizedBox(width: 8),
+                      _VoiceChip(
+                        label: isThinking ? 'Pensar Ativo' : 'Rápido',
+                        icon: isThinking ? Icons.psychology_outlined : Icons.bolt_rounded,
+                        selected: isThinking,
+                        accentColor: ChatbotColors.thinkingAccent,
+                        onTap: _toggleThinkingMode,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
 
-            // Orbe Reativo OLED Hi-Fi
+            // Orbe Reativo OLED com anéis translúcidos concêntricos (respeita Reduzir Movimento)
             Padding(
-              padding: const EdgeInsets.symmetric(vertical: 10),
+              padding: const EdgeInsets.symmetric(vertical: 12),
               child: AnimatedBuilder(
                 animation: _pulseCtrl,
                 builder: (BuildContext context, _) {
+                  final double pulse = reduceMotion ? 0.0 : _pulseCtrl.value;
+                  final double level = reduceMotion ? 0.0 : _voiceLevel;
                   final double scale = 1.0 +
-                      (_pulseCtrl.value * 0.04) +
-                      (_voiceLevel * 0.14) +
-                      (_aiTurnActive ? 0.05 : 0.0);
-                  final Color ringColor = _aiTurnActive
-                      ? ChatbotColors.label
-                      : (_connected ? ChatbotColors.thinkingAccent : ChatbotColors.tertiary);
-                  return Transform.scale(
-                    scale: scale,
-                    child: Container(
-                      width: 118,
-                      height: 118,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: ChatbotColors.surface,
-                        border: Border.all(color: ringColor.withAlpha(185), width: 2.5),
-                        boxShadow: <BoxShadow>[
-                          BoxShadow(
-                            color: ringColor.withAlpha(45),
-                            blurRadius: 34,
-                            spreadRadius: 4,
-                          ),
-                        ],
-                      ),
+                      (pulse * 0.035) +
+                      (level * 0.13) +
+                      (_aiTurnActive && !reduceMotion ? 0.04 : 0.0);
+                  final Color auraColor = _hasError
+                      ? ChatbotColors.danger
+                      : (_aiTurnActive
+                          ? ChatbotColors.label
+                          : (_connected
+                              ? ChatbotColors.thinkingAccent
+                              : ChatbotColors.systemBlue));
+                  return SizedBox(
+                    width: 142,
+                    height: 142,
+                    child: Stack(
                       alignment: Alignment.center,
-                      child: ChatbotEmblem(size: 56, color: ringColor),
+                      children: <Widget>[
+                        Transform.scale(
+                          scale: 1.0 + (pulse * 0.08) + (level * 0.18),
+                          child: Container(
+                            width: 132,
+                            height: 132,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              gradient: RadialGradient(
+                                colors: <Color>[
+                                  auraColor.withAlpha(_connected || _aiTurnActive ? 44 : 22),
+                                  auraColor.withAlpha(10),
+                                  Colors.transparent,
+                                ],
+                                stops: const <double>[0.2, 0.65, 1.0],
+                              ),
+                            ),
+                          ),
+                        ),
+                        Transform.scale(
+                          scale: scale,
+                          child: Container(
+                            width: 112,
+                            height: 112,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: ChatbotColors.surface,
+                              border: Border.all(
+                                color: auraColor.withAlpha(_connected ? 95 : 48),
+                                width: 0.75,
+                              ),
+                              boxShadow: <BoxShadow>[
+                                BoxShadow(
+                                  color: auraColor.withAlpha(_connected ? 38 : 16),
+                                  blurRadius: 28,
+                                  spreadRadius: 2,
+                                ),
+                              ],
+                            ),
+                            alignment: Alignment.center,
+                            child: ChatbotEmblem(
+                              size: 74,
+                              color: auraColor,
+                              luminous: true,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   );
                 },
@@ -723,18 +817,22 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
               child: Container(
                 margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
                 padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
+                decoration: ShapeDecoration(
                   color: ChatbotColors.surface,
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(color: ChatbotColors.hairline),
+                  shape: higSquircle(
+                    22,
+                    side: const BorderSide(color: ChatbotColors.hairline, width: 0.5),
+                  ),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
                     if (_liveThinking.isNotEmpty) ...<Widget>[
-                      InkWell(
+                      SpringPressable(
                         onTap: () => setState(() => _thinkingExpanded = !_thinkingExpanded),
-                        borderRadius: BorderRadius.circular(10),
+                        pressedScale: 0.98,
+                        expandWidth: true,
+                        hapticStyle: HigHaptic.selection,
                         child: Padding(
                           padding: const EdgeInsets.symmetric(vertical: 4),
                           child: Row(
@@ -747,50 +845,63 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
                               const SizedBox(width: 6),
                               const Expanded(
                                 child: Text(
-                                  'Cadeia de pensamento (Gemma 4)',
+                                  'Cadeia de pensamento',
                                   style: ChatbotType.caption,
                                 ),
                               ),
-                              Icon(
-                                _thinkingExpanded ? Icons.expand_less : Icons.expand_more,
-                                size: 18,
-                                color: ChatbotColors.secondary,
+                              AnimatedRotation(
+                                turns: _thinkingExpanded ? 0.5 : 0.0,
+                                duration: ChatbotMotion.microDuration,
+                                curve: ChatbotMotion.smooth,
+                                child: const Icon(
+                                  Icons.expand_more_rounded,
+                                  size: 18,
+                                  color: ChatbotColors.secondary,
+                                ),
                               ),
                             ],
                           ),
                         ),
                       ),
-                      if (_thinkingExpanded)
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxHeight: 110),
-                          child: SingleChildScrollView(
-                            padding: const EdgeInsets.only(bottom: 8),
-                            child: Text(
-                              _liveThinking,
-                              style: ChatbotType.caption.copyWith(fontStyle: FontStyle.italic),
-                            ),
-                          ),
-                        ),
-                      const Divider(color: ChatbotColors.hairline, height: 12),
+                      AnimatedSize(
+                        duration: ChatbotMotion.layoutDuration,
+                        curve: ChatbotMotion.smooth,
+                        alignment: Alignment.topCenter,
+                        child: _thinkingExpanded
+                            ? ConstrainedBox(
+                                constraints: const BoxConstraints(maxHeight: 110),
+                                child: SingleChildScrollView(
+                                  physics: ChatbotMotion.scrollPhysics,
+                                  padding: const EdgeInsets.only(bottom: 8),
+                                  child: Text(
+                                    _liveThinking,
+                                    style: ChatbotType.caption.copyWith(fontStyle: FontStyle.italic),
+                                  ),
+                                ),
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                      const Divider(color: ChatbotColors.hairline, height: 12, thickness: 0.5),
                     ],
                     Expanded(
                       child: _messages.isEmpty
                           ? Center(
                               child: Text(
                                 _connecting
-                                    ? 'Preparando áudio Hi-Fi sem ruído de chamada...'
-                                    : 'Pode falar naturalmente. Se você interromper no meio, eu paro na hora.',
+                                    ? 'Preparando áudio de alta definição...'
+                                    : 'Fale naturalmente. Se interromper no meio, eu paro na hora.',
                                 textAlign: TextAlign.center,
-                                style: ChatbotType.caption,
+                                style: ChatbotType.footnote,
                               ),
                             )
                           : ListView.builder(
                               controller: _transcriptScroll,
+                              physics: ChatbotMotion.scrollPhysics,
                               itemCount: _messages.length,
                               itemBuilder: (BuildContext ctx, int idx) {
                                 final ChatMessage m = _messages[idx];
                                 return Padding(
-                                  padding: const EdgeInsets.only(bottom: 10),
+                                  padding: const EdgeInsets.only(bottom: 12),
                                   child: Column(
                                     crossAxisAlignment: CrossAxisAlignment.start,
                                     children: <Widget>[
@@ -808,6 +919,7 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
                                         m.text.isEmpty ? '...' : m.text,
                                         style: ChatbotType.subhead.copyWith(
                                           color: ChatbotColors.body,
+                                          fontWeight: FontWeight.w400,
                                         ),
                                       ),
                                     ],
@@ -824,26 +936,41 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
             if (_pendingImageBytes != null)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-                child: Row(
-                  children: <Widget>[
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(10),
-                      child: Image.memory(
-                        _pendingImageBytes!,
-                        width: 48,
-                        height: 48,
-                        fit: BoxFit.cover,
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(8, 6, 4, 6),
+                  decoration: ShapeDecoration(
+                    color: ChatbotColors.surfaceElevated,
+                    shape: higSquircle(
+                      16,
+                      side: const BorderSide(color: ChatbotColors.hairline, width: 0.5),
+                    ),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(10),
+                        child: Image.memory(
+                          _pendingImageBytes!,
+                          width: 44,
+                          height: 44,
+                          fit: BoxFit.cover,
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 10),
-                    const Expanded(
-                      child: Text('Foto pronta para enviar na voz ao vivo', style: ChatbotType.caption),
-                    ),
-                    IconButton(
-                      onPressed: () => setState(() => _pendingImageBytes = null),
-                      icon: const Icon(Icons.close_rounded, color: ChatbotColors.secondary),
-                    ),
-                  ],
+                      const SizedBox(width: 10),
+                      const Expanded(
+                        child: Text('Foto pronta para enviar', style: ChatbotType.caption),
+                      ),
+                      SpringPressable(
+                        onTap: () => setState(() => _pendingImageBytes = null),
+                        semanticLabel: 'Remover foto',
+                        child: const Icon(
+                          Icons.close_rounded,
+                          size: 18,
+                          color: ChatbotColors.secondary,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
 
@@ -854,52 +981,92 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
                 children: <Widget>[
                   Row(
                     children: <Widget>[
-                      SizedBox(
-                        width: kMinTouchTarget,
-                        height: kMinTouchTarget,
-                        child: IconButton(
-                          onPressed: _openAttachmentSheet,
-                          style: IconButton.styleFrom(
-                            backgroundColor: ChatbotColors.surfaceElevated,
+                      Tooltip(
+                        message: 'Anexar foto',
+                        child: SpringPressable(
+                          onTap: _openAttachmentSheet,
+                          hapticStyle: HigHaptic.light,
+                          semanticLabel: 'Anexar foto',
+                          child: Container(
+                            width: kMinTouchTarget,
+                            height: kMinTouchTarget,
+                            decoration: BoxDecoration(
+                              color: ChatbotColors.surfaceElevated,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: ChatbotColors.hairline, width: 0.5),
+                            ),
+                            alignment: Alignment.center,
+                            child: const Icon(
+                              Icons.add_photo_alternate_outlined,
+                              size: 20,
+                              color: ChatbotColors.label,
+                            ),
                           ),
-                          icon: const Icon(Icons.add_photo_alternate_outlined, size: 20),
-                          color: ChatbotColors.label,
                         ),
                       ),
                       const SizedBox(width: 8),
                       Expanded(
                         child: TextField(
                           controller: _textController,
-                          style: ChatbotType.subhead,
+                          style: ChatbotType.subhead.copyWith(fontWeight: FontWeight.w400),
                           textInputAction: TextInputAction.send,
                           onSubmitted: (_) => _sendInlineMessage(),
                           decoration: InputDecoration(
                             hintText: 'Enviar mensagem na voz ao vivo...',
-                            hintStyle: ChatbotType.caption,
+                            hintStyle: ChatbotType.footnote,
                             filled: true,
                             fillColor: ChatbotColors.surfaceElevated,
                             isDense: true,
                             contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 14,
+                              horizontal: 15,
                               vertical: 12,
                             ),
                             border: OutlineInputBorder(
                               borderRadius: BorderRadius.circular(22),
-                              borderSide: BorderSide.none,
+                              borderSide: const BorderSide(
+                                color: ChatbotColors.hairline,
+                                width: 0.5,
+                              ),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(22),
+                              borderSide: const BorderSide(
+                                color: ChatbotColors.hairline,
+                                width: 0.5,
+                              ),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(22),
+                              borderSide: const BorderSide(
+                                color: ChatbotColors.specular,
+                                width: 0.8,
+                              ),
                             ),
                           ),
                         ),
                       ),
                       const SizedBox(width: 8),
-                      SizedBox(
-                        width: kMinTouchTarget,
-                        height: kMinTouchTarget,
-                        child: IconButton(
-                          onPressed: _sendInlineMessage,
-                          style: IconButton.styleFrom(
-                            backgroundColor: ChatbotColors.pillWhite,
+                      Tooltip(
+                        message: 'Enviar mensagem',
+                        child: SpringPressable(
+                          onTap: _connected && hasDraft ? _sendInlineMessage : null,
+                          enabled: _connected && hasDraft,
+                          hapticStyle: HigHaptic.medium,
+                          semanticLabel: 'Enviar mensagem',
+                          child: Container(
+                            width: kMinTouchTarget,
+                            height: kMinTouchTarget,
+                            decoration: const BoxDecoration(
+                              color: ChatbotColors.pillWhite,
+                              shape: BoxShape.circle,
+                            ),
+                            alignment: Alignment.center,
+                            child: const Icon(
+                              Icons.arrow_upward_rounded,
+                              color: ChatbotColors.pillInk,
+                              size: 20,
+                            ),
                           ),
-                          icon: const Icon(Icons.arrow_upward_rounded, color: ChatbotColors.pillInk),
                         ),
                       ),
                     ],
@@ -908,57 +1075,87 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
                   Row(
                     children: <Widget>[
                       Expanded(
-                        child: SizedBox(
-                          height: 46,
-                          child: OutlinedButton.icon(
-                            onPressed: _hasError
-                                ? () => unawaited(_bootSession())
-                                : () {
-                                    setState(() {
-                                      _paused = !_paused;
-                                      _statusText =
-                                          _paused ? 'Microfone pausado' : 'Ouvindo você';
-                                    });
-                                  },
-                            style: OutlinedButton.styleFrom(
-                              backgroundColor: ChatbotColors.surfaceElevated,
-                              side: const BorderSide(color: ChatbotColors.hairline),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(23),
-                              ),
+                        child: SpringPressable(
+                          expandWidth: true,
+                          hapticStyle: HigHaptic.light,
+                          onTap: _hasError
+                              ? () => unawaited(_bootSession())
+                              : () {
+                                  setState(() {
+                                    _paused = !_paused;
+                                    _statusText =
+                                        _paused ? 'Microfone pausado' : 'Ouvindo você';
+                                  });
+                                },
+                          child: Container(
+                            width: double.infinity,
+                            height: 48,
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                            decoration: BoxDecoration(
+                              color: ChatbotColors.surfaceElevated,
+                              borderRadius: BorderRadius.circular(24),
+                              border: Border.all(color: ChatbotColors.hairline, width: 0.5),
                             ),
-                            icon: Icon(
-                              _hasError
-                                  ? Icons.refresh_rounded
-                                  : (_paused ? Icons.mic_rounded : Icons.pause_rounded),
-                              color: ChatbotColors.label,
-                              size: 18,
-                            ),
-                            label: Text(
-                              _hasError
-                                  ? 'Reconectar'
-                                  : (_paused ? 'Retomar microfone' : 'Pausar microfone'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ChatbotType.subhead,
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: <Widget>[
+                                Icon(
+                                  _hasError
+                                      ? Icons.refresh_rounded
+                                      : (_paused ? Icons.mic_rounded : Icons.pause_rounded),
+                                  color: ChatbotColors.label,
+                                  size: 18,
+                                ),
+                                const SizedBox(width: 8),
+                                Flexible(
+                                  child: Text(
+                                    _hasError
+                                        ? 'Reconectar'
+                                        : (_paused ? 'Retomar microfone' : 'Pausar microfone'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ChatbotType.subhead,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         ),
                       ),
                       const SizedBox(width: 10),
-                      SizedBox(
-                        height: 46,
-                        child: FilledButton.icon(
-                          onPressed: () => Navigator.of(context).pop(_messages),
-                          style: FilledButton.styleFrom(
-                            backgroundColor: ChatbotColors.danger.withAlpha(42),
-                            foregroundColor: ChatbotColors.danger,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(23),
+                      SpringPressable(
+                        hapticStyle: HigHaptic.medium,
+                        onTap: () => Navigator.of(context).pop(_messages),
+                        semanticLabel: 'Encerrar',
+                        child: Container(
+                          height: 48,
+                          padding: const EdgeInsets.symmetric(horizontal: 18),
+                          decoration: BoxDecoration(
+                            color: ChatbotColors.danger.withAlpha(38),
+                            borderRadius: BorderRadius.circular(24),
+                            border: Border.all(
+                              color: ChatbotColors.danger.withAlpha(110),
+                              width: 0.6,
                             ),
                           ),
-                          icon: const Icon(Icons.call_end_rounded, size: 18),
-                          label: const Text('Encerrar'),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              const Icon(
+                                Icons.call_end_rounded,
+                                size: 18,
+                                color: ChatbotColors.danger,
+                              ),
+                              const SizedBox(width: 7),
+                              Text(
+                                'Encerrar',
+                                style: ChatbotType.subhead.copyWith(
+                                  color: ChatbotColors.danger,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ],
@@ -990,16 +1187,21 @@ class _VoiceChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
+    return SpringPressable(
       onTap: onTap,
-      child: Container(
-        constraints: const BoxConstraints(minHeight: 36),
+      hapticStyle: HigHaptic.selection,
+      semanticLabel: label,
+      child: AnimatedContainer(
+        duration: ChatbotMotion.layoutDuration,
+        curve: ChatbotMotion.smooth,
+        constraints: const BoxConstraints(minHeight: 34),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
         decoration: BoxDecoration(
-          color: selected ? accentColor.withAlpha(28) : ChatbotColors.surfaceElevated,
+          color: selected ? accentColor.withAlpha(28) : ChatbotColors.glassFill,
           borderRadius: BorderRadius.circular(18),
           border: Border.all(
-            color: selected ? accentColor : ChatbotColors.hairline,
+            color: selected ? accentColor.withAlpha(130) : ChatbotColors.hairline,
+            width: 0.6,
           ),
         ),
         child: Row(
@@ -1013,7 +1215,7 @@ class _VoiceChip extends StatelessWidget {
               label,
               style: ChatbotType.caption.copyWith(
                 color: selected ? ChatbotColors.label : ChatbotColors.secondary,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
               ),
             ),
           ],

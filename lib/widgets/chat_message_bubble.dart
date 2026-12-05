@@ -1,20 +1,31 @@
+import 'package:flutter/cupertino.dart' show CupertinoActivityIndicator;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/chat_models.dart';
+import '../theme/chatbot_motion.dart';
 import '../theme/chatbot_tokens.dart';
+import 'spring_pressable.dart';
 
+/// Bolha de mensagem refinada segundo a Apple HIG:
+/// - bolha do usuário com curvatura contínua (squircle) e largura confortável;
+/// - resposta do assistente limpa, sem caixas desnecessárias (Deference: conteúdo é o herói);
+/// - formatação leve de Markdown (negrito, itálico, código inline e blocos de código copiáveis);
+/// - cadeia de pensamento expansível com mola criticamente amortecida e chevron rotativo;
+/// - ações silenciosas (`Copiar`, `Ouvir`, `Regenerar`) com alvo mínimo de 44×44 pt.
 class ChatMessageBubble extends StatefulWidget {
   const ChatMessageBubble({
     super.key,
     required this.message,
     this.isSpeakingThis = false,
     this.onSpeakTap,
+    this.onRegenerateTap,
   });
 
   final ChatMessage message;
   final bool isSpeakingThis;
   final VoidCallback? onSpeakTap;
+  final VoidCallback? onRegenerateTap;
 
   @override
   State<ChatMessageBubble> createState() => _ChatMessageBubbleState();
@@ -23,6 +34,16 @@ class ChatMessageBubble extends StatefulWidget {
 class _ChatMessageBubbleState extends State<ChatMessageBubble> {
   bool _thoughtExpanded = false;
   bool _copied = false;
+
+  Widget _wrapAnimatedSize({required bool reduceMotion, required Widget child}) {
+    if (reduceMotion) return child;
+    return AnimatedSize(
+      duration: ChatbotMotion.layoutDuration,
+      curve: ChatbotMotion.smooth,
+      alignment: Alignment.topCenter,
+      child: child,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -39,12 +60,14 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.80),
         child: Container(
-          margin: const EdgeInsets.only(bottom: 16),
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          decoration: BoxDecoration(
+          margin: const EdgeInsets.only(bottom: 18),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+          decoration: ShapeDecoration(
             color: ChatbotColors.userBubble,
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: ChatbotColors.hairline, width: 0.7),
+            shape: higSquircle(
+              20,
+              side: const BorderSide(color: ChatbotColors.hairline, width: 0.5),
+            ),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -52,17 +75,17 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
             children: <Widget>[
               if (m.imageBytes != null) ...<Widget>[
                 ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  child: Image.memory(m.imageBytes!, height: 150, fit: BoxFit.cover),
+                  borderRadius: BorderRadius.circular(14),
+                  child: Image.memory(m.imageBytes!, height: 156, fit: BoxFit.cover),
                 ),
                 const SizedBox(height: 8),
               ],
               if (m.fileName != null && m.fileName!.isNotEmpty) ...<Widget>[
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: ChatbotColors.surface,
-                    borderRadius: BorderRadius.circular(10),
+                  decoration: ShapeDecoration(
+                    color: ChatbotColors.surfaceElevated,
+                    shape: higSquircle(10),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -81,7 +104,11 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                 ),
                 const SizedBox(height: 8),
               ],
-              if (m.text.isNotEmpty) Text(m.text, style: ChatbotType.body.copyWith(color: ChatbotColors.label)),
+              if (m.text.isNotEmpty)
+                Text(
+                  m.text,
+                  style: ChatbotType.body.copyWith(color: ChatbotColors.label),
+                ),
             ],
           ),
         ),
@@ -93,101 +120,131 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
     final ChatMessage m = widget.message;
     final bool hasThinking = m.thinking.trim().isNotEmpty;
     final bool stillThinking = m.isStreaming && hasThinking && m.text.isEmpty;
+    final bool expanded = _thoughtExpanded || stillThinking;
+    final bool reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
 
     return Padding(
-      padding: const EdgeInsets.only(bottom: 22),
+      padding: const EdgeInsets.only(bottom: 24, left: 2, right: 2),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           if (hasThinking) ...<Widget>[
-            GestureDetector(
+            SpringPressable(
               onTap: () => setState(() => _thoughtExpanded = !_thoughtExpanded),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                decoration: BoxDecoration(
-                  color: ChatbotColors.surfaceElevated,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: ChatbotColors.hairline, width: 0.7),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Icon(
-                          Icons.psychology_alt_outlined,
-                          size: 16,
-                          color: stillThinking ? ChatbotColors.thinkingAccent : ChatbotColors.secondary,
-                        ),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Text(
-                            stillThinking
-                                ? 'Pensando em tempo real...'
-                                : 'Cadeia de pensamento${m.thinkingMs > 0 ? ' • ${(m.thinkingMs / 1000).toStringAsFixed(1)}s' : ''}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ChatbotType.caption.copyWith(
-                              color: stillThinking ? ChatbotColors.thinkingAccent : ChatbotColors.secondary,
-                              fontWeight: FontWeight.w600,
+              pressedScale: 0.985,
+              hapticStyle: HigHaptic.selection,
+              child: _wrapAnimatedSize(
+                reduceMotion: reduceMotion,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+                  decoration: ShapeDecoration(
+                    color: ChatbotColors.surfaceElevated,
+                    shape: higSquircle(
+                      14,
+                      side: BorderSide(
+                        color: stillThinking
+                            ? ChatbotColors.thinkingAccent.withAlpha(110)
+                            : ChatbotColors.hairline,
+                        width: 0.6,
+                      ),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          if (stillThinking)
+                            CupertinoActivityIndicator(
+                              radius: 6.5,
+                              color: ChatbotColors.thinkingAccent,
+                              animating: !reduceMotion,
+                            )
+                          else
+                            const Icon(
+                              Icons.psychology_alt_outlined,
+                              size: 16,
+                              color: ChatbotColors.secondary,
+                            ),
+                          const SizedBox(width: 7),
+                          Flexible(
+                            child: Text(
+                              stillThinking
+                                  ? 'Pensando...'
+                                  : 'Cadeia de pensamento${m.thinkingMs > 0 ? ' • ${(m.thinkingMs / 1000).toStringAsFixed(1)}s' : ''}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ChatbotType.caption.copyWith(
+                                color: stillThinking
+                                    ? ChatbotColors.thinkingAccent
+                                    : ChatbotColors.secondary,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 6),
-                        Icon(
-                          _thoughtExpanded ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded,
-                          size: 16,
-                          color: ChatbotColors.secondary,
+                          const SizedBox(width: 6),
+                          AnimatedRotation(
+                            turns: expanded ? 0.5 : 0.0,
+                            duration: reduceMotion ? Duration.zero : ChatbotMotion.microDuration,
+                            curve: ChatbotMotion.smooth,
+                            child: const Icon(
+                              Icons.keyboard_arrow_down_rounded,
+                              size: 16,
+                              color: ChatbotColors.secondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (expanded) ...<Widget>[
+                        const SizedBox(height: 8),
+                        Text(
+                          m.thinking.trim(),
+                          style: ChatbotType.footnote.copyWith(
+                            color: ChatbotColors.secondary,
+                            height: 1.48,
+                          ),
                         ),
                       ],
-                    ),
-                    if (_thoughtExpanded || stillThinking) ...<Widget>[
-                      const SizedBox(height: 8),
-                      Text(
-                        m.thinking.trim(),
-                        style: ChatbotType.caption.copyWith(color: ChatbotColors.secondary, height: 1.45),
-                      ),
                     ],
-                  ],
+                  ),
                 ),
               ),
             ),
             const SizedBox(height: 10),
           ],
           if (m.text.isNotEmpty)
-            SelectableText(m.text, style: ChatbotType.body)
+            _FormattedAssistantText(text: m.text)
           else if (m.isStreaming && !stillThinking)
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Container(
-                  width: 8,
-                  height: 8,
-                  decoration: const BoxDecoration(color: ChatbotColors.pillWhite, shape: BoxShape.circle),
-                ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    m.statusText.isNotEmpty
-                        ? m.statusText
-                        : 'Gerando com Gemma 4 31B Heretic...',
-                    style: ChatbotType.caption,
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  const CupertinoActivityIndicator(radius: 7, color: ChatbotColors.secondary),
+                  const SizedBox(width: 9),
+                  Flexible(
+                    child: Text(
+                      m.statusText.isNotEmpty ? m.statusText : 'Respondendo...',
+                      style: ChatbotType.footnote,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           if (!m.isStreaming && m.text.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 8),
+            const SizedBox(height: 4),
             Wrap(
-              spacing: 8,
-              runSpacing: 8,
+              spacing: 4,
+              runSpacing: 0,
               children: <Widget>[
-                _SmallActionChip(
+                _QuietActionPill(
                   icon: _copied ? Icons.check_rounded : Icons.copy_rounded,
                   label: _copied ? 'Copiado' : 'Copiar',
+                  active: _copied,
                   onTap: () {
                     Clipboard.setData(ClipboardData(text: m.text));
+                    HapticFeedback.lightImpact();
                     setState(() => _copied = true);
                     Future<void>.delayed(const Duration(seconds: 2), () {
                       if (mounted) setState(() => _copied = false);
@@ -195,10 +252,19 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                   },
                 ),
                 if (widget.onSpeakTap != null)
-                  _SmallActionChip(
-                    icon: widget.isSpeakingThis ? Icons.stop_circle_outlined : Icons.volume_up_rounded,
+                  _QuietActionPill(
+                    icon: widget.isSpeakingThis
+                        ? Icons.stop_circle_outlined
+                        : Icons.volume_up_rounded,
                     label: widget.isSpeakingThis ? 'Parar' : 'Ouvir',
+                    active: widget.isSpeakingThis,
                     onTap: widget.onSpeakTap!,
+                  ),
+                if (widget.onRegenerateTap != null)
+                  _QuietActionPill(
+                    icon: Icons.refresh_rounded,
+                    label: 'Regenerar',
+                    onTap: widget.onRegenerateTap!,
                   ),
               ],
             ),
@@ -209,32 +275,229 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
   }
 }
 
-class _SmallActionChip extends StatelessWidget {
-  const _SmallActionChip({required this.icon, required this.label, required this.onTap});
+/// Renderiza texto simples direto com `SelectableText` (rápido e fiel) e ativa formatação
+/// rica para blocos de código (```` ``` ````), `**negrito**`, `` `código` `` e títulos/listas.
+class _FormattedAssistantText extends StatelessWidget {
+  const _FormattedAssistantText({required this.text});
+
+  final String text;
+
+  static final RegExp _mdHint = RegExp(r'(```|\*\*[^*\n]+\*\*|`[^`\n]+`|^#{1,3}\s)', multiLine: true);
+  static final RegExp _fenceRe = RegExp(r'```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```');
+  static final RegExp _inlineRe = RegExp(r'(\*\*[^*\n]+\*\*|`[^`\n]+`)');
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_mdHint.hasMatch(text)) {
+      return SelectableText(text, style: ChatbotType.body);
+    }
+
+    final List<Widget> blocks = <Widget>[];
+    int cursor = 0;
+    for (final RegExpMatch m in _fenceRe.allMatches(text)) {
+      if (m.start > cursor) {
+        final String before = text.substring(cursor, m.start).trim();
+        if (before.isNotEmpty) blocks.add(_buildProse(before));
+      }
+      final String lang = (m.group(1) ?? '').trim();
+      final String code = (m.group(2) ?? '').replaceFirst(RegExp(r'\n$'), '');
+      blocks.add(_CodeBlockCard(language: lang, code: code));
+      cursor = m.end;
+    }
+    if (cursor < text.length) {
+      final String tail = text.substring(cursor).trim();
+      if (tail.isNotEmpty) blocks.add(_buildProse(tail));
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        for (int i = 0; i < blocks.length; i++) ...<Widget>[
+          if (i > 0) const SizedBox(height: 10),
+          blocks[i],
+        ],
+      ],
+    );
+  }
+
+  Widget _buildProse(String prose) {
+    final List<TextSpan> spans = <TextSpan>[];
+    final List<String> lines = prose.split('\n');
+    for (int i = 0; i < lines.length; i++) {
+      String line = lines[i];
+      TextStyle lineStyle = ChatbotType.body;
+      final RegExpMatch? heading = RegExp(r'^(#{1,3})\s+(.*)$').firstMatch(line);
+      if (heading != null) {
+        final int level = heading.group(1)!.length;
+        line = heading.group(2)!;
+        lineStyle = level == 1
+            ? ChatbotType.display
+            : ChatbotType.title.copyWith(height: 1.38);
+      }
+      int pos = 0;
+      for (final RegExpMatch tok in _inlineRe.allMatches(line)) {
+        if (tok.start > pos) {
+          spans.add(TextSpan(text: line.substring(pos, tok.start), style: lineStyle));
+        }
+        final String raw = tok.group(0)!;
+        if (raw.startsWith('**') && raw.endsWith('**')) {
+          spans.add(
+            TextSpan(
+              text: raw.substring(2, raw.length - 2),
+              style: lineStyle.copyWith(fontWeight: FontWeight.w600, color: ChatbotColors.label),
+            ),
+          );
+        } else if (raw.startsWith('`') && raw.endsWith('`')) {
+          spans.add(
+            TextSpan(
+              text: ' ${raw.substring(1, raw.length - 1)} ',
+              style: ChatbotType.mono.copyWith(
+                fontSize: (lineStyle.fontSize ?? 16.0) * 0.86,
+                backgroundColor: ChatbotColors.surfaceTertiary,
+                color: ChatbotColors.label,
+              ),
+            ),
+          );
+        }
+        pos = tok.end;
+      }
+      if (pos < line.length) {
+        spans.add(TextSpan(text: line.substring(pos), style: lineStyle));
+      }
+      if (i < lines.length - 1) {
+        spans.add(const TextSpan(text: '\n'));
+      }
+    }
+    return SelectableText.rich(TextSpan(children: spans));
+  }
+}
+
+class _CodeBlockCard extends StatefulWidget {
+  const _CodeBlockCard({required this.language, required this.code});
+
+  final String language;
+  final String code;
+
+  @override
+  State<_CodeBlockCard> createState() => _CodeBlockCardState();
+}
+
+class _CodeBlockCardState extends State<_CodeBlockCard> {
+  bool _copied = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: ShapeDecoration(
+        color: ChatbotColors.codeSurface,
+        shape: higSquircle(
+          14,
+          side: const BorderSide(color: ChatbotColors.hairline, width: 0.6),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 2, 6, 2),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    widget.language.isEmpty ? 'código' : widget.language,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ChatbotType.caption.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                SpringPressable(
+                  onTap: () {
+                    Clipboard.setData(ClipboardData(text: widget.code));
+                    HapticFeedback.lightImpact();
+                    setState(() => _copied = true);
+                    Future<void>.delayed(const Duration(seconds: 2), () {
+                      if (mounted) setState(() => _copied = false);
+                    });
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Icon(
+                          _copied ? Icons.check_rounded : Icons.copy_rounded,
+                          size: 14,
+                          color: _copied ? ChatbotColors.activeGreen : ChatbotColors.secondary,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          _copied ? 'Copiado' : 'Copiar código',
+                          style: ChatbotType.caption.copyWith(
+                            color: _copied ? ChatbotColors.activeGreen : ChatbotColors.secondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1, color: ChatbotColors.hairline),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            physics: ChatbotMotion.scrollPhysics,
+            padding: const EdgeInsets.all(14),
+            child: SelectableText(widget.code, style: ChatbotType.mono),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _QuietActionPill extends StatelessWidget {
+  const _QuietActionPill({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.active = false,
+  });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
+  final bool active;
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
+    final Color ink = active ? ChatbotColors.label : ChatbotColors.secondary;
+    return SpringPressable(
       onTap: onTap,
+      hapticStyle: HigHaptic.selection,
       child: Container(
-        constraints: const BoxConstraints(minHeight: 34),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        constraints: const BoxConstraints(minHeight: 32),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
         decoration: BoxDecoration(
-          color: ChatbotColors.surface,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: ChatbotColors.hairline, width: 0.6),
+          color: active ? ChatbotColors.surfaceTertiary : ChatbotColors.surface,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: active ? ChatbotColors.specular : ChatbotColors.hairline,
+            width: 0.55,
+          ),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Icon(icon, size: 14, color: ChatbotColors.secondary),
+            Icon(icon, size: 14, color: ink),
             const SizedBox(width: 5),
-            Text(label, style: ChatbotType.caption),
+            Text(
+              label,
+              style: ChatbotType.caption.copyWith(
+                color: ink,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+              ),
+            ),
           ],
         ),
       ),

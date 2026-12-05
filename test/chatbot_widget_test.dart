@@ -138,7 +138,8 @@ void main() {
       expect(find.text('Fazer uma pergunta'), findsOneWidget);
       expect(find.text('Rápido'), findsOneWidget);
       expect(find.text('Falar'), findsOneWidget);
-      expect(find.text('Gemma 4 31B Heretic • Livre de censura'), findsOneWidget);
+      expect(find.text('Como posso ajudar?'), findsOneWidget);
+      expect(find.text('Explorar uma ideia'), findsOneWidget);
 
       // Alternar Rápido -> Pensar
       await tester.tap(find.text('Rápido'));
