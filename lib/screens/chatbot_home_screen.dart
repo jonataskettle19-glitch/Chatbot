@@ -51,7 +51,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   bool _asrInFlight = false;
   bool _gpuOnline = false;
   bool _wakingGpu = false;
-  String _gpuStatusLabel = 'Gemma 4 31B Heretic';
+  String _gpuStatusLabel = 'Gemma 4 31B • v1.0.2';
   ChatbotHealthInfo? _healthInfo;
   Future<bool>? _activeWakeFuture;
   String _dictationPreview = '';
@@ -107,7 +107,14 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
         shouldContinue: () => mounted,
         onStatus: (String s) {
           if (mounted) {
-            setState(() => _gpuStatusLabel = 'Acordando Gemma 4...');
+            setState(() {
+              _gpuStatusLabel = 'Acordando Gemma 4...';
+              for (final ChatMessage m in _activeChat.messages) {
+                if (m.isStreaming && !m.isUser && m.text.isEmpty && m.thinking.isEmpty) {
+                  m.statusText = s;
+                }
+              }
+            });
           }
           onStatus?.call(s);
         },
@@ -117,7 +124,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
             setState(() {
               _gpuOnline = true;
               _wakingGpu = false;
-              _gpuStatusLabel = 'Gemma 4 31B Heretic';
+              _gpuStatusLabel = 'Gemma 4 31B Heretic • Online';
             });
           }
         },
@@ -479,7 +486,13 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
 
     _stopSpeaking();
     final List<Map<String, String>> historyPayload = _activeChat.messages
-        .where((ChatMessage m) => !m.isStreaming && m.text.trim().isNotEmpty)
+        .where(
+          (ChatMessage m) =>
+              !m.isStreaming &&
+              m.text.trim().isNotEmpty &&
+              !m.text.startsWith('Não foi possível completar') &&
+              !m.text.startsWith('Falha na resposta ('),
+        )
         .map(
           (ChatMessage m) => <String, String>{
             'role': m.isUser ? 'user' : 'assistant',

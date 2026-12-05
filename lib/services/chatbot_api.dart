@@ -100,6 +100,13 @@ class ChatbotApiClient {
     return false;
   }
 
+  static void _writeJson(HttpClientRequest req, Map<String, Object?> payload) {
+    final Uint8List bytes = Uint8List.fromList(utf8.encode(jsonEncode(payload)));
+    req.headers.contentType = ContentType('application', 'json', charset: 'utf-8');
+    req.contentLength = bytes.length;
+    req.add(bytes);
+  }
+
   static Stream<ChatStreamEvent> streamChat({
     required String serverUrl,
     required List<Map<String, String>> messages,
@@ -140,16 +147,15 @@ class ChatbotApiClient {
               : 'Conectando ao Gemma 4 31B Heretic...',
         );
         final HttpClientRequest req = await client.postUrl(uri);
-        req.headers.contentType = ContentType.json;
         req.headers.set(HttpHeaders.connectionHeader, 'close');
-        req.write(jsonEncode(<String, Object?>{
+        _writeJson(req, <String, Object?>{
           'messages': messages,
           'thinking': thinking,
           if (imageBytes != null) 'image_b64': base64Encode(imageBytes),
           if (imageBytes != null) 'image_mime': imageMime,
           if (fileName != null) 'file_name': fileName,
           if (fileText != null) 'file_text': fileText,
-        }));
+        });
         await req.flush();
         final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 150));
         if (res.statusCode >= 500 && attempt == 0 && !emittedAnyToken) {
@@ -215,13 +221,12 @@ class ChatbotApiClient {
       ..idleTimeout = const Duration(seconds: 5);
     try {
       final HttpClientRequest req = await client.postUrl(uri);
-      req.headers.contentType = ContentType.json;
       req.headers.set(HttpHeaders.connectionHeader, 'close');
-      req.write(jsonEncode(<String, Object?>{
+      _writeJson(req, <String, Object?>{
         'audio_b64': base64Encode(pcmBytes),
         'sample_rate': 16000,
         'streaming': streaming,
-      }));
+      });
       await req.flush();
       final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 40));
       if (res.statusCode != 200) return '';
@@ -249,9 +254,8 @@ class ChatbotApiClient {
       ..idleTimeout = const Duration(seconds: 5);
     try {
       final HttpClientRequest req = await client.postUrl(uri);
-      req.headers.contentType = ContentType.json;
       req.headers.set(HttpHeaders.connectionHeader, 'close');
-      req.write(jsonEncode(<String, Object?>{'text': text, 'voice': voice}));
+      _writeJson(req, <String, Object?>{'text': text, 'voice': voice});
       await req.flush();
       final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 90));
       if (res.statusCode != 200) {
