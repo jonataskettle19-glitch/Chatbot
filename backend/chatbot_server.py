@@ -39,7 +39,7 @@ try:
         image_mime: str = "image/jpeg"
         file_text: Optional[str] = None
         file_name: Optional[str] = None
-        max_tokens: int = 2048
+        max_tokens: Optional[int] = None
 
     class TranscribeRequest(BaseModel):
         audio_b64: str
@@ -49,6 +49,16 @@ try:
     class SynthesizeRequest(BaseModel):
         text: str
         voice: str = "fem"
+
+    class GpuConfigRequest(BaseModel):
+        kaggle_llm_url: Optional[str] = None
+        control_token: Optional[str] = None
+        kaggle_username: Optional[str] = None
+        kaggle_key: Optional[str] = None
+        kernel_slug: Optional[str] = None
+
+    class GpuStopRequest(BaseModel):
+        token: str = ""
 except ImportError:  # pragma: no cover
     FastAPI = None  # type: ignore
     WebSocket = Any  # type: ignore
@@ -58,19 +68,27 @@ except ImportError:  # pragma: no cover
     ChatStreamRequest = Any  # type: ignore
     TranscribeRequest = Any  # type: ignore
     SynthesizeRequest = Any  # type: ignore
+    GpuConfigRequest = Any  # type: ignore
+    GpuStopRequest = Any  # type: ignore
 
 
-DEFAULT_VLLM_URL = os.environ.get("TRIO_VLLM_URL", "http://127.0.0.1:8000/v1/chat/completions")
+from kaggle_controller import (  # noqa: E402
+    KaggleGpuController,
+    normalize_kaggle_base_url,
+    normalize_llm_completions_url,
+)
+
+DEFAULT_KAGGLE_LLM_URL = os.environ.get("KAGGLE_LLM_URL", os.environ.get("TRIO_VLLM_URL", "http://localhost:8080/v1"))
+DEFAULT_VLLM_URL = normalize_llm_completions_url(DEFAULT_KAGGLE_LLM_URL)
 DEFAULT_LLM_MODEL = os.environ.get("TRIO_LLM_MODEL", "gemma-4-31B-it-uncensored-heretic-v2")
 DEFAULT_ASR_MODEL = os.environ.get("TRIO_ASR_MODEL", "Qwen/Qwen3-ASR-1.7B")
-DEFAULT_TTS_MODEL = os.environ.get("TRIO_TTS_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-Base")
-DEFAULT_TTS_SIDECAR_URL = os.environ.get("TRIO_TTS_SIDECAR_URL", "")
-DEFAULT_DTYPE = os.environ.get("TRIO_AUDIO_DTYPE", "bfloat16")
+DEFAULT_TTS_MODEL = os.environ.get("TRIO_TTS_MODEL", "pt-br-neural-voice")
+DEFAULT_TTS_SIDECAR_URL = os.environ.get("VOICE_SERVER_URL", os.environ.get("TRIO_TTS_SIDECAR_URL", ""))
+DEFAULT_DTYPE = os.environ.get("TRIO_AUDIO_DTYPE", "float16")
 
 MAX_AUDIO_B64_CHARS = 2_400_000
 MAX_IMAGE_B64_CHARS = 5_000_000
 MAX_MSG_CHARS = 32_000
-MAX_GENERATION_TOKENS = 2048
 INPUT_SAMPLE_RATE = 16_000
 OUTPUT_SAMPLE_RATE = 24_000
 
@@ -370,25 +388,29 @@ class ChatbotBackend:
         messages: List[Dict[str, Any]],
         thinking: bool = False,
         temperature: float = 0.85,
-        max_tokens: int = MAX_GENERATION_TOKENS,
+        max_tokens: Optional[int] = None,
     ) -> AsyncIterator[Tuple[str, str]]:
-        """Emite pares `('thinking'|'content', delta)` diretamente do servidor Gemma 4 Heretic."""
+        """Emite pares `('thinking'|'content', delta)` diretamente do servidor Kaggle Gemma 4 Heretic."""
         if httpx is None:
-            raise RuntimeError("httpx é necessário para streaming do servidor LLM local.")
-        capped_max_tokens = max(1, min(int(max_tokens or MAX_GENERATION_TOKENS), MAX_GENERATION_TOKENS))
-        payload = {
+            raise RuntimeError("httpx é necessário para streaming do servidor LLM no Kaggle.")
+        payload: Dict[str, Any] = {
             "model": self.llm_model,
             "messages": messages,
             "temperature": temperature if not thinking else 0.78,
             "top_p": 0.95,
             "top_k": 64,
             "repeat_penalty": 1.0,
-            "max_tokens": capped_max_tokens,
             "cache_prompt": True,
             "stream": True,
             "chat_template_kwargs": {"enable_thinking": bool(thinking)},
         }
-        async with httpx.AsyncClient(timeout=180.0) as client:
+        if max_tokens is not None and int(max_tokens) > 0:
+            payload["max_tokens"] = int(max_tokens)
+        elif thinking:
+            payload["max_tokens"] = 4096
+        else:
+            payload["max_tokens"] = 2048
+        async with httpx.AsyncClient(timeout=240.0) as client:
             async with client.stream("POST", self.vllm_url, json=payload) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
@@ -408,28 +430,68 @@ class ChatbotBackend:
 
     async def stream_tts_pcm16_24k(self, text_clause: str, voice: str = "fem") -> AsyncIterator[bytes]:
         cleaned = _clean_for_tts(text_clause)
-        if not cleaned or not self.tts_sidecar_url or httpx is None:
+        if not cleaned:
             return
-        pending = bytearray()
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            async with client.stream(
-                "POST",
-                self.tts_sidecar_url,
-                json={"text": cleaned, "voice": "male" if voice == "male" else "fem", "chunk_size": 6},
-            ) as response:
-                response.raise_for_status()
-                async for raw in response.aiter_bytes(chunk_size=4096):
-                    if not raw:
-                        continue
-                    pending.extend(raw)
-                    usable = len(pending) - (len(pending) % 2)
-                    if usable >= 1920:
-                        out = bytes(pending[:usable])
-                        del pending[:usable]
-                        yield out
-        if len(pending) >= 2:
-            usable = len(pending) - (len(pending) % 2)
-            yield bytes(pending[:usable])
+        if self.tts_sidecar_url and httpx is not None:
+            pending = bytearray()
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                async with client.stream(
+                    "POST",
+                    self.tts_sidecar_url,
+                    json={"text": cleaned, "voice": "male" if voice == "male" else "fem", "chunk_size": 6},
+                ) as response:
+                    response.raise_for_status()
+                    async for raw in response.aiter_bytes(chunk_size=4096):
+                        if not raw:
+                            continue
+                        pending.extend(raw)
+                        usable = len(pending) - (len(pending) % 2)
+                        if usable >= 1920:
+                            out = bytes(pending[:usable])
+                            del pending[:usable]
+                            yield out
+            if len(pending) >= 2:
+                usable = len(pending) - (len(pending) % 2)
+                yield bytes(pending[:usable])
+            return
+
+        # Voz neural PT-BR separada do motor de texto (custo zero de GPU paga).
+        with suppress(Exception):
+            import tempfile
+            import edge_tts
+
+            v_id = "pt-BR-AntonioNeural" if voice == "male" else "pt-BR-FranciscaNeural"
+            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+                tmp_mp3 = tmp.name
+            try:
+                await edge_tts.Communicate(cleaned, voice=v_id).save(tmp_mp3)
+                proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    tmp_mp3,
+                    "-f",
+                    "s16le",
+                    "-acodec",
+                    "pcm_s16le",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "24000",
+                    "-",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                assert proc.stdout is not None
+                while True:
+                    chunk = await proc.stdout.read(3840)
+                    if not chunk:
+                        break
+                    yield chunk
+                await proc.wait()
+            finally:
+                with suppress(OSError):
+                    os.unlink(tmp_mp3)
 
 
 async def summarize_long_file_mapreduce(
@@ -700,29 +762,59 @@ class ChatbotLiveSession:
                 self.history.append({"role": "assistant", "content": full_reply.strip()})
 
 
-def create_app(backend: Optional[ChatbotBackend] = None) -> Any:
+def create_app(
+    backend: Optional[ChatbotBackend] = None,
+    gpu_controller: Optional[KaggleGpuController] = None,
+) -> Any:
     if FastAPI is None:  # pragma: no cover
         raise RuntimeError("Instale fastapi e pydantic.")
 
-    app = FastAPI(title="Chatbot Gemma 4 31B Heretic", version="1.0.0")
+    app = FastAPI(title="Chatbot Kaggle Gemma 4 31B Heretic", version="2.0.0")
     srv = backend or ChatbotBackend()
+    ctrl = gpu_controller or KaggleGpuController()
 
     @app.get("/health")
     async def health() -> JSONResponse:
         return JSONResponse({
             "status": "ok",
             "app": "Chatbot",
+            "provider": "kaggle-2x-t4",
+            "kaggle_llm_url": normalize_kaggle_base_url(srv.vllm_url),
             "brain": srv.llm_model,
             "ear": srv.asr_model,
             "mouth": srv.tts_model,
             "repos": {
                 "brain": "https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-v2-GGUF",
-                "ear": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B",
-                "mouth": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+                "ear": "separado-da-modal",
+                "mouth": srv.tts_model,
             },
             "thinking_supported": True,
             "voices": ["fem", "male"],
         })
+
+    @app.get("/gpu/status")
+    async def gpu_status() -> JSONResponse:
+        return JSONResponse(await ctrl.check_status())
+
+    @app.post("/gpu/config")
+    async def gpu_config(body: GpuConfigRequest) -> JSONResponse:
+        res = ctrl.update_config(
+            kaggle_llm_url=body.kaggle_llm_url,
+            control_token=body.control_token,
+            kaggle_username=body.kaggle_username,
+            kaggle_key=body.kaggle_key,
+            kernel_slug=body.kernel_slug,
+        )
+        srv.vllm_url = normalize_llm_completions_url(res["kaggle_llm_url"])
+        return JSONResponse(res)
+
+    @app.post("/gpu/start")
+    async def gpu_start() -> JSONResponse:
+        return JSONResponse(ctrl.start_gpu())
+
+    @app.post("/gpu/stop")
+    async def gpu_stop(body: Optional[GpuStopRequest] = None) -> JSONResponse:
+        return JSONResponse(await ctrl.stop_gpu(body.token if body else ""))
 
     @app.post("/transcribe")
     async def transcribe(body: TranscribeRequest) -> JSONResponse:
@@ -772,7 +864,7 @@ def create_app(backend: Optional[ChatbotBackend] = None) -> Any:
                 async for kind, delta in srv.stream_llm_events(
                     msgs,
                     thinking=bool(body.thinking),
-                    max_tokens=min(int(body.max_tokens), MAX_GENERATION_TOKENS),
+                    max_tokens=body.max_tokens,
                 ):
                     yield f"data: {json.dumps({'type': kind, 'delta': delta}, ensure_ascii=False)}\n\n"
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"

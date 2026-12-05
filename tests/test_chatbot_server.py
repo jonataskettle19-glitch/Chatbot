@@ -9,7 +9,6 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 from chatbot_server import (  # noqa: E402
-    MAX_GENERATION_TOKENS,
     ChatbotBackend,
     ChatbotLiveSession,
     StreamingSentenceChunker,
@@ -18,6 +17,7 @@ from chatbot_server import (  # noqa: E402
     is_asr_hallucination,
     pcm16_rms,
 )
+from kaggle_controller import normalize_kaggle_base_url, normalize_llm_completions_url  # noqa: E402
 
 
 class _FakeChatbotBackend(ChatbotBackend):
@@ -71,20 +71,26 @@ def test_http_sse_chat_with_thinking_and_transcribe():
 
     h = client.get("/health").json()
     assert h["app"] == "Chatbot"
+    assert h["provider"] == "kaggle-2x-t4"
     assert h["repos"]["brain"] == "https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-v2-GGUF"
-    assert h["repos"]["ear"] == "https://huggingface.co/Qwen/Qwen3-ASR-1.7B"
-    assert h["repos"]["mouth"] == "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 
-    # SSE com thinking=True deve separar eventos `thinking` e `content` e respeitar teto 2048
+    # Roteamento dinâmico da URL do túnel Cloudflare no Kaggle sem reiniciar
+    assert normalize_kaggle_base_url("https://demo-123.trycloudflare.com/v1") == "https://demo-123.trycloudflare.com"
+    assert normalize_llm_completions_url("https://demo-123.trycloudflare.com") == "https://demo-123.trycloudflare.com/v1/chat/completions"
+    cfg = client.post("/gpu/config", json={"kaggle_llm_url": "https://demo-123.trycloudflare.com/v1"}).json()
+    assert cfg["completions_url"] == "https://demo-123.trycloudflare.com/v1/chat/completions"
+    assert fake.vllm_url == "https://demo-123.trycloudflare.com/v1/chat/completions"
+
+    # SSE com thinking=True deve separar eventos `thinking` e `content` sem capar tokens de raciocínio
     with client.stream(
         "POST",
         "/chat/stream",
-        json={"messages": [{"role": "user", "content": "Explique livre arbítrio"}], "thinking": True, "max_tokens": 99999},
+        json={"messages": [{"role": "user", "content": "Explique livre arbítrio"}], "thinking": True, "max_tokens": 8192},
     ) as resp:
         assert resp.status_code == 200
         lines = [l for l in resp.iter_lines() if l.startswith("data: ")]
     events = [json.loads(l[6:]) for l in lines]
-    assert fake.seen_max_tokens[-1] == MAX_GENERATION_TOKENS == 2048
+    assert fake.seen_max_tokens[-1] == 8192
     assert any(e["type"] == "thinking" and "Passo 1" in e["delta"] for e in events)
     assert any(e["type"] == "content" and "direta ao ponto" in e["delta"] for e in events)
     assert events[-1]["type"] == "done"

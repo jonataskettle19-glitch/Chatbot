@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:record/record.dart';
 
@@ -51,7 +52,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   bool _asrInFlight = false;
   bool _gpuOnline = false;
   bool _wakingGpu = false;
-  String _gpuStatusLabel = 'Gemma 4 31B • v1.0.2';
+  int _gpuSessionSeconds = 0;
+  String _gpuStatusLabel = 'GPU KAGGLE: DESLIGADA';
   ChatbotHealthInfo? _healthInfo;
   Future<bool>? _activeWakeFuture;
   String _dictationPreview = '';
@@ -62,6 +64,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   StreamSubscription<Uint8List>? _ttsSub;
   StreamSubscription<Uint8List>? _dictationMicSub;
   Timer? _dictationTimer;
+  Timer? _gpuClockTimer;
+  Timer? _passivePollTimer;
   final BytesBuilder _dictationPcm = BytesBuilder(copy: false);
 
   @override
@@ -85,6 +89,52 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     }
   }
 
+  void _startSessionTimers(int initialSeconds) {
+    _gpuClockTimer?.cancel();
+    _passivePollTimer?.cancel();
+    _gpuSessionSeconds = initialSeconds;
+    _gpuClockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && _gpuOnline) {
+        setState(() => _gpuSessionSeconds++);
+      }
+    });
+    if (widget.autoWarmOnStart) {
+      _passivePollTimer = Timer.periodic(const Duration(seconds: 15), (_) async {
+        if (!mounted || !_gpuOnline) return;
+        final ChatbotHealthInfo? info =
+            await ChatbotApiClient.checkHealth(_settings.serverUrl, passive: true);
+        if (!mounted) return;
+        if (info == null) {
+          _stopSessionTimers();
+          setState(() {
+            _gpuOnline = false;
+            _healthInfo = null;
+            _gpuStatusLabel = 'GPU KAGGLE: DESLIGADA';
+          });
+        } else {
+          _healthInfo = info;
+        }
+      });
+    }
+  }
+
+  void _stopSessionTimers() {
+    _gpuClockTimer?.cancel();
+    _gpuClockTimer = null;
+    _passivePollTimer?.cancel();
+    _passivePollTimer = null;
+    _gpuSessionSeconds = 0;
+  }
+
+  String _formatSessionClock(int totalSec) {
+    final int h = totalSec ~/ 3600;
+    final int m = (totalSec % 3600) ~/ 60;
+    final int s = totalSec % 60;
+    final String mm = m.toString().padLeft(2, '0');
+    final String ss = s.toString().padLeft(2, '0');
+    return h > 0 ? '$h:$mm:$ss' : '$mm:$ss';
+  }
+
   Future<bool> _ensureServerAwake({
     bool force = false,
     void Function(String status)? onStatus,
@@ -99,7 +149,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       if (mounted) {
         setState(() {
           _wakingGpu = true;
-          _gpuStatusLabel = 'Acordando Gemma 4...';
+          _gpuStatusLabel = 'GPU KAGGLE: CONECTANDO...';
         });
       }
       final bool ok = await ChatbotApiClient.wakeServer(
@@ -108,7 +158,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
         onStatus: (String s) {
           if (mounted) {
             setState(() {
-              _gpuStatusLabel = 'Acordando Gemma 4...';
+              _gpuStatusLabel = 'GPU KAGGLE: CONECTANDO...';
               for (final ChatMessage m in _activeChat.messages) {
                 if (m.isStreaming && !m.isUser && m.text.isEmpty && m.thinking.isEmpty) {
                   m.statusText = s;
@@ -120,20 +170,22 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
         },
         onHealthy: (ChatbotHealthInfo info) {
           _healthInfo = info;
+          _startSessionTimers(info.uptimeSeconds);
           if (mounted) {
             setState(() {
               _gpuOnline = true;
               _wakingGpu = false;
-              _gpuStatusLabel = 'Gemma 4 31B Heretic • Online';
+              _gpuStatusLabel = 'GPU KAGGLE: ATIVA';
             });
           }
         },
       );
       if (!ok && mounted) {
+        _stopSessionTimers();
         setState(() {
           _gpuOnline = false;
           _wakingGpu = false;
-          _gpuStatusLabel = 'GPU em espera';
+          _gpuStatusLabel = 'GPU KAGGLE: DESLIGADA';
         });
       }
       return ok;
@@ -142,11 +194,75 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     return _activeWakeFuture!;
   }
 
+  Future<void> _handleStopGpu() async {
+    _chatSub?.cancel();
+    _stopSpeaking();
+    final GpuControlResult res = await ChatbotApiClient.stopRemoteGpu(
+      _settings.serverUrl,
+      controlToken: _settings.controlToken,
+    );
+    if (!mounted) return;
+    if (res.ok) {
+      _stopSessionTimers();
+      setState(() {
+        _gpuOnline = false;
+        _wakingGpu = false;
+        _isSending = false;
+        _healthInfo = null;
+        _gpuStatusLabel = 'GPU KAGGLE: DESLIGADA';
+      });
+    }
+    _showNotice(res.message);
+  }
+
+  Future<void> _handleStartGpu() async {
+    if (_wakingGpu) return;
+    setState(() {
+      _wakingGpu = true;
+      _gpuStatusLabel = 'GPU KAGGLE: CONECTANDO...';
+    });
+    final ChatbotHealthInfo? quick =
+        await ChatbotApiClient.checkHealth(_settings.serverUrl, passive: false);
+    if (!mounted) return;
+    if (quick != null) {
+      _healthInfo = quick;
+      _startSessionTimers(quick.uptimeSeconds);
+      setState(() {
+        _gpuOnline = true;
+        _wakingGpu = false;
+        _gpuStatusLabel = 'GPU KAGGLE: ATIVA';
+      });
+      _showNotice('GPU Kaggle T4 x2 já está ativa e conectada!');
+      return;
+    }
+
+    final GpuControlResult res = await ChatbotApiClient.startRemoteGpu(
+      _settings.serverUrl,
+      kaggleUsername: _settings.kaggleUsername,
+      kaggleKey: _settings.kaggleKey,
+      kernelSlug: _settings.kaggleKernelSlug,
+      controlToken: _settings.controlToken,
+    );
+    if (!mounted) return;
+    setState(() {
+      _wakingGpu = false;
+      _gpuStatusLabel = _gpuOnline ? 'GPU KAGGLE: ATIVA' : 'GPU KAGGLE: DESLIGADA';
+    });
+    _showNotice(res.message);
+    if (res.ok) {
+      unawaited(_ensureServerAwake(force: true));
+    } else if (res.needsManualTunnel) {
+      _showServerSettingsDialog();
+    }
+  }
+
   @override
   void dispose() {
     _chatSub?.cancel();
     _ttsSub?.cancel();
     _dictationTimer?.cancel();
+    _gpuClockTimer?.cancel();
+    _passivePollTimer?.cancel();
     _dictationMicSub?.cancel();
     unawaited(_disposeAudio());
     _controller.dispose();
@@ -530,7 +646,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     });
     _scrollToBottom();
 
-    // Acorda o container Modal via /health antes de abrir o POST SSE (evita timeout de cold boot ~85s).
+    // Verifica a GPU Kaggle via /health?passive=0 antes de abrir o streaming SSE.
     final bool serverReady = await _ensureServerAwake(
       onStatus: (String s) {
         if (mounted) {
@@ -544,8 +660,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
         assistantMsg.isStreaming = false;
         assistantMsg.statusText = '';
         assistantMsg.text =
-            'O servidor Gemma 4 31B Heretic não respondeu a tempo (${_settings.serverUrl}). '
-            'Verifique a internet ou os créditos na Modal e tente novamente.';
+            'O servidor Kaggle Gemma 4 31B Heretic não respondeu (${_settings.serverUrl}). '
+            'Toque em "Colar URL Kaggle" e confira se o túnel trycloudflare está rodando.';
         _isSending = false;
       });
       _saveActiveChatToHistory();
@@ -705,11 +821,16 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
 
   void _showServerSettingsDialog() {
     final TextEditingController urlCtrl = TextEditingController(text: _settings.serverUrl);
+    final TextEditingController tokCtrl = TextEditingController(text: _settings.controlToken);
+    final TextEditingController userCtrl = TextEditingController(text: _settings.kaggleUsername);
+    final TextEditingController keyCtrl = TextEditingController(text: _settings.kaggleKey);
+    final TextEditingController slugCtrl = TextEditingController(text: _settings.kaggleKernelSlug);
+
     showDialog<void>(
       context: context,
       builder: (BuildContext ctx) => AlertDialog(
         backgroundColor: ChatbotColors.surfaceElevated,
-        title: const Text('Motor Gemma 4 & Voz Fixa', style: ChatbotType.title),
+        title: const Text('GPU Kaggle (2x T4 • Grátis)', style: ChatbotType.title),
         content: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -717,34 +838,72 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
             children: <Widget>[
               Text(
                 _gpuOnline
-                    ? 'Status GPU: Online (${_healthInfo?.brain ?? "gemma-4-31B-it-uncensored-heretic-v2"})'
-                    : (_wakingGpu ? 'Status GPU: Acordando...' : 'Status GPU: Em espera'),
+                    ? 'GPU KAGGLE: ATIVA (${_formatSessionClock(_gpuSessionSeconds)})'
+                    : (_wakingGpu ? 'GPU KAGGLE: CONECTANDO...' : 'GPU KAGGLE: DESLIGADA'),
                 style: ChatbotType.caption.copyWith(
                   color: _gpuOnline ? ChatbotColors.activeGreen : ChatbotColors.thinkingAccent,
-                  fontWeight: FontWeight.w600,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 6),
               const Text(
                 'Cérebro: llmfan46/gemma-4-31B-it-uncensored-heretic-v2-GGUF',
                 style: ChatbotType.caption,
               ),
-              const SizedBox(height: 4),
-              const Text(
-                'Ouvido: Qwen/Qwen3-ASR-1.7B',
-                style: ChatbotType.caption,
-              ),
-              const SizedBox(height: 4),
-              const Text(
-                'Boca: Qwen/Qwen3-TTS-12Hz-1.7B-Base (PT-BR fixo)',
-                style: ChatbotType.caption,
-              ),
-              const SizedBox(height: 14),
+              const SizedBox(height: 12),
               TextField(
                 controller: urlCtrl,
                 style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
+                decoration: InputDecoration(
+                  labelText: 'URL do Túnel Cloudflare (Kaggle)',
+                  hintText: 'https://xxxx.trycloudflare.com',
+                  border: const OutlineInputBorder(),
+                  suffixIcon: IconButton(
+                    tooltip: 'Colar URL copiada',
+                    icon: const Icon(Icons.content_paste_rounded, size: 18),
+                    onPressed: () async {
+                      final ClipboardData? clip = await Clipboard.getData('text/plain');
+                      if (clip?.text != null && clip!.text!.trim().isNotEmpty) {
+                        urlCtrl.text = clip.text!.trim();
+                      }
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: tokCtrl,
+                style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
                 decoration: const InputDecoration(
-                  labelText: 'Endpoint do servidor Modal',
+                  labelText: 'GPU_CONTROL_TOKEN (para desligar)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: userCtrl,
+                style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
+                decoration: const InputDecoration(
+                  labelText: 'KAGGLE_USERNAME (opcional para Ligar remoto)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: keyCtrl,
+                obscureText: true,
+                style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
+                decoration: const InputDecoration(
+                  labelText: 'KAGGLE_KEY (opcional para Ligar remoto)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: slugCtrl,
+                style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
+                decoration: const InputDecoration(
+                  labelText: 'Notebook slug (ex: usuario/chatbot-heretic-kaggle)',
                   border: OutlineInputBorder(),
                 ),
               ),
@@ -753,32 +912,37 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
         ),
         actions: <Widget>[
           TextButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              unawaited(_ensureServerAwake(force: true));
-            },
-            child: const Text('Acordar GPU'),
-          ),
-          TextButton(
             onPressed: () => Navigator.pop(ctx),
             child: const Text('Cancelar'),
           ),
           FilledButton(
             onPressed: () {
               final String nextUrl = urlCtrl.text.trim();
-              if (nextUrl.isNotEmpty && nextUrl != _settings.serverUrl) {
-                _gpuOnline = false;
-                _healthInfo = null;
-                _updateSettings(_settings.copyWith(serverUrl: nextUrl));
-                unawaited(_ensureServerAwake(force: true));
-              }
+              final ChatbotSettings updated = _settings.copyWith(
+                serverUrl: nextUrl.isNotEmpty ? nextUrl : _settings.serverUrl,
+                controlToken: tokCtrl.text.trim(),
+                kaggleUsername: userCtrl.text.trim(),
+                kaggleKey: keyCtrl.text.trim(),
+                kaggleKernelSlug: slugCtrl.text.trim(),
+              );
+              _stopSessionTimers();
+              _gpuOnline = false;
+              _healthInfo = null;
+              _updateSettings(updated);
               Navigator.pop(ctx);
+              unawaited(_ensureServerAwake(force: true));
             },
-            child: const Text('Salvar'),
+            child: const Text('Conectar'),
           ),
         ],
       ),
-    ).then((_) => urlCtrl.dispose());
+    ).then((_) {
+      urlCtrl.dispose();
+      tokCtrl.dispose();
+      userCtrl.dispose();
+      keyCtrl.dispose();
+      slugCtrl.dispose();
+    });
   }
 
   @override
@@ -807,7 +971,11 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
                       child: FittedBox(
                         fit: BoxFit.scaleDown,
                         child: _ModelStatusPill(
-                          label: hasMessages ? _activeChat.title : _gpuStatusLabel,
+                          label: hasMessages
+                              ? _activeChat.title
+                              : (_gpuOnline
+                                  ? 'GPU KAGGLE: ATIVA • ${_formatSessionClock(_gpuSessionSeconds)}'
+                                  : _gpuStatusLabel),
                           online: _gpuOnline,
                           waking: _wakingGpu,
                           onTap: _showServerSettingsDialog,
@@ -830,6 +998,29 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
                     child: const Icon(Icons.graphic_eq_rounded, size: 22, color: ChatbotColors.label),
                   ),
                 ],
+              ),
+            ),
+
+            // Barra mestre de controle da GPU Kaggle (Ligar / Desligar GPU + Colar Túnel em 1 clique)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: <Widget>[
+                    _KagglePowerButton(
+                      online: _gpuOnline,
+                      waking: _wakingGpu,
+                      sessionClock: _formatSessionClock(_gpuSessionSeconds),
+                      onTap: () => unawaited(_gpuOnline ? _handleStopGpu() : _handleStartGpu()),
+                    ),
+                    const SizedBox(width: 8),
+                    _KaggleTunnelButton(
+                      hasCustomUrl: !_settings.serverUrl.contains('localhost'),
+                      onTap: _showServerSettingsDialog,
+                    ),
+                  ],
+                ),
               ),
             ),
 
@@ -1226,6 +1417,104 @@ class _ActionChipPill extends StatelessWidget {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _KagglePowerButton extends StatelessWidget {
+  const _KagglePowerButton({
+    required this.online,
+    required this.waking,
+    required this.sessionClock,
+    required this.onTap,
+  });
+
+  final bool online;
+  final bool waking;
+  final String sessionClock;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color bg = online
+        ? ChatbotColors.danger.withAlpha(32)
+        : (waking ? ChatbotColors.thinkingAccent.withAlpha(32) : ChatbotColors.pillWhite);
+    final Color border = online
+        ? ChatbotColors.danger
+        : (waking ? ChatbotColors.thinkingAccent : ChatbotColors.pillWhite);
+    final Color ink = online
+        ? ChatbotColors.danger
+        : (waking ? ChatbotColors.thinkingAccent : ChatbotColors.pillInk);
+    final String text = online
+        ? 'Desligar GPU ($sessionClock)'
+        : (waking ? 'Conectando GPU...' : 'Ligar GPU');
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(18),
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 36),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: border),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              online ? Icons.power_settings_new_rounded : Icons.play_arrow_rounded,
+              size: 16,
+              color: ink,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              text,
+              style: ChatbotType.caption.copyWith(color: ink, fontWeight: FontWeight.w700),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _KaggleTunnelButton extends StatelessWidget {
+  const _KaggleTunnelButton({required this.hasCustomUrl, required this.onTap});
+
+  final bool hasCustomUrl;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(18),
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 36),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        decoration: BoxDecoration(
+          color: ChatbotColors.surfaceElevated,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: ChatbotColors.hairline),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              Icons.link_rounded,
+              size: 15,
+              color: hasCustomUrl ? ChatbotColors.activeGreen : ChatbotColors.secondary,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              hasCustomUrl ? 'URL Kaggle salva' : 'Colar URL Kaggle',
+              style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
+            ),
+          ],
         ),
       ),
     );

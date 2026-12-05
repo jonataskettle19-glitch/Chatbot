@@ -99,15 +99,23 @@ void main() {
       expect(isVoiceBargeInChunk(measurePcmChunk(highHiss)), isFalse);
     });
 
-    test('ChatbotApiClient constrói URIs HTTP e WebSocket corretamente', () {
-      const String base = 'https://jonataskettle19--chatbot-heretic-chatbotservice-web.us-east.modal.run';
+    test('ChatbotApiClient constrói URIs HTTP e WebSocket corretamente para túneis Cloudflare /v1', () {
+      const String tunnelWithV1 = 'https://demo-abc.trycloudflare.com/v1';
       expect(
-        ChatbotApiClient.buildEndpointUri(base, websocket: false, httpPath: '/chat/stream').toString(),
-        '$base/chat/stream',
+        ChatbotApiClient.buildEndpointUri(tunnelWithV1, websocket: false, httpPath: '/chat/stream').toString(),
+        'https://demo-abc.trycloudflare.com/chat/stream',
       );
       expect(
-        ChatbotApiClient.buildEndpointUri(base, websocket: true).toString(),
-        'wss://jonataskettle19--chatbot-heretic-chatbotservice-web.us-east.modal.run/ws/live',
+        ChatbotApiClient.buildEndpointUri(tunnelWithV1, websocket: false, httpPath: '/v1/chat/completions').toString(),
+        'https://demo-abc.trycloudflare.com/v1/chat/completions',
+      );
+      expect(
+        ChatbotApiClient.buildEndpointUri(tunnelWithV1, websocket: false, httpPath: '/shutdown').toString(),
+        'https://demo-abc.trycloudflare.com/shutdown',
+      );
+      expect(
+        ChatbotApiClient.buildEndpointUri(tunnelWithV1, websocket: true).toString(),
+        'wss://demo-abc.trycloudflare.com/ws/live',
       );
     });
   });
@@ -422,6 +430,98 @@ void main() {
       expect(find.text('oi'), findsNWidgets(2)); // barra superior + bolha do usuário
       expect(find.text('E aí! Gemma 4 31B Heretic pronto.'), findsOneWidget);
       expect(find.textContaining('Cadeia de pensamento'), findsOneWidget);
+    });
+
+    testWidgets('Botão Mestre Ligar / Desligar GPU Kaggle envia /shutdown com token e alterna status',
+        (WidgetTester tester) async {
+      final HttpOverrides? prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+
+      String receivedShutdownToken = '';
+      bool shutdownCalled = false;
+      late HttpServer server;
+      await tester.runAsync(() async {
+        server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((HttpRequest req) async {
+          if (req.uri.path == '/health') {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode(<String, Object?>{
+                'status': 'ok',
+                'provider': 'kaggle-2x-t4',
+                'brain': 'gemma-4-31B-it-uncensored-heretic-v2',
+                'uptime_seconds': 65,
+              }),
+            );
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/shutdown') {
+            shutdownCalled = true;
+            receivedShutdownToken = req.headers.value('x-gpu-control-token') ?? '';
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write('{"status":"stopping"}');
+            await req.response.close();
+            return;
+          }
+          req.response.statusCode = HttpStatus.notFound;
+          await req.response.close();
+        });
+      });
+      addTearDown(() => server.close(force: true));
+
+      final ChatbotSettings settings = ChatbotSettings(
+        serverUrl: 'http://127.0.0.1:${server.port}/v1',
+        voice: 'fem',
+        mode: ChatMode.fast,
+        controlToken: 'segredo-kaggle-123',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: ChatbotHomeScreen(
+            initialSettings: settings,
+            initialHistory: const <ChatConversation>[],
+            autoWarmOnStart: false,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Ligar GPU'), findsOneWidget);
+
+      await tester.tap(find.text('Ligar GPU'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tester.pump();
+          if (find.textContaining('GPU KAGGLE: ATIVA').evaluate().isNotEmpty) break;
+        }
+      });
+
+      expect(find.textContaining('GPU KAGGLE: ATIVA'), findsOneWidget);
+      expect(find.textContaining('Desligar GPU'), findsOneWidget);
+
+      await tester.tap(find.textContaining('Desligar GPU'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tester.pump();
+          if (shutdownCalled && find.text('Ligar GPU').evaluate().isNotEmpty) break;
+        }
+      });
+
+      expect(shutdownCalled, isTrue);
+      expect(receivedShutdownToken, 'segredo-kaggle-123');
+      expect(find.text('GPU KAGGLE: DESLIGADA'), findsOneWidget);
+      expect(find.text('Ligar GPU'), findsOneWidget);
     });
   });
 }

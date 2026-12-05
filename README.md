@@ -1,7 +1,21 @@
-# Chatbot
+# Chatbot — Gemma 4 31B Heretic v2 no Kaggle (GPU T4 x2 • R$ 0,00)
 
-Aplicativo Android minimalista em tema OLED escuro inspirado na interface do Grok, alimentado integralmente pelos três pesos originais do Hugging Face em baixa latência na Modal:
+Aplicativo Android OLED estilo Grok conectado diretamente às suas **2x GPUs NVIDIA T4 gratuitas do Kaggle (32 GB VRAM combinada, 30h/semana a R$ 0,00)** — sem cobrança por segundo da Modal e sem cold reload entre mensagens.
 
-- **Cérebro:** [`llmfan46/gemma-4-31B-it-uncensored-heretic-v2-GGUF`](https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-v2-GGUF) (`Q4_K_M` + visão `mmproj-BF16.gguf`) com suporte nativo ao modo **Pensar** (Cadeia de pensamento em tempo real), visão de fotos/arquivos e conversação livre sem censura.
-- **Ouvido:** [`Qwen/Qwen3-ASR-1.7B`](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) com ditado streaming antecipatório em tempo real no compositor e detecção de turno na sessão de voz.
-- **Boca:** [`Qwen/Qwen3-TTS-12Hz-1.7B-Base`](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) em fluxo PCM Hi-Fi 24 kHz (`USAGE_MEDIA`, sem compressão nem chiado de chamada telefônica) com voz travada em português brasileiro (Clara ou Lucas).
+## Como ligar em 1 minuto no Kaggle
+
+1. Abra um Notebook no Kaggle -> **Settings**:
+   - **Accelerator:** `GPU T4 x2`
+   - **Internet:** `ON`
+2. Cole e execute na primeira célula:
+   ```python
+   import os, urllib.request
+   os.environ['KAGGLE_IDLE_MINUTES'] = '10'
+   urllib.request.urlretrieve(
+       'https://raw.githubusercontent.com/jonataskettle19-glitch/Chatbot/main/kaggle_heretic_server.py',
+       'kaggle_heretic_server.py'
+   )
+   !python kaggle_heretic_server.py
+   ```
+3. Copie a URL `https://xxxx.trycloudflare.com` e o `GPU_CONTROL_TOKEN` impressos no console e cole em **Colar URL Kaggle** no topo do aplicativo.
+4. Use o botão **Ligar GPU / Desligar GPU** no próprio topo do chat para acompanhar o tempo da sessão e encerrar o kernel remotamente assim que terminar (ou conte com o desligamento automático após 10 min ocioso).

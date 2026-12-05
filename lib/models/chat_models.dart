@@ -5,7 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 const String kDefaultChatbotUrl = String.fromEnvironment(
   'CHATBOT_SERVER_URL',
-  defaultValue: 'https://jonataskettle19--chatbot-heretic-chatbotservice-web.us-east.modal.run',
+  defaultValue: 'http://localhost:8080',
 );
 
 enum ChatMode { fast, thinking }
@@ -104,6 +104,10 @@ class ChatbotSettings {
     required this.serverUrl,
     required this.voice,
     required this.mode,
+    this.controlToken = '',
+    this.kaggleUsername = '',
+    this.kaggleKey = '',
+    this.kaggleKernelSlug = '',
   });
 
   static const ChatbotSettings defaults = ChatbotSettings(
@@ -115,22 +119,48 @@ class ChatbotSettings {
   final String serverUrl;
   final String voice; // 'fem' (Clara) ou 'male' (Lucas) — sempre fixa durante a sessão
   final ChatMode mode;
+  final String controlToken;
+  final String kaggleUsername;
+  final String kaggleKey;
+  final String kaggleKernelSlug;
 
-  ChatbotSettings copyWith({String? serverUrl, String? voice, ChatMode? mode}) => ChatbotSettings(
+  ChatbotSettings copyWith({
+    String? serverUrl,
+    String? voice,
+    ChatMode? mode,
+    String? controlToken,
+    String? kaggleUsername,
+    String? kaggleKey,
+    String? kaggleKernelSlug,
+  }) =>
+      ChatbotSettings(
         serverUrl: serverUrl ?? this.serverUrl,
         voice: voice ?? this.voice,
         mode: mode ?? this.mode,
+        controlToken: controlToken ?? this.controlToken,
+        kaggleUsername: kaggleUsername ?? this.kaggleUsername,
+        kaggleKey: kaggleKey ?? this.kaggleKey,
+        kaggleKernelSlug: kaggleKernelSlug ?? this.kaggleKernelSlug,
       );
 
   static Future<ChatbotSettings> load() async {
     final SharedPreferences prefs = await SharedPreferences.getInstance();
     final String rawUrl = (prefs.getString('chatbot_server_url') ?? '').trim();
+    // Ignora endpoint legado da Modal caso exista em prefs antigas.
+    final bool isLegacyModal = rawUrl.contains('modal.run');
+    final String effectiveUrl =
+        (rawUrl.isNotEmpty && !isLegacyModal) ? rawUrl : kDefaultChatbotUrl;
     final String voice = prefs.getString('chatbot_voice') == 'male' ? 'male' : 'fem';
-    final ChatMode mode = prefs.getString('chatbot_mode') == 'thinking' ? ChatMode.thinking : ChatMode.fast;
+    final ChatMode mode =
+        prefs.getString('chatbot_mode') == 'thinking' ? ChatMode.thinking : ChatMode.fast;
     return ChatbotSettings(
-      serverUrl: rawUrl.isNotEmpty ? rawUrl : kDefaultChatbotUrl,
+      serverUrl: effectiveUrl,
       voice: voice,
       mode: mode,
+      controlToken: (prefs.getString('chatbot_gpu_control_token') ?? '').trim(),
+      kaggleUsername: (prefs.getString('chatbot_kaggle_username') ?? '').trim(),
+      kaggleKey: (prefs.getString('chatbot_kaggle_key') ?? '').trim(),
+      kaggleKernelSlug: (prefs.getString('chatbot_kaggle_slug') ?? '').trim(),
     );
   }
 
@@ -139,6 +169,10 @@ class ChatbotSettings {
     await prefs.setString('chatbot_server_url', serverUrl.trim());
     await prefs.setString('chatbot_voice', voice);
     await prefs.setString('chatbot_mode', mode == ChatMode.thinking ? 'thinking' : 'fast');
+    await prefs.setString('chatbot_gpu_control_token', controlToken.trim());
+    await prefs.setString('chatbot_kaggle_username', kaggleUsername.trim());
+    await prefs.setString('chatbot_kaggle_key', kaggleKey.trim());
+    await prefs.setString('chatbot_kaggle_slug', kaggleKernelSlug.trim());
   }
 
   static Future<List<ChatConversation>> loadHistory() async {
