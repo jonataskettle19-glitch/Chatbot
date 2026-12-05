@@ -320,7 +320,7 @@ class KaggleGpuController:
             "urllib.request.urlretrieve("
             "f'https://raw.githubusercontent.com/jonataskettle19-glitch/Chatbot/main/kaggle_heretic_server.py?t={int(time.time())}', "
             "'kaggle_heretic_server.py')",
-            "exec(open('kaggle_heretic_server.py').read(), {'__name__': '__main__'})",
+            "exec(open('kaggle_heretic_server.py').read(), {'__name__': '__main__', '__file__': 'kaggle_heretic_server.py'})",
         ])
         script_text = "\n".join(script_lines) + "\n"
 

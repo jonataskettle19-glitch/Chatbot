@@ -119,18 +119,34 @@ def _ensure_dependencies() -> None:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", *missing])
 
     if ENABLE_QWEN_AUDIO:
-        for mod, pip_pkg in (("qwen_asr", "qwen-asr"), ("faster_qwen3_tts", "faster-qwen3-tts")):
-            if importlib.util.find_spec(mod) is None:
-                print(f"[SETUP] Instalando {pip_pkg}...", flush=True)
-                res = subprocess.run([sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", pip_pkg], check=False)
-                if res.returncode != 0:
-                    print(f"[WARN] {pip_pkg} falhou na instalação (código {res.returncode}); mantendo fallback seguro.", flush=True)
+        if importlib.util.find_spec("faster_qwen3_tts") is None:
+            print("[SETUP] Instalando faster-qwen3-tts...", flush=True)
+            res = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "faster-qwen3-tts"],
+                check=False,
+            )
+            if res.returncode != 0:
+                print(f"[WARN] faster-qwen3-tts falhou (código {res.returncode}); usando edge-tts.", flush=True)
+        if importlib.util.find_spec("qwen_asr") is None:
+            print("[SETUP] Instalando qwen-asr...", flush=True)
+            # Evita conflito do resolver entre transformers>=5.15 (faster-qwen3-tts) e transformers==4.57.6 (qwen-asr).
+            res = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "--no-deps", "qwen-asr"],
+                check=False,
+            )
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "qwen-omni-utils"],
+                check=False,
+            )
+            if res.returncode != 0:
+                print(f"[WARN] qwen-asr falhou (código {res.returncode}); mantendo fallback.", flush=True)
 
 
 def _ensure_support_files() -> Tuple[Path, Path, Path, Path]:
     """Garante os scripts auxiliares e áudios de referência PT-BR (clonagem fixa no Qwen3-TTS Base)."""
     SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
-    local_root = Path(__file__).resolve().parent
+    this_file = globals().get("__file__")
+    local_root = Path(this_file).resolve().parent if this_file else Path.cwd()
     targets = {
         "voice_loop_helpers.py": (
             local_root / "backend" / "voice_loop_helpers.py",

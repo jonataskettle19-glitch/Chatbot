@@ -492,3 +492,24 @@ def test_cloud_only_proxy_never_uses_localhost_and_discovers_kaggle(tmp_path, mo
     assert found == "https://descoberto-auto.trycloudflare.com"
     assert ctrl.control_token == "tok-auto-77"
 
+
+def test_kaggle_server_exec_without_dunder_file_does_not_raise_name_error(tmp_path, monkeypatch):
+    src_path = Path(__file__).resolve().parent.parent / "kaggle_heretic_server.py"
+    code = src_path.read_text(encoding="utf-8")
+    ns = {"__name__": "test_exec_no_file"}
+    exec(compile(code, str(src_path), "exec"), ns)
+    monkeypatch.setitem(ns, "SUPPORT_DIR", tmp_path / "support")
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "assets").mkdir()
+    for sub, fname in (
+        ("backend", "voice_loop_helpers.py"),
+        ("backend", "tts_sidecar_server.py"),
+        ("assets", "ref_ptbr_fem.wav"),
+        ("assets", "ref_ptbr_male.mp3"),
+    ):
+        (tmp_path / sub / fname).write_bytes(b"x" * 200)
+    monkeypatch.chdir(tmp_path)
+    out = ns["_ensure_support_files"]()
+    assert len(out) == 4
+    assert all(p.is_file() for p in out)
+
