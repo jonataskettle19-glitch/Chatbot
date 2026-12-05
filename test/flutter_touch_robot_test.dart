@@ -390,5 +390,90 @@ void main() {
       expect(input.controller?.text, 'Qual a capital da França');
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('Render Proxy /health 200 com GPU QUEUED nunca finge GPU ativa e mostra estado QUEUED real',
+        (WidgetTester tester) async {
+      final HttpOverrides? prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+
+      late HttpServer proxySrv;
+      await tester.runAsync(() async {
+        proxySrv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        proxySrv.listen((HttpRequest req) async {
+          req.response.headers.contentType = ContentType.json;
+          if (req.uri.path == '/health') {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.write(
+              jsonEncode(<String, Object?>{
+                'status': 'ok',
+                'role': 'render-lightweight-proxy',
+                'cloud_only': true,
+                'gpu_active': false,
+                'kaggle_session_state': 'QUEUED',
+              }),
+            );
+          } else if (req.uri.path == '/gpu/status') {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.write(
+              jsonEncode(<String, Object?>{
+                'active': false,
+                'state': 'off',
+                'kaggle_session_state': 'QUEUED',
+                'reason': 'GPU Kaggle na fila aguardando 2x T4 disponíveis (status: QUEUED).',
+              }),
+            );
+          } else {
+            req.response.statusCode = HttpStatus.notFound;
+          }
+          await req.response.close();
+        });
+      });
+      addTearDown(() => proxySrv.close(force: true));
+
+      final String baseUrl = 'http://127.0.0.1:${proxySrv.port}';
+      final ChatbotHealthInfo? health = await tester.runAsync<ChatbotHealthInfo?>(
+        () => ChatbotApiClient.checkHealth(baseUrl, passive: false),
+      );
+      expect(health, isNull);
+
+      final ChatbotGpuStatus? gpuStatus = await tester.runAsync<ChatbotGpuStatus?>(
+        () => ChatbotApiClient.checkGpuStatus(baseUrl, passive: false),
+      );
+      expect(gpuStatus, isNotNull);
+      expect(gpuStatus!.active, isFalse);
+      expect(gpuStatus.isCloudProxy, isTrue);
+      expect(gpuStatus.sessionState, 'QUEUED');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: ChatbotHomeScreen(
+            initialSettings: ChatbotSettings(serverUrl: baseUrl, voice: 'fem', mode: ChatMode.fast),
+            initialHistory: const <ChatConversation>[],
+            autoWarmOnStart: false,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.text('Ligar GPU'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tester.pump();
+          if (find.text('Na fila Kaggle (QUEUED)').evaluate().isNotEmpty) break;
+        }
+      });
+
+      expect(find.text('Na fila Kaggle (QUEUED)'), findsOneWidget);
+      expect(find.text('GPU KAGGLE: NA FILA (QUEUED)'), findsOneWidget);
+      expect(find.textContaining('Desligar GPU'), findsNothing);
+      expect(find.textContaining('já está ativa'), findsNothing);
+      await tester.pump(const Duration(seconds: 5));
+      expect(tester.takeException(), isNull);
+    });
   });
 }

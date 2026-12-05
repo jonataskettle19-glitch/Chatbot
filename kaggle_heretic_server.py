@@ -77,7 +77,8 @@ CACHE_RAM_MB = int(os.environ.get("KAGGLE_CACHE_RAM_MB", "4096"))
 IDLE_TIMEOUT_SECONDS = max(60, int(float(os.environ.get("KAGGLE_IDLE_MINUTES", "10")) * 60))
 ENGINE_MODE = os.environ.get("KAGGLE_ENGINE", "auto").strip().lower()
 GPU_CONTROL_TOKEN = os.environ.get("GPU_CONTROL_TOKEN", "").strip() or secrets.token_urlsafe(18)
-RENDER_URL = os.environ.get("RENDER_URL", "").strip().rstrip("/")
+_RAW_RENDER_URL = os.environ.get("RENDER_URL", "https://chatbot-008g.onrender.com").strip()
+RENDER_URL = "" if _RAW_RENDER_URL.lower() in ("", "none", "off", "false") else _RAW_RENDER_URL.rstrip("/")
 ENABLE_QWEN_AUDIO = os.environ.get("ENABLE_QWEN_AUDIO", "1").strip() != "0"
 
 _SYSTEM_PROMPT = (
@@ -939,6 +940,14 @@ def main() -> None:
             encoding="utf-8",
         )
     _register_on_render(tunnel_url)
+
+    def _render_heartbeat() -> None:
+        while RENDER_URL:
+            time.sleep(45)
+            _register_on_render(tunnel_url)
+
+    if RENDER_URL:
+        threading.Thread(target=_render_heartbeat, daemon=True).start()
 
     import uvicorn
 

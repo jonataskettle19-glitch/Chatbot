@@ -679,10 +679,15 @@ els.powerBtn.onclick = async () => {
       const r = await fetch('/gpu/start', { method: 'POST' });
       const d = await r.json();
       if (!d.ok) {
-        appendBubble('assistant', `Não foi possível ligar a GPU Kaggle. Motivo: ${d.detail || 'verifique KAGGLE_KEY ou URL do túnel.'}`);
-        els.gpuModal.classList.remove('hidden');
+        const msg = d.detail || 'verifique KAGGLE_KEY ou URL do túnel.';
+        appendBubble('assistant', msg);
+        if (d.needs_manual_start) {
+          els.gpuModal.classList.remove('hidden');
+        } else {
+          await refreshGpuStatus();
+        }
       } else {
-        els.gpuPillText.textContent = 'GPU KAGGLE: INICIANDO...';
+        els.gpuPillText.textContent = 'GPU KAGGLE: NA FILA (QUEUED)';
         setTimeout(refreshGpuStatus, 2500);
       }
     } catch (err) {

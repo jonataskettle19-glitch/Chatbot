@@ -57,6 +57,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   bool _gpuOnline = false;
   bool _wakingGpu = false;
   int _gpuSessionSeconds = 0;
+  String _gpuSessionState = '';
   String _gpuStatusLabel = 'GPU KAGGLE: DESLIGADA';
   ChatbotHealthInfo? _healthInfo;
   Future<bool>? _activeWakeFuture;
@@ -70,6 +71,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   Timer? _dictationTimer;
   Timer? _gpuClockTimer;
   Timer? _passivePollTimer;
+  Timer? _queuePollTimer;
   final BytesBuilder _dictationPcm = BytesBuilder(copy: false);
 
   @override
@@ -153,7 +155,61 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     _gpuClockTimer = null;
     _passivePollTimer?.cancel();
     _passivePollTimer = null;
+    _queuePollTimer?.cancel();
+    _queuePollTimer = null;
     _gpuSessionSeconds = 0;
+  }
+
+  String _labelForSessionState(String sess) {
+    switch (sess.trim().toUpperCase()) {
+      case 'ACTIVE':
+        return 'GPU KAGGLE: ATIVA';
+      case 'QUEUED':
+        return 'GPU KAGGLE: NA FILA (QUEUED)';
+      case 'RUNNING':
+        return 'GPU KAGGLE: INICIANDO...';
+      case 'ERROR':
+        return 'GPU KAGGLE: ERRO NO BOOT';
+      default:
+        return 'GPU KAGGLE: DESLIGADA';
+    }
+  }
+
+  void _startQueuePolling() {
+    if (!widget.autoWarmOnStart) return;
+    _queuePollTimer?.cancel();
+    _queuePollTimer = Timer.periodic(const Duration(seconds: 10), (_) async {
+      if (!mounted || _gpuOnline) {
+        _queuePollTimer?.cancel();
+        _queuePollTimer = null;
+        return;
+      }
+      final ChatbotGpuStatus? st =
+          await ChatbotApiClient.checkGpuStatus(_settings.serverUrl, passive: true);
+      if (!mounted || st == null) return;
+      if (st.active && st.health != null) {
+        _queuePollTimer?.cancel();
+        _queuePollTimer = null;
+        _healthInfo = st.health;
+        _startSessionTimers(st.health!.uptimeSeconds);
+        setState(() {
+          _gpuOnline = true;
+          _wakingGpu = false;
+          _gpuSessionState = 'ACTIVE';
+          _gpuStatusLabel = 'GPU KAGGLE: ATIVA';
+        });
+        _showNotice('GPU Kaggle T4 x2 conectada e pronta!');
+        return;
+      }
+      setState(() {
+        _gpuSessionState = st.sessionState;
+        _gpuStatusLabel = _labelForSessionState(st.sessionState);
+      });
+      if (st.sessionState != 'QUEUED' && st.sessionState != 'RUNNING') {
+        _queuePollTimer?.cancel();
+        _queuePollTimer = null;
+      }
+    });
   }
 
   String _formatSessionClock(int totalSec) {
@@ -167,6 +223,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
 
   Future<bool> _ensureServerAwake({
     bool force = false,
+    bool failFastOnQueue = false,
     void Function(String status)? onStatus,
   }) {
     if (!force && _gpuOnline && _healthInfo != null) {
@@ -181,6 +238,48 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
           _wakingGpu = true;
           _gpuStatusLabel = 'GPU KAGGLE: CONECTANDO...';
         });
+      }
+      final ChatbotGpuStatus? directCheck = ChatbotApiClient.isConfiguredUrl(_settings.serverUrl)
+          ? await ChatbotApiClient.checkGpuStatus(_settings.serverUrl, passive: !force)
+          : null;
+      if (directCheck != null) {
+        if (directCheck.active && directCheck.health != null) {
+          _healthInfo = directCheck.health;
+          _startSessionTimers(directCheck.health!.uptimeSeconds);
+          if (mounted) {
+            setState(() {
+              _gpuOnline = true;
+              _wakingGpu = false;
+              _gpuSessionState = 'ACTIVE';
+              _gpuStatusLabel = 'GPU KAGGLE: ATIVA';
+            });
+          }
+          return true;
+        }
+        if (directCheck.isCloudProxy) {
+          if (mounted) {
+            setState(() {
+              _gpuOnline = false;
+              _gpuSessionState = directCheck.sessionState;
+              _gpuStatusLabel = _labelForSessionState(directCheck.sessionState);
+            });
+          }
+          if (directCheck.sessionState == 'QUEUED' || directCheck.sessionState == 'RUNNING') {
+            _startQueuePolling();
+          }
+          if (directCheck.reason.isNotEmpty) {
+            onStatus?.call(directCheck.reason);
+          }
+          if (failFastOnQueue &&
+              (directCheck.sessionState == 'QUEUED' ||
+                  directCheck.sessionState.isEmpty ||
+                  directCheck.sessionState == 'ERROR')) {
+            if (mounted) {
+              setState(() => _wakingGpu = false);
+            }
+            return false;
+          }
+        }
       }
       final bool hasKaggleCreds =
           _settings.kaggleUsername.trim().isNotEmpty && _settings.kaggleKey.trim().isNotEmpty;
@@ -231,10 +330,13 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       final bool ok = await ChatbotApiClient.wakeServer(
         _settings.serverUrl,
         shouldContinue: () => mounted,
+        failFastOnQueue: failFastOnQueue,
         onStatus: (String s) {
           if (mounted) {
             setState(() {
-              _gpuStatusLabel = 'GPU KAGGLE: CONECTANDO...';
+              if (_gpuSessionState != 'QUEUED') {
+                _gpuStatusLabel = 'GPU KAGGLE: CONECTANDO...';
+              }
               for (final ChatMessage m in _activeChat.messages) {
                 if (m.isStreaming && !m.isUser && m.text.isEmpty && m.thinking.isEmpty) {
                   m.statusText = s;
@@ -251,17 +353,22 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
             setState(() {
               _gpuOnline = true;
               _wakingGpu = false;
+              _gpuSessionState = 'ACTIVE';
               _gpuStatusLabel = 'GPU KAGGLE: ATIVA';
             });
           }
         },
       );
       if (!ok && mounted) {
-        _stopSessionTimers();
+        _gpuClockTimer?.cancel();
+        _gpuClockTimer = null;
+        _passivePollTimer?.cancel();
+        _passivePollTimer = null;
+        _gpuSessionSeconds = 0;
         setState(() {
           _gpuOnline = false;
           _wakingGpu = false;
-          _gpuStatusLabel = 'GPU KAGGLE: DESLIGADA';
+          _gpuStatusLabel = _labelForSessionState(_gpuSessionState);
         });
       }
       return ok;
@@ -285,6 +392,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
         _wakingGpu = false;
         _isSending = false;
         _healthInfo = null;
+        _gpuSessionState = '';
         _gpuStatusLabel = 'GPU KAGGLE: DESLIGADA';
       });
     }
@@ -303,18 +411,36 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       _wakingGpu = true;
       _gpuStatusLabel = 'GPU KAGGLE: CONECTANDO...';
     });
-    final ChatbotHealthInfo? quick =
-        await ChatbotApiClient.checkHealth(_settings.serverUrl, passive: false);
+    final ChatbotGpuStatus? quick =
+        await ChatbotApiClient.checkGpuStatus(_settings.serverUrl, passive: false);
     if (!mounted) return;
-    if (quick != null) {
-      _healthInfo = quick;
-      _startSessionTimers(quick.uptimeSeconds);
+    if (quick != null && quick.active && quick.health != null) {
+      _healthInfo = quick.health;
+      _startSessionTimers(quick.health!.uptimeSeconds);
       setState(() {
         _gpuOnline = true;
         _wakingGpu = false;
+        _gpuSessionState = 'ACTIVE';
         _gpuStatusLabel = 'GPU KAGGLE: ATIVA';
       });
       _showNotice('GPU Kaggle T4 x2 já está ativa e conectada!');
+      return;
+    }
+    if (quick != null &&
+        !quick.active &&
+        (quick.sessionState == 'QUEUED' || quick.sessionState == 'RUNNING')) {
+      setState(() {
+        _gpuOnline = false;
+        _wakingGpu = false;
+        _gpuSessionState = quick.sessionState;
+        _gpuStatusLabel = _labelForSessionState(quick.sessionState);
+      });
+      _startQueuePolling();
+      _showNotice(
+        quick.reason.isNotEmpty
+            ? quick.reason
+            : 'Sessão Kaggle já está em andamento (${quick.sessionState}). Aguarde liberar.',
+      );
       return;
     }
 
@@ -326,13 +452,17 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       controlToken: _settings.controlToken,
     );
     if (!mounted) return;
+    final String nextState = res.ok
+        ? (res.sessionState.isNotEmpty ? res.sessionState : 'QUEUED')
+        : res.sessionState;
     setState(() {
       _wakingGpu = false;
-      _gpuStatusLabel = _gpuOnline ? 'GPU KAGGLE: ATIVA' : 'GPU KAGGLE: DESLIGADA';
+      _gpuSessionState = nextState;
+      _gpuStatusLabel = _gpuOnline ? 'GPU KAGGLE: ATIVA' : _labelForSessionState(nextState);
     });
     _showNotice(res.message);
-    if (res.ok) {
-      unawaited(_ensureServerAwake(force: true));
+    if (res.ok || nextState == 'QUEUED' || nextState == 'RUNNING') {
+      _startQueuePolling();
     } else if (res.needsManualTunnel) {
       _showServerSettingsDialog();
     }
@@ -347,6 +477,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     _dictationTimer?.cancel();
     _gpuClockTimer?.cancel();
     _passivePollTimer?.cancel();
+    _queuePollTimer?.cancel();
     _dictationMicSub?.cancel();
     unawaited(_disposeAudio());
     _controller.dispose();
@@ -782,8 +913,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     });
     _scrollToBottom();
 
-    // Verifica a GPU Kaggle via /health?passive=0 antes de abrir o streaming SSE.
+    // Verifica a GPU Kaggle via /gpu/status / /health antes de abrir o streaming SSE.
     final bool serverReady = await _ensureServerAwake(
+      failFastOnQueue: true,
       onStatus: (String s) {
         if (mounted) {
           setState(() => assistantMsg.statusText = s);
@@ -1051,6 +1183,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
                     _KagglePowerButton(
                       online: _gpuOnline,
                       waking: _wakingGpu,
+                      sessionState: _gpuSessionState,
                       sessionClock: _formatSessionClock(_gpuSessionSeconds),
                       onTap: () => unawaited(_gpuOnline ? _handleStopGpu() : _handleStartGpu()),
                     ),
@@ -1468,29 +1601,43 @@ class _KagglePowerButton extends StatelessWidget {
   const _KagglePowerButton({
     required this.online,
     required this.waking,
+    required this.sessionState,
     required this.sessionClock,
     required this.onTap,
   });
 
   final bool online;
   final bool waking;
+  final String sessionState;
   final String sessionClock;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
+    final bool queued = !online && !waking && sessionState == 'QUEUED';
+    final bool running = !online && !waking && sessionState == 'RUNNING';
     final Color bg = online
         ? ChatbotColors.danger.withAlpha(32)
-        : (waking ? ChatbotColors.thinkingAccent.withAlpha(32) : ChatbotColors.pillWhite);
+        : ((waking || queued || running)
+            ? ChatbotColors.thinkingAccent.withAlpha(32)
+            : ChatbotColors.pillWhite);
     final Color border = online
         ? ChatbotColors.danger
-        : (waking ? ChatbotColors.thinkingAccent : ChatbotColors.pillWhite);
+        : ((waking || queued || running)
+            ? ChatbotColors.thinkingAccent
+            : ChatbotColors.pillWhite);
     final Color ink = online
         ? ChatbotColors.danger
-        : (waking ? ChatbotColors.thinkingAccent : ChatbotColors.pillInk);
+        : ((waking || queued || running)
+            ? ChatbotColors.thinkingAccent
+            : ChatbotColors.pillInk);
     final String text = online
         ? 'Desligar GPU ($sessionClock)'
-        : (waking ? 'Conectando GPU...' : 'Ligar GPU');
+        : (waking
+            ? 'Conectando GPU...'
+            : (queued
+                ? 'Na fila Kaggle (QUEUED)'
+                : (running ? 'Carregando Gemma 4...' : 'Ligar GPU')));
 
     return InkWell(
       onTap: onTap,

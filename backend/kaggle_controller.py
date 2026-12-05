@@ -204,9 +204,12 @@ class KaggleGpuController:
                         self.last_status = {
                             "active": True,
                             "state": "active",
+                            "kaggle_session_state": "ACTIVE",
                             "kaggle_llm_url": base,
                             "gpu": data.get("gpu", "2x NVIDIA T4 (32 GB VRAM)"),
                             "brain": data.get("brain", "gemma-4-31B-it-uncensored-heretic-v2"),
+                            "ear": data.get("ear", "Qwen/Qwen3-ASR-1.7B"),
+                            "mouth": data.get("mouth", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
                             "uptime_seconds": uptime,
                             "idle_seconds": int(data.get("idle_seconds", 0)),
                             "idle_timeout_seconds": int(data.get("idle_timeout_seconds", 600)),

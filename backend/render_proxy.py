@@ -108,6 +108,8 @@ def create_render_app(
             "status": "ok",
             "role": "render-lightweight-proxy",
             "cloud_only": True,
+            "gpu_active": bool(ctrl.last_status.get("active")),
+            "kaggle_session_state": str(ctrl.last_status.get("kaggle_session_state") or ""),
             "kaggle_url": ctrl.llm_base_url,
             "supabase_configured": db.configured,
         })
@@ -150,12 +152,14 @@ def create_render_app(
             return JSONResponse({
                 "ok": False,
                 "state": sess_state.lower(),
+                "kaggle_session_state": sess_state,
                 "detail": status_now.get("reason")
                 or f"Sessão Kaggle já está em andamento ({sess_state}). Aguarde liberar a fila sem reenviar.",
             })
         return JSONResponse(ctrl.start_gpu(render_url=_derive_public_origin(request)))
 
     @app.post("/gpu/stop")
+    @app.post("/shutdown")
     async def gpu_stop(request: Request) -> JSONResponse:
         token = ""
         with suppress(Exception):

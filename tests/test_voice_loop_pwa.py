@@ -460,8 +460,10 @@ def test_cloud_only_proxy_never_uses_localhost_and_discovers_kaggle(tmp_path, mo
     session_status_payload = {"status": "QUEUED"}
     queued_res = client.post("/gpu/start").json()
     assert queued_res["ok"] is False
+    assert queued_res.get("kaggle_session_state") == "QUEUED"
     assert "QUEUED" in queued_res["detail"]
     assert len(pushed_payloads) == 1
+    assert client.post("/shutdown", json={}).status_code == 200
 
     # Kaggle HTTP 200 com hasError=true deve falhar com mensagem clara em português
     session_status_payload = {"status": "COMPLETE"}

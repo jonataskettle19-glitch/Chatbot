@@ -39,6 +39,7 @@ class GpuControlResult {
     this.needsManualTunnel = false,
     this.discoveredUrl = '',
     this.discoveredToken = '',
+    this.sessionState = '',
   });
 
   final bool ok;
@@ -46,6 +47,27 @@ class GpuControlResult {
   final bool needsManualTunnel;
   final String discoveredUrl;
   final String discoveredToken;
+  final String sessionState;
+}
+
+class ChatbotGpuStatus {
+  const ChatbotGpuStatus({
+    required this.active,
+    this.sessionState = '',
+    this.reason = '',
+    this.kaggleLlmUrl = '',
+    this.uptimeSeconds = 0,
+    this.isCloudProxy = false,
+    this.health,
+  });
+
+  final bool active;
+  final String sessionState;
+  final String reason;
+  final String kaggleLlmUrl;
+  final int uptimeSeconds;
+  final bool isCloudProxy;
+  final ChatbotHealthInfo? health;
 }
 
 class ChatbotApiClient {
@@ -154,7 +176,7 @@ class ChatbotApiClient {
     return base.replace(scheme: scheme, path: finalPath.isEmpty ? '/' : finalPath, query: null);
   }
 
-  static Future<ChatbotHealthInfo?> checkHealth(
+  static Future<ChatbotGpuStatus?> checkGpuStatus(
     String serverUrl, {
     Duration timeout = const Duration(seconds: 8),
     bool passive = true,
@@ -174,21 +196,75 @@ class ChatbotApiClient {
       final String body = await utf8.decodeStream(res).timeout(const Duration(seconds: 6));
       if (res.statusCode == 200) {
         final Object? parsed = jsonDecode(body);
-        if (parsed is Map && parsed['status'] == 'ok') {
+        if (parsed is Map) {
           final Map<String, Object?> map = parsed.cast<String, Object?>();
-          final Map<String, Object?> repos = (map['repos'] is Map)
-              ? (map['repos'] as Map).cast<String, Object?>()
-              : const <String, Object?>{};
-          return ChatbotHealthInfo(
-            brain: '${map['brain'] ?? 'gemma-4-31B-it-uncensored-heretic-v2'}',
-            ear: '${map['ear'] ?? 'kaggle-asr'}',
-            mouth: '${map['mouth'] ?? 'pt-br-neural-voice'}',
-            provider: '${map['provider'] ?? 'kaggle-2x-t4'}',
-            brainRepo: '${repos['brain'] ?? ''}',
-            uptimeSeconds: (map['uptime_seconds'] as num?)?.toInt() ?? 0,
-            idleSeconds: (map['idle_seconds'] as num?)?.toInt() ?? 0,
-            idleTimeoutSeconds: (map['idle_timeout_seconds'] as num?)?.toInt() ?? 600,
-          );
+          final bool isRenderProxy = '${map['role'] ?? ''}' == 'render-lightweight-proxy';
+          if (isRenderProxy) {
+            final Uri statusUri = buildEndpointUri(serverUrl, websocket: false, httpPath: '/gpu/status');
+            final HttpClientRequest sReq = await client.getUrl(statusUri);
+            sReq.headers.set(HttpHeaders.connectionHeader, 'close');
+            final HttpClientResponse sRes = await sReq.close().timeout(timeout);
+            final String sBody = await utf8.decodeStream(sRes).timeout(const Duration(seconds: 6));
+            if (sRes.statusCode == 200) {
+              final Object? sParsed = jsonDecode(sBody);
+              if (sParsed is Map) {
+                final Map<String, Object?> sm = sParsed.cast<String, Object?>();
+                final bool active = sm['active'] == true;
+                final String sess = '${sm['kaggle_session_state'] ?? ''}'.trim().toUpperCase();
+                final String reason = '${sm['reason'] ?? ''}'.trim();
+                final String kUrl = '${sm['kaggle_llm_url'] ?? ''}'.trim();
+                final int upSec = (sm['uptime_seconds'] as num?)?.toInt() ?? 0;
+                final ChatbotHealthInfo? info = active
+                    ? ChatbotHealthInfo(
+                        brain: '${sm['brain'] ?? 'gemma-4-31B-it-uncensored-heretic-v2'}',
+                        ear: '${sm['ear'] ?? 'Qwen/Qwen3-ASR-1.7B'}',
+                        mouth: '${sm['mouth'] ?? 'Qwen/Qwen3-TTS-12Hz-1.7B-Base'}',
+                        provider: 'kaggle-2x-t4',
+                        uptimeSeconds: upSec,
+                        idleSeconds: (sm['idle_seconds'] as num?)?.toInt() ?? 0,
+                        idleTimeoutSeconds: (sm['idle_timeout_seconds'] as num?)?.toInt() ?? 600,
+                      )
+                    : null;
+                return ChatbotGpuStatus(
+                  active: active,
+                  sessionState: active ? 'ACTIVE' : sess,
+                  reason: reason,
+                  kaggleLlmUrl: kUrl,
+                  uptimeSeconds: upSec,
+                  isCloudProxy: true,
+                  health: info,
+                );
+              }
+            }
+            return ChatbotGpuStatus(
+              active: map['gpu_active'] == true,
+              sessionState: '${map['kaggle_session_state'] ?? ''}'.trim().toUpperCase(),
+              reason: 'Proxy Render ativo, consultando status da GPU Kaggle...',
+              isCloudProxy: true,
+            );
+          }
+
+          if (map['status'] == 'ok') {
+            final Map<String, Object?> repos = (map['repos'] is Map)
+                ? (map['repos'] as Map).cast<String, Object?>()
+                : const <String, Object?>{};
+            final ChatbotHealthInfo info = ChatbotHealthInfo(
+              brain: '${map['brain'] ?? 'gemma-4-31B-it-uncensored-heretic-v2'}',
+              ear: '${map['ear'] ?? 'kaggle-asr'}',
+              mouth: '${map['mouth'] ?? 'pt-br-neural-voice'}',
+              provider: '${map['provider'] ?? 'kaggle-2x-t4'}',
+              brainRepo: '${repos['brain'] ?? ''}',
+              uptimeSeconds: (map['uptime_seconds'] as num?)?.toInt() ?? 0,
+              idleSeconds: (map['idle_seconds'] as num?)?.toInt() ?? 0,
+              idleTimeoutSeconds: (map['idle_timeout_seconds'] as num?)?.toInt() ?? 600,
+            );
+            return ChatbotGpuStatus(
+              active: true,
+              sessionState: 'ACTIVE',
+              uptimeSeconds: info.uptimeSeconds,
+              health: info,
+            );
+          }
         }
       }
 
@@ -199,12 +275,13 @@ class ChatbotApiClient {
       final HttpClientResponse mRes = await mReq.close().timeout(timeout);
       await mRes.drain<void>();
       if (mRes.statusCode == 200) {
-        return const ChatbotHealthInfo(
+        const ChatbotHealthInfo v1Info = ChatbotHealthInfo(
           brain: 'gemma-4-31B-it-uncensored-heretic-v2',
           ear: 'separado',
           mouth: 'separado',
           provider: 'kaggle-v1',
         );
+        return const ChatbotGpuStatus(active: true, sessionState: 'ACTIVE', health: v1Info);
       }
       return null;
     } catch (_) {
@@ -212,6 +289,15 @@ class ChatbotApiClient {
     } finally {
       client.close(force: true);
     }
+  }
+
+  static Future<ChatbotHealthInfo?> checkHealth(
+    String serverUrl, {
+    Duration timeout = const Duration(seconds: 8),
+    bool passive = true,
+  }) async {
+    final ChatbotGpuStatus? st = await checkGpuStatus(serverUrl, timeout: timeout, passive: passive);
+    return (st != null && st.active) ? st.health : null;
   }
 
   static Future<({String tunnelUrl, String controlToken})?> discoverKaggleTunnel({
@@ -310,17 +396,27 @@ class ChatbotApiClient {
     required bool Function() shouldContinue,
     void Function(String status)? onStatus,
     void Function(ChatbotHealthInfo info)? onHealthy,
+    bool failFastOnQueue = false,
   }) async {
     if (!isConfiguredUrl(serverUrl)) return false;
     final Stopwatch watch = Stopwatch()..start();
     while (shouldContinue() && watch.elapsed < const Duration(seconds: 90)) {
-      final ChatbotHealthInfo? info = await checkHealth(serverUrl, passive: false);
-      if (info != null) {
-        onHealthy?.call(info);
+      final ChatbotGpuStatus? st = await checkGpuStatus(serverUrl, passive: false);
+      if (st != null && st.active && st.health != null) {
+        onHealthy?.call(st.health!);
         return true;
       }
       if (!shouldContinue()) return false;
-      onStatus?.call('Conectando ao Gemma 4 31B no Kaggle (${watch.elapsed.inSeconds}s)...');
+      if (st != null && st.isCloudProxy && !st.active) {
+        if (st.reason.isNotEmpty) {
+          onStatus?.call(st.reason);
+        }
+        if (failFastOnQueue && (st.sessionState == 'QUEUED' || st.sessionState.isEmpty || st.sessionState == 'ERROR')) {
+          return false;
+        }
+      } else {
+        onStatus?.call('Conectando ao Gemma 4 31B no Kaggle (${watch.elapsed.inSeconds}s)...');
+      }
       await Future<void>.delayed(const Duration(seconds: 2));
     }
     return false;
@@ -514,7 +610,7 @@ class ChatbotApiClient {
     }
     final HttpClient client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
     try {
-      for (final String path in const <String>['/shutdown', '/gpu/stop']) {
+      for (final String path in const <String>['/gpu/stop', '/shutdown']) {
         final Uri uri = buildEndpointUri(serverUrl, websocket: false, httpPath: path);
         final HttpClientRequest req = await client.postUrl(uri);
         req.headers.set(HttpHeaders.connectionHeader, 'close');
@@ -570,8 +666,20 @@ class ChatbotApiClient {
           final String body = await utf8.decodeStream(res).catchError((_) => '');
           if (res.statusCode == 200) {
             final Map<String, dynamic> decoded = jsonDecode(body) as Map<String, dynamic>;
+            final String stLower = '${decoded['state'] ?? ''}'.trim().toLowerCase();
             if (decoded['ok'] == true) {
-              return GpuControlResult(ok: true, message: '${decoded['detail'] ?? 'Sessão Kaggle iniciada!'}');
+              return GpuControlResult(
+                ok: true,
+                sessionState: stLower == 'active' ? 'ACTIVE' : 'QUEUED',
+                message: '${decoded['detail'] ?? 'Sessão Kaggle iniciada!'}',
+              );
+            }
+            if (stLower == 'queued' || stLower == 'running') {
+              return GpuControlResult(
+                ok: false,
+                sessionState: stLower.toUpperCase(),
+                message: '${decoded['detail'] ?? 'Sessão Kaggle já está na fila ($stLower).'}',
+              );
             }
             if ('${decoded['detail'] ?? ''}'.trim().isNotEmpty &&
                 (kaggleUsername.trim().isEmpty || kaggleKey.trim().isEmpty)) {
