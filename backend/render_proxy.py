@@ -34,6 +34,12 @@ class RegisterTunnelRequest(BaseModel):
     control_token: str = ""
 
 
+class BootProgressRequest(BaseModel):
+    stage: str
+    detail: str = ""
+    control_token: str = ""
+
+
 class ConfigGpuRequest(BaseModel):
     kaggle_llm_url: Optional[str] = None
     control_token: Optional[str] = None
@@ -116,11 +122,22 @@ def create_render_app(
 
     @app.post("/gpu/register")
     async def register_tunnel(body: RegisterTunnelRequest) -> JSONResponse:
+        ctrl.set_boot_progress("", "")
         res = ctrl.update_config(
             kaggle_llm_url=body.kaggle_url,
             control_token=body.control_token or None,
         )
         return JSONResponse({"ok": True, **res})
+
+    @app.post("/gpu/progress")
+    async def report_boot_progress(body: BootProgressRequest) -> JSONResponse:
+        return JSONResponse(
+            ctrl.set_boot_progress(
+                stage=body.stage,
+                detail=body.detail,
+                control_token=body.control_token,
+            )
+        )
 
     @app.get("/gpu/status")
     async def gpu_status() -> JSONResponse:
@@ -165,6 +182,7 @@ def create_render_app(
         with suppress(Exception):
             body = await request.json()
             token = str(body.get("token", ""))
+        ctrl.set_boot_progress("", "")
         return JSONResponse(await ctrl.stop_gpu(token))
 
     @app.get("/history")

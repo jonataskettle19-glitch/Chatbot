@@ -51,12 +51,25 @@ class KaggleGpuController:
         self.project_root = project_root or Path(__file__).resolve().parent.parent
         self.kaggle_dir = self.project_root / "kaggle"
         self.session_started_at: Optional[float] = None
+        self.boot_stage: str = ""
+        self.boot_detail: str = ""
+        self.boot_updated_at: float = 0.0
         self.last_status: Dict[str, Any] = {
             "active": False,
             "state": "off",
             "kaggle_llm_url": normalize_kaggle_base_url(os.environ.get("KAGGLE_LLM_URL", "")),
             "uptime_seconds": 0,
         }
+
+    def set_boot_progress(self, stage: str, detail: str = "", control_token: str = "") -> Dict[str, Any]:
+        """Registra etapa em andamento do boot interativo/batch no Kaggle."""
+        st = (stage or "").strip().upper()
+        self.boot_stage = st
+        self.boot_detail = (detail or "").strip()
+        self.boot_updated_at = time.monotonic() if st else 0.0
+        if control_token.strip():
+            os.environ["GPU_CONTROL_TOKEN"] = control_token.strip()
+        return {"ok": True, "stage": self.boot_stage, "detail": self.boot_detail}
 
     @property
     def llm_base_url(self) -> str:
@@ -200,6 +213,8 @@ class KaggleGpuController:
                         data = r.json()
                         if self.session_started_at is None:
                             self.session_started_at = time.monotonic() - int(data.get("uptime_seconds", 0))
+                        self.boot_stage = ""
+                        self.boot_detail = ""
                         uptime = int(data.get("uptime_seconds") or (time.monotonic() - self.session_started_at))
                         self.last_status = {
                             "active": True,
@@ -219,7 +234,16 @@ class KaggleGpuController:
             except Exception:
                 pass
         session_state = await self.get_kaggle_session_state()
-        if session_state == "QUEUED":
+        fresh_boot = self.boot_stage and (time.monotonic() - self.boot_updated_at) < 720.0
+        if fresh_boot and self.boot_stage == "RUNNING":
+            session_state = "RUNNING"
+            reason = self.boot_detail or (
+                "Notebook Kaggle em execução carregando Gemma 4 + Qwen3 e abrindo túnel Cloudflare (status: RUNNING)."
+            )
+        elif fresh_boot and self.boot_stage == "ERROR" and session_state != "QUEUED":
+            session_state = "ERROR"
+            reason = self.boot_detail or "Sessão Kaggle terminou com erro no último boot (status: ERROR)."
+        elif session_state == "QUEUED":
             reason = "GPU Kaggle na fila aguardando 2x T4 disponíveis (status: QUEUED)."
         elif session_state == "RUNNING":
             reason = "Notebook Kaggle em execução carregando Gemma 4 + Qwen3 e abrindo túnel Cloudflare (status: RUNNING)."

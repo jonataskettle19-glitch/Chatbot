@@ -467,6 +467,17 @@ def test_cloud_only_proxy_never_uses_localhost_and_discovers_kaggle(tmp_path, mo
     assert len(pushed_payloads) == 1
     assert client.post("/shutdown", json={}).status_code == 200
 
+    # Se Kaggle interativo reportar /gpu/progress RUNNING, /gpu/status reflete etapa e bloqueia push duplicado
+    prog = client.post("/gpu/progress", json={"stage": "RUNNING", "detail": "Baixando Gemma 4 31B..."}).json()
+    assert prog["ok"] is True
+    st_running = client.get("/gpu/status").json()
+    assert st_running["kaggle_session_state"] == "RUNNING"
+    assert "Baixando Gemma 4 31B" in st_running["reason"]
+    dup_res = client.post("/gpu/start").json()
+    assert dup_res["ok"] is False
+    assert dup_res["kaggle_session_state"] == "RUNNING"
+    ctrl.set_boot_progress("", "")
+
     # Kaggle HTTP 200 com hasError=true deve falhar com mensagem clara em português
     session_status_payload = {"status": "COMPLETE"}
     monkeypatch.setattr(

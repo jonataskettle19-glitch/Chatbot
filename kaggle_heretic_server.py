@@ -108,7 +108,6 @@ def _ensure_dependencies() -> None:
         ("httpx", "httpx"),
         ("pydantic", "pydantic"),
         ("huggingface_hub", "huggingface_hub"),
-        ("hf_transfer", "hf-transfer"),
         ("websockets", "websockets"),
         ("numpy", "numpy"),
         ("soundfile", "soundfile"),
@@ -236,10 +235,8 @@ def _ensure_cloudflared() -> str:
 
 def _download_heretic_models(gguf_quant: str = "") -> Tuple[str, str]:
     os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
     os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
     os.environ["HF_HOME"] = str(MODELS_DIR / ".hf_home")
-    from concurrent.futures import ThreadPoolExecutor
     from huggingface_hub import hf_hub_download
 
     q_name = (gguf_quant or GGUF_QUANT).strip()
@@ -248,26 +245,16 @@ def _download_heretic_models(gguf_quant: str = "") -> Tuple[str, str]:
     gguf_local = MODELS_DIR / gguf_file
     mmproj_local = MODELS_DIR / MMPROJ_FILE
     print(f"[HF] Baixando {HF_REPO} ({gguf_file}) em {MODELS_DIR}...", flush=True)
-
-    def _dl_gguf() -> str:
-        return (
-            str(gguf_local)
-            if gguf_local.is_file() and gguf_local.stat().st_size > 1_000_000_000
-            else hf_hub_download(repo_id=HF_REPO, filename=gguf_file, local_dir=str(MODELS_DIR))
-        )
-
-    def _dl_mmproj() -> str:
-        return (
-            str(mmproj_local)
-            if mmproj_local.is_file() and mmproj_local.stat().st_size > 100_000_000
-            else hf_hub_download(repo_id=HF_REPO, filename=MMPROJ_FILE, local_dir=str(MODELS_DIR))
-        )
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f_g = pool.submit(_dl_gguf)
-        f_m = pool.submit(_dl_mmproj)
-        gguf_path = f_g.result()
-        mmproj_path = f_m.result()
+    gguf_path = (
+        str(gguf_local)
+        if gguf_local.is_file() and gguf_local.stat().st_size > 1_000_000_000
+        else hf_hub_download(repo_id=HF_REPO, filename=gguf_file, local_dir=str(MODELS_DIR))
+    )
+    mmproj_path = (
+        str(mmproj_local)
+        if mmproj_local.is_file() and mmproj_local.stat().st_size > 100_000_000
+        else hf_hub_download(repo_id=HF_REPO, filename=MMPROJ_FILE, local_dir=str(MODELS_DIR))
+    )
     print(f"[HF] GGUF pronto ({Path(gguf_path).stat().st_size / (1024**3):.2f} GiB).", flush=True)
     return gguf_path, mmproj_path
 
@@ -919,70 +906,93 @@ def _register_on_render(tunnel_url: str) -> None:
         print(f"[WARN] Não foi possível registrar no Render ({exc}).", flush=True)
 
 
-def main() -> None:
-    _ensure_dependencies()
-    _, sidecar_script, ref_fem, ref_male = _ensure_support_files()
-    cf_bin = _ensure_cloudflared()
-
-    import torch
-    gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
-    has_two_gpus = gpu_count >= 2
-    print(f"[GPU] GPUs detectadas: {gpu_count}", flush=True)
-
-    selected_quant = os.environ.get("GGUF_QUANT", "Q4_K_M" if has_two_gpus else "Q3_K_M").strip()
-    gguf_path, mmproj_path = _download_heretic_models(selected_quant)
-
-    llm_proc, engine_name = _start_llm_server(gguf_path, mmproj_path, has_two_gpus=has_two_gpus)
-    tts_proc = _start_qwen_tts_sidecar(sidecar_script, ref_fem, ref_male, has_two_gpus=has_two_gpus)
-
-    asr_engine = _AsrEngine(has_two_gpus=has_two_gpus)
-    asr_thread = threading.Thread(target=asr_engine.load, daemon=True)
-    asr_thread.start()
-
-    if not _wait_http(f"http://127.0.0.1:{INTERNAL_LLM_PORT}/health", llm_proc, timeout_s=240.0, label="CÉREBRO"):
-        raise RuntimeError("Falha ao inicializar Gemma 4 31B Heretic.")
-
-    tts_ready = [False]
-    if tts_proc is not None:
-        tts_ready[0] = _wait_http(f"http://127.0.0.1:{INTERNAL_TTS_PORT}/health", tts_proc, timeout_s=180.0, label="BOCA")
-    asr_thread.join(timeout=180.0)
-
-    cf_proc, tunnel_url = _launch_cloudflared(cf_bin)
+def _report_boot_stage(stage: str, detail: str) -> None:
+    if not RENDER_URL:
+        return
     with suppress(Exception):
-        Path("/kaggle/working/tunnel_info.json").write_text(
-            json.dumps({
-                "tunnel_url": tunnel_url,
-                "control_token": GPU_CONTROL_TOKEN,
-                "brain": LLM_ALIAS,
-                "ear": ASR_MODEL_ID,
-                "mouth": TTS_MODEL_ID,
-                "provider": "kaggle-2x-t4",
-            }, indent=2),
-            encoding="utf-8",
+        req = urllib.request.Request(
+            f"{RENDER_URL}/gpu/progress",
+            data=json.dumps(
+                {"stage": stage, "detail": detail, "control_token": GPU_CONTROL_TOKEN}
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
         )
-    _register_on_render(tunnel_url)
+        with urllib.request.urlopen(req, timeout=5):
+            pass
 
-    def _render_heartbeat() -> None:
-        while RENDER_URL:
-            time.sleep(45)
-            _register_on_render(tunnel_url)
 
-    if RENDER_URL:
-        threading.Thread(target=_render_heartbeat, daemon=True).start()
+def main() -> None:
+    try:
+        _report_boot_stage("RUNNING", "Kaggle em execução: instalando ffmpeg, sox e dependências...")
+        _ensure_dependencies()
+        _, sidecar_script, ref_fem, ref_male = _ensure_support_files()
+        cf_bin = _ensure_cloudflared()
 
-    import uvicorn
+        import torch
+        gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        has_two_gpus = gpu_count >= 2
+        print(f"[GPU] GPUs detectadas: {gpu_count}", flush=True)
 
-    app = _create_gateway_app(lambda: llm_proc, lambda: tts_proc, lambda: cf_proc, asr_engine, tts_ready, engine_name)
-    print(
-        "\n" + "=" * 72 + "\n"
-        f"  TRIO KAGGLE ONLINE ({gpu_count}x GPU T4 • R$ 0,00)\n"
-        f"  TUNNEL_READY_URL={tunnel_url}\n"
-        f"  TUNNEL_READY_TOKEN={GPU_CONTROL_TOKEN}\n"
-        f"  CÉREBRO: Gemma 4 31B Heretic | OUVIDO: Qwen3-ASR 1.7B | BOCA: Qwen3-TTS Base\n"
-        + "=" * 72 + "\n",
-        flush=True,
-    )
-    uvicorn.run(app, host="0.0.0.0", port=PUBLIC_PORT, log_level="info")
+        selected_quant = os.environ.get("GGUF_QUANT", "Q4_K_M" if has_two_gpus else "Q3_K_M").strip()
+        _report_boot_stage("RUNNING", f"Kaggle ({gpu_count}x GPU) baixando Gemma 4 31B Heretic ({selected_quant})...")
+        gguf_path, mmproj_path = _download_heretic_models(selected_quant)
+
+        _report_boot_stage("RUNNING", f"Carregando Gemma 4 31B + Qwen3 ASR/TTS em {gpu_count}x GPU...")
+        llm_proc, engine_name = _start_llm_server(gguf_path, mmproj_path, has_two_gpus=has_two_gpus)
+        tts_proc = _start_qwen_tts_sidecar(sidecar_script, ref_fem, ref_male, has_two_gpus=has_two_gpus)
+
+        asr_engine = _AsrEngine(has_two_gpus=has_two_gpus)
+        asr_thread = threading.Thread(target=asr_engine.load, daemon=True)
+        asr_thread.start()
+
+        if not _wait_http(f"http://127.0.0.1:{INTERNAL_LLM_PORT}/health", llm_proc, timeout_s=300.0, label="CÉREBRO"):
+            raise RuntimeError("Falha ao inicializar Gemma 4 31B Heretic (timeout ou crash llama-server).")
+
+        tts_ready = [False]
+        if tts_proc is not None:
+            tts_ready[0] = _wait_http(f"http://127.0.0.1:{INTERNAL_TTS_PORT}/health", tts_proc, timeout_s=180.0, label="BOCA")
+        asr_thread.join(timeout=180.0)
+
+        cf_proc, tunnel_url = _launch_cloudflared(cf_bin)
+        with suppress(Exception):
+            Path("/kaggle/working/tunnel_info.json").write_text(
+                json.dumps({
+                    "tunnel_url": tunnel_url,
+                    "control_token": GPU_CONTROL_TOKEN,
+                    "brain": LLM_ALIAS,
+                    "ear": ASR_MODEL_ID,
+                    "mouth": TTS_MODEL_ID,
+                    "provider": "kaggle-2x-t4" if has_two_gpus else "kaggle-gpu",
+                }, indent=2),
+                encoding="utf-8",
+            )
+        _register_on_render(tunnel_url)
+
+        def _render_heartbeat() -> None:
+            while RENDER_URL:
+                time.sleep(45)
+                _register_on_render(tunnel_url)
+
+        if RENDER_URL:
+            threading.Thread(target=_render_heartbeat, daemon=True).start()
+
+        import uvicorn
+
+        app = _create_gateway_app(lambda: llm_proc, lambda: tts_proc, lambda: cf_proc, asr_engine, tts_ready, engine_name)
+        print(
+            "\n" + "=" * 72 + "\n"
+            f"  TRIO KAGGLE ONLINE ({gpu_count}x GPU T4 • R$ 0,00)\n"
+            f"  TUNNEL_READY_URL={tunnel_url}\n"
+            f"  TUNNEL_READY_TOKEN={GPU_CONTROL_TOKEN}\n"
+            f"  CÉREBRO: Gemma 4 31B Heretic | OUVIDO: Qwen3-ASR 1.7B | BOCA: Qwen3-TTS Base\n"
+            + "=" * 72 + "\n",
+            flush=True,
+        )
+        uvicorn.run(app, host="0.0.0.0", port=PUBLIC_PORT, log_level="info")
+    except Exception as exc:
+        _report_boot_stage("ERROR", f"Erro durante boot no Kaggle: {exc}")
+        raise
 
 
 if __name__ == "__main__":
