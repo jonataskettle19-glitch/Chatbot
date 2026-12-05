@@ -1,6 +1,6 @@
-"""Proxy assíncrono leve para o Render: serve o PWA, encaminha `/ws/voice-loop` ao Kaggle e persiste no Supabase.
+"""Proxy assíncrono leve para nuvem (Render/VPS): serve PWA, encaminha `/ws/*` e SSE ao Kaggle e persiste no Supabase.
 
-Zero pesos de IA são carregados na RAM do Render.
+Zero pesos de IA são carregados na RAM do proxy.
 """
 
 from __future__ import annotations
@@ -44,6 +44,8 @@ class ConfigGpuRequest(BaseModel):
 
 def _to_ws_url(base_http_url: str, ws_path: str = "/ws/voice-loop") -> str:
     clean = normalize_kaggle_base_url(base_http_url)
+    if not clean:
+        return ""
     if clean.startswith("https://"):
         return "wss://" + clean[len("https://") :] + ws_path
     if clean.startswith("http://"):
@@ -51,12 +53,25 @@ def _to_ws_url(base_http_url: str, ws_path: str = "/ws/voice-loop") -> str:
     return f"wss://{clean}{ws_path}"
 
 
+def _derive_public_origin(request: Request) -> str:
+    env_render = os.environ.get("RENDER_URL", "").strip().rstrip("/")
+    if env_render:
+        return env_render
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").strip()
+    if not host or host.startswith(("localhost", "127.0.0.1", "testserver")):
+        return ""
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
+    if proto not in ("http", "https"):
+        proto = "https"
+    return f"{proto}://{host}"
+
+
 def create_render_app(
     controller: Optional[KaggleGpuController] = None,
     store: Optional[SupabaseStore] = None,
     upstream_ws_factory: Any = None,
 ) -> FastAPI:
-    app = FastAPI(title="Chatbot Render Proxy + PWA", version="3.0.0")
+    app = FastAPI(title="Chatbot Cloud Proxy + PWA", version="3.1.0")
     ctrl = controller or KaggleGpuController(project_root=_ROOT)
     db = store or SupabaseStore()
 
@@ -65,7 +80,11 @@ def create_render_app(
         idx = PWA_DIR / "index.html"
         if idx.is_file():
             return FileResponse(idx)
-        return JSONResponse({"status": "ok", "message": "Chatbot Render Proxy ativo"})
+        return JSONResponse({"status": "ok", "message": "Chatbot Cloud Proxy ativo"})
+
+    @app.get("/favicon.ico")
+    async def pwa_favicon() -> JSONResponse:
+        return JSONResponse({}, status_code=204)
 
     @app.get("/manifest.webmanifest")
     async def pwa_manifest() -> FileResponse:
@@ -88,6 +107,7 @@ def create_render_app(
         return JSONResponse({
             "status": "ok",
             "role": "render-lightweight-proxy",
+            "cloud_only": True,
             "kaggle_url": ctrl.llm_base_url,
             "supabase_configured": db.configured,
         })
@@ -117,8 +137,8 @@ def create_render_app(
         )
 
     @app.post("/gpu/start")
-    async def gpu_start() -> JSONResponse:
-        return JSONResponse(ctrl.start_gpu())
+    async def gpu_start(request: Request) -> JSONResponse:
+        return JSONResponse(ctrl.start_gpu(render_url=_derive_public_origin(request)))
 
     @app.post("/gpu/stop")
     async def gpu_stop(request: Request) -> JSONResponse:
@@ -134,10 +154,71 @@ def create_render_app(
             return JSONResponse({"messages": await db.fetch_messages(conversation_id)})
         return JSONResponse({"conversations": await db.fetch_history()})
 
-    @app.post("/chat/stream")
-    async def proxy_chat_stream(request: Request, background_tasks: BackgroundTasks) -> StreamingResponse:
+    @app.get("/v1/models")
+    async def proxy_models() -> Any:
+        target_base = await ctrl.ensure_tunnel_url()
+        if not target_base:
+            return JSONResponse({"error": "GPU Kaggle desligada ou sem túnel Cloudflare."}, status_code=503)
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(f"{target_base}/v1/models")
+            return JSONResponse(resp.json(), status_code=resp.status_code)
+
+    @app.post("/v1/chat/completions")
+    async def proxy_openai_chat(request: Request) -> Any:
+        target_base = await ctrl.ensure_tunnel_url()
+        if not target_base:
+            return JSONResponse({"error": "GPU Kaggle desligada ou sem túnel Cloudflare."}, status_code=503)
         body = await request.json()
-        target_base = ctrl.llm_base_url
+        if body.get("stream", False):
+            async def _relay() -> AsyncIterator[bytes]:
+                async with httpx.AsyncClient(timeout=240.0) as client:
+                    async with client.stream("POST", f"{target_base}/v1/chat/completions", json=body) as resp:
+                        resp.raise_for_status()
+                        async for chunk in resp.aiter_bytes():
+                            if chunk:
+                                yield chunk
+
+            return StreamingResponse(_relay(), media_type="text/event-stream")
+        async with httpx.AsyncClient(timeout=240.0) as client:
+            resp = await client.post(f"{target_base}/v1/chat/completions", json=body)
+            return JSONResponse(resp.json(), status_code=resp.status_code)
+
+    @app.post("/transcribe")
+    async def proxy_transcribe(request: Request) -> JSONResponse:
+        target_base = await ctrl.ensure_tunnel_url()
+        if not target_base:
+            return JSONResponse({"text": "", "detail": "GPU Kaggle desligada."}, status_code=503)
+        body = await request.json()
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(f"{target_base}/transcribe", json=body)
+            return JSONResponse(resp.json(), status_code=resp.status_code)
+
+    @app.post("/synthesize")
+    async def proxy_synthesize(request: Request) -> Any:
+        target_base = await ctrl.ensure_tunnel_url()
+        if not target_base:
+            return JSONResponse({"detail": "GPU Kaggle desligada."}, status_code=503)
+        body = await request.json()
+
+        async def _pcm_stream() -> AsyncIterator[bytes]:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                async with client.stream("POST", f"{target_base}/synthesize", json=body) as resp:
+                    resp.raise_for_status()
+                    async for chunk in resp.aiter_bytes():
+                        if chunk:
+                            yield chunk
+
+        return StreamingResponse(_pcm_stream(), media_type="application/octet-stream")
+
+    @app.post("/chat/stream")
+    async def proxy_chat_stream(request: Request, background_tasks: BackgroundTasks) -> Any:
+        target_base = await ctrl.ensure_tunnel_url()
+        if not target_base:
+            return JSONResponse(
+                {"detail": "GPU Kaggle desligada ou aguardando túnel Cloudflare. Toque em 'Ligar GPU'."},
+                status_code=503,
+            )
+        body = await request.json()
         conv_id = str(body.get("conversation_id") or "default")
         messages = body.get("messages") or []
         last_user = str(messages[-1].get("content", "")) if messages else ""
@@ -175,11 +256,20 @@ def create_render_app(
         background_tasks.add_task(_persist)
         return StreamingResponse(_relay_sse(), media_type="text/event-stream")
 
-    @app.websocket("/ws/voice-loop")
-    async def ws_voice_loop(ws_client: WebSocket) -> None:
+    async def _relay_voice_ws(ws_client: WebSocket, upstream_path: str) -> None:
         await ws_client.accept()
         conv_id = ws_client.query_params.get("conversation_id") or "voice-default"
-        upstream_url = _to_ws_url(ctrl.llm_base_url, "/ws/voice-loop")
+        target_base = await ctrl.ensure_tunnel_url()
+        upstream_url = _to_ws_url(target_base, upstream_path)
+        if not upstream_url:
+            await ws_client.send_text(
+                json.dumps({
+                    "type": "error",
+                    "message": "GPU Kaggle desligada na nuvem. Toque em 'Ligar GPU' para abrir o túnel Cloudflare.",
+                })
+            )
+            await ws_client.close()
+            return
 
         def _default_ws_connect(url: str):
             import websockets
@@ -191,35 +281,41 @@ def create_render_app(
         try:
             async with connector(upstream_url) as ws_kaggle:
                 async def _client_to_kaggle() -> None:
-                    while True:
-                        raw = await ws_client.receive_text()
-                        await ws_kaggle.send(raw)
+                    try:
+                        while True:
+                            raw = await ws_client.receive_text()
+                            await ws_kaggle.send(raw)
+                    except (WebSocketDisconnect, RuntimeError):
+                        pass
 
                 async def _kaggle_to_client() -> None:
-                    async for raw in ws_kaggle:
-                        if isinstance(raw, bytes):
-                            await ws_client.send_bytes(raw)
-                            continue
-                        await ws_client.send_text(raw)
-                        with suppress(Exception):
-                            ev = json.loads(raw)
-                            if ev.get("type") == "turn_complete" and db.configured:
-                                # Persistência assíncrona fora da rota crítica de áudio (zero latência no próximo turno).
-                                task = asyncio.create_task(
-                                    db.persist_turn(
-                                        conversation_id=conv_id,
-                                        user_text=str(ev.get("user_text", "")),
-                                        assistant_reply=str(ev.get("reply", "")),
-                                        thinking_text=str(ev.get("thinking", "")),
-                                        source="voice",
+                    try:
+                        async for raw in ws_kaggle:
+                            if isinstance(raw, bytes):
+                                await ws_client.send_bytes(raw)
+                                continue
+                            await ws_client.send_text(raw)
+                            with suppress(Exception):
+                                ev = json.loads(raw)
+                                if ev.get("type") == "turn_complete" and db.configured:
+                                    # Persistência assíncrona fora da rota crítica de áudio (zero latência no próximo turno).
+                                    task = asyncio.create_task(
+                                        db.persist_turn(
+                                            conversation_id=conv_id,
+                                            user_text=str(ev.get("user_text", "")),
+                                            assistant_reply=str(ev.get("reply", "")),
+                                            thinking_text=str(ev.get("thinking", "")),
+                                            source="voice",
+                                        )
                                     )
-                                )
-                                bg_tasks.add(task)
-                                task.add_done_callback(bg_tasks.discard)
+                                    bg_tasks.add(task)
+                                    task.add_done_callback(bg_tasks.discard)
+                    except (WebSocketDisconnect, RuntimeError):
+                        pass
 
                 t_in = asyncio.create_task(_client_to_kaggle())
                 t_out = asyncio.create_task(_kaggle_to_client())
-                _, pending = await asyncio.wait(
+                done, pending = await asyncio.wait(
                     {t_in, t_out},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
@@ -227,6 +323,9 @@ def create_render_app(
                     task.cancel()
                     with suppress(asyncio.CancelledError, Exception):
                         await task
+                for task in done:
+                    with suppress(asyncio.CancelledError, Exception):
+                        task.result()
         except WebSocketDisconnect:
             pass
         except Exception as exc:
@@ -242,6 +341,14 @@ def create_render_app(
                 await ws_client.close()
             if bg_tasks:
                 await asyncio.gather(*list(bg_tasks), return_exceptions=True)
+
+    @app.websocket("/ws/voice-loop")
+    async def ws_voice_loop(ws_client: WebSocket) -> None:
+        await _relay_voice_ws(ws_client, "/ws/voice-loop")
+
+    @app.websocket("/ws/live")
+    async def ws_live(ws_client: WebSocket) -> None:
+        await _relay_voice_ws(ws_client, "/ws/live")
 
     return app
 

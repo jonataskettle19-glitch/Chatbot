@@ -395,3 +395,65 @@ def test_kaggle_trio_gateway_filters_thoughts_and_streams_tts_by_sentence(tmp_pa
     assert len(audio_chunks) >= 2
     assert complete["thinking"] == "Segredo interno."
     assert complete["reply"] == "Primeira frase! Segunda frase."
+
+
+def test_cloud_only_proxy_never_uses_localhost_and_discovers_kaggle(tmp_path, monkeypatch):
+    monkeypatch.delenv("KAGGLE_LLM_URL", raising=False)
+    monkeypatch.delenv("RENDER_URL", raising=False)
+    ctrl = KaggleGpuController(project_root=tmp_path)
+    assert ctrl.llm_base_url == ""
+
+    app = create_render_app(controller=ctrl, store=SupabaseStore(supabase_url="", supabase_key=""))
+    client = TestClient(app)
+
+    h = client.get("/health").json()
+    assert h["cloud_only"] is True
+    assert h["kaggle_url"] == ""
+
+    # Sem túnel configurado, nunca tenta localhost:8080 e devolve 503 explícito
+    r_chat = client.post("/chat/stream", json={"messages": [{"role": "user", "content": "oi"}]})
+    assert r_chat.status_code == 503
+
+    with client.websocket_connect("/ws/live") as ws:
+        err = json.loads(ws.receive_text())
+        assert err["type"] == "error"
+        assert "Ligar GPU" in err["message"]
+
+    # Testa /gpu/start via API HTTP do Kaggle + descoberta automática do túnel via tunnel_info.json
+    pushed_payloads = []
+
+    def fake_post(url, auth=None, json=None, timeout=30.0):
+        pushed_payloads.append((url, auth, json))
+        return httpx.Response(200, json={"ref": "jonataskettlebarbosa/chatbot-heretic-kaggle", "versionNumber": 5})
+
+    monkeypatch.setattr("kaggle_controller.httpx.post", fake_post)
+    ctrl.update_config(kaggle_username="jonataskettlebarbosa", kaggle_key="kkey-123")
+    start_res = client.post(
+        "/gpu/start",
+        headers={"x-forwarded-host": "meu-chatbot.onrender.com", "x-forwarded-proto": "https"},
+    ).json()
+    assert start_res["ok"] is True
+    assert start_res["render_url"] == "https://meu-chatbot.onrender.com"
+    assert "meu-chatbot.onrender.com" in pushed_payloads[0][2]["text"]
+
+    # Simula descoberta automática pelo Kaggle ListKernelSessionOutput -> tunnel_info.json
+    def kaggle_handler(request: httpx.Request) -> httpx.Response:
+        if "ListKernelSessionOutput" in request.url.path:
+            return httpx.Response(200, json={
+                "files": [{"fileName": "tunnel_info.json", "url": "https://kaggle-dl.test/tunnel_info.json"}]
+            })
+        if request.url.host == "kaggle-dl.test":
+            return httpx.Response(200, json={
+                "tunnel_url": "https://descoberto-auto.trycloudflare.com",
+                "control_token": "tok-auto-77",
+            })
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(kaggle_handler)
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr("kaggle_controller.httpx.AsyncClient", lambda *a, **kw: real_client(*a, transport=transport, **kw))
+
+    found = asyncio.run(ctrl.discover_tunnel_from_kaggle())
+    assert found == "https://descoberto-auto.trycloudflare.com"
+    assert ctrl.control_token == "tok-auto-77"
+

@@ -142,10 +142,19 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
       return;
     }
 
+    if (!ChatbotApiClient.isConfiguredUrl(_settings.serverUrl)) {
+      setState(() {
+        _connecting = false;
+        _hasError = true;
+        _statusText = 'Configure a URL na nuvem (Render, VPS ou Kaggle) antes da voz ao vivo.';
+      });
+      return;
+    }
+
     setState(() {
       _connecting = true;
       _hasError = false;
-      _statusText = 'Conectando ao servidor GPU...';
+      _statusText = 'Conectando ao servidor na nuvem...';
     });
 
     final bool awake = await ChatbotApiClient.wakeServer(

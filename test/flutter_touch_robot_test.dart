@@ -1,0 +1,301 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:chatbot/models/chat_models.dart';
+import 'package:chatbot/screens/chatbot_home_screen.dart';
+import 'package:chatbot/theme/chatbot_tokens.dart';
+
+void _mockNativeAudioChannels() {
+  final TestDefaultBinaryMessenger messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+  messenger.setMockMethodCallHandler(
+    const MethodChannel('com.llfbandit.record/messages'),
+    (MethodCall call) async {
+      if (call.method == 'hasPermission') return true;
+      if (call.method == 'isRecording') return false;
+      return null;
+    },
+  );
+  messenger.setMockMethodCallHandler(
+    const MethodChannel('flutter_pcm_sound/methods'),
+    (MethodCall call) async => true,
+  );
+  messenger.setMockMethodCallHandler(
+    const MethodChannel('com.chatbot/hifi_audio'),
+    (MethodCall call) async => null,
+  );
+}
+
+void main() {
+  setUp(() {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    _mockNativeAudioChannels();
+  });
+
+  group('Zero Localhost + Nuvem em Primeiro Lugar', () {
+    test('ChatbotSettings descarta localhost/127.0.0.1 e modal.run legados das prefs', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'chatbot_server_url': 'http://localhost:8080',
+        'chatbot_voice': 'male',
+        'chatbot_mode': 'thinking',
+      });
+      final ChatbotSettings loaded = await ChatbotSettings.load();
+      expect(loaded.serverUrl, isEmpty);
+      expect(loaded.serverUrl.contains('localhost'), isFalse);
+      expect(loaded.voice, 'male');
+      expect(loaded.mode, ChatMode.thinking);
+
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'chatbot_server_url': 'https://chatbot-kaggle-proxy.onrender.com',
+      });
+      final ChatbotSettings cloud = await ChatbotSettings.load();
+      expect(cloud.serverUrl, 'https://chatbot-kaggle-proxy.onrender.com');
+    });
+
+    testWidgets('Sem URL na nuvem, tocar Ligar GPU ou enviar prompt abre diálogo sem tentar localhost',
+        (WidgetTester tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: const ChatbotHomeScreen(
+            initialSettings: ChatbotSettings.defaults,
+            initialHistory: <ChatConversation>[],
+            autoWarmOnStart: false,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('Configurar Nuvem'), findsOneWidget);
+      await tester.tap(find.text('Ligar GPU'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('GPU Kaggle (2x T4 • Grátis)'), findsOneWidget);
+      expect(find.textContaining('localhost'), findsNothing);
+      await tester.tap(find.text('Cancelar'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField), 'oi nuvem');
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Nenhum servidor na nuvem configurado'), findsOneWidget);
+      expect(find.textContaining('localhost:8080'), findsNothing);
+      if (find.text('Cancelar').evaluate().isNotEmpty) {
+        await tester.tap(find.text('Cancelar'));
+        await tester.pumpAndSettle();
+      }
+    });
+  });
+
+  group('Robô de Toque Completo (Fluxo E2E Flutter + SSE + TTS + WS Live)', () {
+    testWidgets('Percorre Drawer, Voz Fixa, Pensar, Prompt Real, Ouvir, Histórico, Voz Live e Desligar',
+        (WidgetTester tester) async {
+      final HttpOverrides? prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+
+      String synthVoiceSeen = '';
+      String shutdownTokenSeen = '';
+      bool liveWsConnected = false;
+      final Uint8List fakePcm24k = Uint8List.fromList(List<int>.filled(64, 1));
+
+      late HttpServer server;
+      await tester.runAsync(() async {
+        server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((HttpRequest req) async {
+          if (req.uri.path == '/health') {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(jsonEncode(<String, Object?>{
+              'status': 'ok',
+              'provider': 'kaggle-2x-t4',
+              'brain': 'gemma-4-31B-it-uncensored-heretic-v2',
+              'ear': 'Qwen/Qwen3-ASR-1.7B',
+              'mouth': 'Qwen/Qwen3-TTS-12Hz-1.7B-Base',
+              'uptime_seconds': 24,
+            }));
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/chat/stream') {
+            final Map<String, Object?> body =
+                (jsonDecode(await utf8.decoder.bind(req).join()) as Map).cast<String, Object?>();
+            expect(body['thinking'], isTrue);
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.set(HttpHeaders.contentTypeHeader, 'text/event-stream; charset=utf-8');
+            req.response.write('data: {"type":"thinking","delta":"Passo 1: entropia mede desordem."}\n\n');
+            req.response.write('data: {"type":"content","delta":"Entropia mede o grau de desordem de um sistema."}\n\n');
+            req.response.write('data: {"type":"done"}\n\n');
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/synthesize') {
+            final Map<String, Object?> body =
+                (jsonDecode(await utf8.decoder.bind(req).join()) as Map).cast<String, Object?>();
+            synthVoiceSeen = '${body['voice'] ?? ''}';
+            req.response.statusCode = HttpStatus.ok;
+            req.response.add(fakePcm24k);
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/ws/live' && WebSocketTransformer.isUpgradeRequest(req)) {
+            liveWsConnected = true;
+            final WebSocket ws = await WebSocketTransformer.upgrade(req);
+            ws.listen((dynamic raw) async {
+              final Map<String, dynamic> msg = jsonDecode(raw as String) as Map<String, dynamic>;
+              final String t = '${msg['type'] ?? ''}';
+              if (t == 'auth') {
+                ws.add(jsonEncode(<String, Object?>{'type': 'ready'}));
+              } else if (t == 'start_live') {
+                ws.add(jsonEncode(<String, Object?>{'type': 'live_started'}));
+              } else if (t == 'stop') {
+                ws.add(jsonEncode(<String, Object?>{'type': 'live_stopped'}));
+                await ws.close();
+              }
+            });
+            return;
+          }
+          if (req.uri.path == '/shutdown') {
+            shutdownTokenSeen = req.headers.value('x-gpu-control-token') ?? '';
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write('{"status":"stopping"}');
+            await req.response.close();
+            return;
+          }
+          req.response.statusCode = HttpStatus.notFound;
+          await req.response.close();
+        });
+      });
+      addTearDown(() => server.close(force: true));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: const ChatbotHomeScreen(
+            initialSettings: ChatbotSettings.defaults,
+            initialHistory: <ChatConversation>[],
+            autoWarmOnStart: false,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 1. Toca em Configurar Nuvem, preenche URL simulando nuvem + token e conecta
+      await tester.tap(find.text('Configurar Nuvem'));
+      await tester.pumpAndSettle();
+      final Finder dialogFields = find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField));
+      await tester.enterText(dialogFields.at(0), 'http://127.0.0.1:${server.port}');
+      await tester.enterText(dialogFields.at(1), 'token-robo-99');
+      await tester.tap(find.text('Conectar'));
+      await tester.pump();
+
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tester.pump();
+          if (find.textContaining('GPU KAGGLE: ATIVA').evaluate().isNotEmpty) break;
+        }
+      });
+      expect(find.textContaining('GPU KAGGLE: ATIVA'), findsOneWidget);
+
+      // 2. Abre Drawer e fixa a voz Lucas (Masc)
+      await tester.tap(find.byTooltip('Menu e histórico'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Lucas (Masc)'));
+      await tester.pump();
+      Navigator.of(tester.element(find.byType(Drawer))).pop();
+      await tester.pumpAndSettle();
+
+      // 3. Alterna Rápido -> Pensar, digita prompt real e envia
+      await tester.tap(find.text('Rápido'));
+      await tester.pump();
+      expect(find.text('Pensar'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField), 'Explique entropia');
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+      await tester.pump();
+
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 5));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tester.pump();
+          if (find.text('Entropia mede o grau de desordem de um sistema.').evaluate().isNotEmpty) break;
+        }
+      });
+      await tester.pump();
+
+      // Abre cadeia de pensamento colapsada
+      await tester.tap(find.textContaining('Cadeia de pensamento'));
+      await tester.pump();
+      expect(find.text('Passo 1: entropia mede desordem.'), findsOneWidget);
+
+      // 4. Toca em Ouvir e verifica que pediu voz masculina selecionada no Drawer
+      await tester.ensureVisible(find.text('Ouvir'));
+      await tester.pump();
+      await tester.tap(find.text('Ouvir'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tester.pump();
+          if (synthVoiceSeen.isNotEmpty) break;
+        }
+      });
+      expect(synthVoiceSeen, 'male');
+
+      // 5. Abre Nova conversa e verifica histórico salvo no Drawer
+      await tester.tap(find.byTooltip('Nova conversa'));
+      await tester.pump();
+      expect(find.text('Fazer uma pergunta'), findsOneWidget);
+      await tester.tap(find.byTooltip('Menu e histórico'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Explique entropia'), findsOneWidget);
+      await tester.tap(find.textContaining('Explique entropia'));
+      await tester.pumpAndSettle();
+
+      // 6. Entra na tela Voz em Tempo Real (/ws/live), valida conexão e sai
+      await tester.tap(find.byTooltip('Conversar em tempo real'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tester.pump();
+          if (liveWsConnected) break;
+        }
+      });
+      expect(liveWsConnected, isTrue);
+      Navigator.of(tester.element(find.byType(Scaffold).last)).pop();
+      await tester.pumpAndSettle();
+
+      // 7. Desliga a GPU remotamente com o token configurado e aguarda conclusão limpa
+      await tester.tap(find.textContaining('Desligar GPU'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tester.pump();
+          if (shutdownTokenSeen.isNotEmpty && find.text('Ligar GPU').evaluate().isNotEmpty) break;
+        }
+      });
+      await tester.pump(const Duration(seconds: 12));
+      expect(shutdownTokenSeen, 'token-robo-99');
+      expect(find.text('Ligar GPU'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
+}

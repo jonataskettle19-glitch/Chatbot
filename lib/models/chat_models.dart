@@ -5,7 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 const String kDefaultChatbotUrl = String.fromEnvironment(
   'CHATBOT_SERVER_URL',
-  defaultValue: 'http://localhost:8080',
+  defaultValue: '',
 );
 
 enum ChatMode { fast, thinking }
@@ -146,10 +146,12 @@ class ChatbotSettings {
   static Future<ChatbotSettings> load() async {
     final SharedPreferences prefs = await SharedPreferences.getInstance();
     final String rawUrl = (prefs.getString('chatbot_server_url') ?? '').trim();
-    // Ignora endpoint legado da Modal caso exista em prefs antigas.
-    final bool isLegacyModal = rawUrl.contains('modal.run');
-    final String effectiveUrl =
-        (rawUrl.isNotEmpty && !isLegacyModal) ? rawUrl : kDefaultChatbotUrl;
+    // Nuvem em primeiro lugar: descarta endpoints legados da Modal ou localhost em celulares.
+    final bool isLegacyInvalid = rawUrl.isEmpty ||
+        rawUrl.contains('modal.run') ||
+        rawUrl.contains('localhost') ||
+        rawUrl.contains('127.0.0.1');
+    final String effectiveUrl = isLegacyInvalid ? kDefaultChatbotUrl : rawUrl;
     final String voice = prefs.getString('chatbot_voice') == 'male' ? 'male' : 'fem';
     final ChatMode mode =
         prefs.getString('chatbot_mode') == 'thinking' ? ChatMode.thinking : ChatMode.fast;

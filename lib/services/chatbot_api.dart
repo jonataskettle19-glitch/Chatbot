@@ -37,16 +37,27 @@ class GpuControlResult {
     required this.ok,
     required this.message,
     this.needsManualTunnel = false,
+    this.discoveredUrl = '',
+    this.discoveredToken = '',
   });
 
   final bool ok;
   final String message;
   final bool needsManualTunnel;
+  final String discoveredUrl;
+  final String discoveredToken;
 }
 
 class ChatbotApiClient {
+  static bool isConfiguredUrl(String rawUrl) {
+    return rawUrl.trim().isNotEmpty;
+  }
+
   static Uri buildEndpointUri(String rawUrl, {required bool websocket, String httpPath = '/health'}) {
     final String trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) {
+      throw const HttpException('URL na nuvem ainda não configurada.');
+    }
     final String withScheme = trimmed.contains('://')
         ? trimmed
         : (trimmed.startsWith('localhost') || trimmed.startsWith('127.0.0.1')
@@ -85,6 +96,7 @@ class ChatbotApiClient {
     Duration timeout = const Duration(seconds: 8),
     bool passive = true,
   }) async {
+    if (!isConfiguredUrl(serverUrl)) return null;
     final Uri baseHealth = buildEndpointUri(serverUrl, websocket: false, httpPath: '/health');
     final Uri healthUri = passive
         ? baseHealth.replace(queryParameters: const <String, String>{'passive': '1'})
@@ -139,12 +151,79 @@ class ChatbotApiClient {
     }
   }
 
+  static Future<({String tunnelUrl, String controlToken})?> discoverKaggleTunnel({
+    required String kaggleUsername,
+    required String kaggleKey,
+    String kernelSlug = '',
+  }) async {
+    final String user = kaggleUsername.trim();
+    final String key = kaggleKey.trim();
+    if (user.isEmpty || key.isEmpty) return null;
+    final String slug = kernelSlug.trim().isNotEmpty ? kernelSlug.trim() : '$user/chatbot-heretic-kaggle';
+    final List<String> parts = slug.split('/');
+    final String owner = parts.length == 2 ? parts[0].trim() : user;
+    final String kslug = parts.length == 2 ? parts[1].trim() : slug;
+    final String basic = base64Encode(utf8.encode('$user:$key'));
+
+    final HttpClient client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final HttpClientRequest req = await client.postUrl(
+        Uri.parse('https://api.kaggle.com/v1/kernels.KernelsApiService/ListKernelSessionOutput'),
+      );
+      req.headers.set(HttpHeaders.authorizationHeader, 'Basic $basic');
+      req.headers.set(HttpHeaders.connectionHeader, 'close');
+      _writeJson(req, <String, Object?>{'userName': owner, 'kernelSlug': kslug, 'pageSize': 20});
+      await req.flush();
+      final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 12));
+      if (res.statusCode != 200) {
+        await res.drain<void>();
+        return null;
+      }
+      final Map<String, dynamic> decoded = jsonDecode(await utf8.decodeStream(res)) as Map<String, dynamic>;
+      final List<dynamic> files = (decoded['files'] as List<dynamic>?) ?? const <dynamic>[];
+      for (final dynamic item in files) {
+        if (item is Map && item['fileName'] == 'tunnel_info.json' && item['url'] != null) {
+          final HttpClientRequest fReq = await client.getUrl(Uri.parse('${item['url']}'));
+          fReq.headers.set(HttpHeaders.connectionHeader, 'close');
+          final HttpClientResponse fRes = await fReq.close().timeout(const Duration(seconds: 10));
+          if (fRes.statusCode == 200) {
+            final Map<String, dynamic> info =
+                jsonDecode(await utf8.decodeStream(fRes)) as Map<String, dynamic>;
+            final String tUrl = '${info['tunnel_url'] ?? ''}'.trim();
+            final String tTok = '${info['control_token'] ?? ''}'.trim();
+            if (tUrl.startsWith('https://')) {
+              return (tunnelUrl: tUrl, controlToken: tTok);
+            }
+          }
+        }
+      }
+      final String logText = '${decoded['log'] ?? ''}';
+      final List<RegExpMatch> urls = RegExp(
+        r'https://[a-z0-9-]+\.trycloudflare\.com',
+        caseSensitive: false,
+      ).allMatches(logText).toList();
+      if (urls.isNotEmpty) {
+        final RegExpMatch? tokMatch = RegExp(r'TUNNEL_READY_TOKEN=([A-Za-z0-9_-]+)').firstMatch(logText);
+        return (
+          tunnelUrl: urls.last.group(0)!,
+          controlToken: tokMatch?.group(1) ?? '',
+        );
+      }
+      return null;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   static Future<bool> wakeServer(
     String serverUrl, {
     required bool Function() shouldContinue,
     void Function(String status)? onStatus,
     void Function(ChatbotHealthInfo info)? onHealthy,
   }) async {
+    if (!isConfiguredUrl(serverUrl)) return false;
     final Stopwatch watch = Stopwatch()..start();
     while (shouldContinue() && watch.elapsed < const Duration(seconds: 90)) {
       final ChatbotHealthInfo? info = await checkHealth(serverUrl, passive: false);
@@ -177,6 +256,9 @@ class ChatbotApiClient {
     void Function(String status)? onStatus,
     bool ensureWarm = true,
   }) async* {
+    if (!isConfiguredUrl(serverUrl)) {
+      throw const HttpException('URL na nuvem ainda não configurada.');
+    }
     if (ensureWarm) {
       final ChatbotHealthInfo? fastCheck =
           await checkHealth(serverUrl, timeout: const Duration(seconds: 5), passive: false);
@@ -339,6 +421,9 @@ class ChatbotApiClient {
     String serverUrl, {
     String controlToken = '',
   }) async {
+    if (!isConfiguredUrl(serverUrl)) {
+      return const GpuControlResult(ok: true, message: 'Servidor já estava desligado.');
+    }
     final HttpClient client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
     try {
       for (final String path in const <String>['/shutdown', '/gpu/stop']) {
@@ -385,22 +470,24 @@ class ChatbotApiClient {
   }) async {
     final HttpClient client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
-      // 1. Se apontado ao controlador local (`/gpu/start`), aciona via backend.
-      try {
-        final Uri startUri = buildEndpointUri(serverUrl, websocket: false, httpPath: '/gpu/start');
-        final HttpClientRequest req = await client.postUrl(startUri);
-        req.headers.set(HttpHeaders.connectionHeader, 'close');
-        _writeJson(req, const <String, Object?>{});
-        await req.flush();
-        final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 20));
-        final String body = await utf8.decodeStream(res).catchError((_) => '');
-        if (res.statusCode == 200) {
-          final Map<String, dynamic> decoded = jsonDecode(body) as Map<String, dynamic>;
-          if (decoded['ok'] == true) {
-            return GpuControlResult(ok: true, message: '${decoded['detail'] ?? 'Sessão Kaggle iniciada!'}');
+      // 1. Se houver servidor na nuvem (Render/VPS) configurado, aciona `/gpu/start` por ele.
+      if (isConfiguredUrl(serverUrl)) {
+        try {
+          final Uri startUri = buildEndpointUri(serverUrl, websocket: false, httpPath: '/gpu/start');
+          final HttpClientRequest req = await client.postUrl(startUri);
+          req.headers.set(HttpHeaders.connectionHeader, 'close');
+          _writeJson(req, const <String, Object?>{});
+          await req.flush();
+          final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 25));
+          final String body = await utf8.decodeStream(res).catchError((_) => '');
+          if (res.statusCode == 200) {
+            final Map<String, dynamic> decoded = jsonDecode(body) as Map<String, dynamic>;
+            if (decoded['ok'] == true) {
+              return GpuControlResult(ok: true, message: '${decoded['detail'] ?? 'Sessão Kaggle iniciada!'}');
+            }
           }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
 
       // 2. Se possuir credenciais Kaggle configuradas no app, dispara `kernels/push` direto na API oficial.
       if (kaggleUsername.trim().isNotEmpty && kaggleKey.trim().isNotEmpty) {
@@ -408,11 +495,14 @@ class ChatbotApiClient {
             ? kernelSlug.trim()
             : '${kaggleUsername.trim()}/chatbot-heretic-kaggle';
         final String basic = base64Encode(utf8.encode('${kaggleUsername.trim()}:${kaggleKey.trim()}'));
+        final String trimmedSrv = serverUrl.trim().replaceFirst(RegExp(r'/+$'), '');
+        final bool hasProxyRender = trimmedSrv.startsWith('https://') && !trimmedSrv.contains('trycloudflare.com');
         final String scriptText =
-            "import os, urllib.request\n"
+            "import os, time, urllib.request\n"
             "${controlToken.trim().isNotEmpty ? "os.environ['GPU_CONTROL_TOKEN'] = '${controlToken.trim()}'\n" : ''}"
+            "${hasProxyRender ? "os.environ['RENDER_URL'] = '$trimmedSrv'\n" : ''}"
             "os.environ['KAGGLE_IDLE_MINUTES'] = '10'\n"
-            "urllib.request.urlretrieve('https://raw.githubusercontent.com/jonataskettle19-glitch/Chatbot/main/kaggle_heretic_server.py', 'kaggle_heretic_server.py')\n"
+            "urllib.request.urlretrieve(f'https://raw.githubusercontent.com/jonataskettle19-glitch/Chatbot/main/kaggle_heretic_server.py?t={int(time.time())}', 'kaggle_heretic_server.py')\n"
             "exec(open('kaggle_heretic_server.py').read(), {'__name__': '__main__'})\n";
         final Uri pushUri = Uri.parse('https://www.kaggle.com/api/v1/kernels/push');
         final HttpClientRequest kReq = await client.postUrl(pushUri);
@@ -435,8 +525,8 @@ class ChatbotApiClient {
         if (kRes.statusCode >= 200 && kRes.statusCode < 300) {
           return GpuControlResult(
             ok: true,
-            message: 'Notebook "$slug" iniciado nas GPUs T4 x2 do Kaggle! Cole a URL do túnel quando aparecer no log.',
-            needsManualTunnel: true,
+            message: 'Notebook "$slug" iniciado na nuvem Kaggle (2x T4). Buscando túnel automaticamente...',
+            needsManualTunnel: false,
           );
         }
         return GpuControlResult(
@@ -449,7 +539,7 @@ class ChatbotApiClient {
       return const GpuControlResult(
         ok: false,
         needsManualTunnel: true,
-        message: 'Cole a URL https://xxxx.trycloudflare.com do seu notebook Kaggle ou configure KAGGLE_KEY.',
+        message: 'Configure a URL do Render/VPS ou credenciais Kaggle na nuvem (nunca localhost).',
       );
     } finally {
       client.close(force: true);
@@ -464,7 +554,7 @@ class ChatbotApiClient {
     required Uint8List pcmBytes,
     bool streaming = false,
   }) async {
-    if (pcmBytes.length < 1600) return '';
+    if (!isConfiguredUrl(serverUrl) || pcmBytes.length < 1600) return '';
     final Uri uri = buildEndpointUri(serverUrl, websocket: false, httpPath: '/transcribe');
     final HttpClient client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15)
@@ -493,6 +583,9 @@ class ChatbotApiClient {
     required String text,
     String voice = 'fem',
   }) async* {
+    if (!isConfiguredUrl(serverUrl)) {
+      throw const HttpException('URL na nuvem ainda não configurada.');
+    }
     final Uri uri = buildEndpointUri(serverUrl, websocket: false, httpPath: '/synthesize');
     final HttpClient client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 25)
