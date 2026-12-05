@@ -189,7 +189,7 @@ class KaggleGpuController:
         env["KAGGLE_USERNAME"] = self.kaggle_username
         env["KAGGLE_KEY"] = self.kaggle_key
         proc = subprocess.run(
-            [kaggle_bin, "kernels", "push", "-p", str(self.kaggle_dir)],
+            [kaggle_bin, "kernels", "push", "-p", str(self.kaggle_dir), "--accelerator", "NvidiaTeslaT4"],
             env=env,
             capture_output=True,
             text=True,

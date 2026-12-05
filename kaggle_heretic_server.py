@@ -42,7 +42,28 @@ GGUF_FILE = os.environ.get("HERETIC_GGUF_FILE", f"gemma-4-31B-it-uncensored-here
 MMPROJ_FILE = os.environ.get("HERETIC_MMPROJ_FILE", "gemma-4-31B-it-uncensored-heretic-v2-mmproj-BF16.gguf")
 LLM_ALIAS = "gemma-4-31B-it-uncensored-heretic-v2"
 
-WORK_DIR = Path(os.environ.get("KAGGLE_WORK_DIR", "/kaggle/working" if os.path.exists("/kaggle") else "./.kaggle_runtime"))
+WORK_DIR = None  # resolvido dinamicamente via _select_work_dir()
+
+
+def _select_work_dir() -> Path:
+    explicit = os.environ.get("KAGGLE_WORK_DIR", "").strip()
+    if explicit:
+        p = Path(explicit)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    candidates = [Path("/kaggle/temp"), Path("/tmp"), Path("/kaggle/working"), Path("./.kaggle_runtime")]
+    usable: List[Path] = [c for c in candidates if c.exists()]
+    if not usable:
+        usable = [Path(".")]
+    best = max(usable, key=lambda c: shutil.disk_usage(c).free)
+    root = best / "chatbot_heretic"
+    root.mkdir(parents=True, exist_ok=True)
+    free_gb = shutil.disk_usage(root).free / (1024**3)
+    print(f"[DISK] Diretório escolhido: {root} ({free_gb:.1f} GB livres)", flush=True)
+    return root
+
+
+WORK_DIR = _select_work_dir()
 MODELS_DIR = WORK_DIR / "models"
 BIN_DIR = WORK_DIR / "bin"
 
@@ -64,21 +85,21 @@ _SYSTEM_PROMPT = (
 
 
 def _ensure_python_packages() -> None:
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     required = [
         ("fastapi", "fastapi"),
         ("uvicorn", "uvicorn[standard]"),
         ("httpx", "httpx"),
         ("pydantic", "pydantic"),
         ("huggingface_hub", "huggingface_hub"),
-        ("hf_transfer", "hf_transfer"),
         ("websockets", "websockets"),
         ("edge_tts", "edge-tts"),
         ("numpy", "numpy"),
     ]
     missing = [pip_pkg for mod, pip_pkg in required if importlib.util.find_spec(mod) is None]
     if missing:
-        print(f"[SETUP] Instalando dependências Python: {', '.join(missing)}")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])
+        print(f"[SETUP] Instalando dependências Python: {', '.join(missing)}", flush=True)
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", *missing])
 
 
 def _install_llama_cpp_python_cuda() -> str:
@@ -126,8 +147,8 @@ def _download_prebuilt_llama_server() -> Optional[Path]:
 
         for asset in (a for a in (cudart_asset, llama_asset) if a):
             url = asset["browser_download_url"]
-            print(f"[SETUP] Baixando {asset['name']}...")
-            with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
+            print(f"[SETUP] Baixando {asset['name']}...", flush=True)
+            with tempfile.NamedTemporaryFile(dir=str(BIN_DIR), suffix=".tar.gz", delete=False) as tmp:
                 with urllib.request.urlopen(url, timeout=180) as src:
                     shutil.copyfileobj(src, tmp)
                 tmp_path = tmp.name
@@ -162,12 +183,15 @@ def _ensure_cloudflared() -> str:
 
 
 def _download_heretic_models() -> tuple[str, str]:
-    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+    os.environ["HF_HOME"] = str(MODELS_DIR / ".hf_home")
     from huggingface_hub import hf_hub_download
 
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     gguf_local = MODELS_DIR / GGUF_FILE
     mmproj_local = MODELS_DIR / MMPROJ_FILE
+    print(f"[HF] Baixando/validando {HF_REPO} ({GGUF_FILE} + {MMPROJ_FILE}) em {MODELS_DIR}...", flush=True)
     gguf_path = (
         str(gguf_local)
         if gguf_local.is_file() and gguf_local.stat().st_size > 1_000_000_000
@@ -178,6 +202,7 @@ def _download_heretic_models() -> tuple[str, str]:
         if mmproj_local.is_file() and mmproj_local.stat().st_size > 100_000_000
         else hf_hub_download(repo_id=HF_REPO, filename=MMPROJ_FILE, local_dir=str(MODELS_DIR))
     )
+    print(f"[HF] Pesos prontos: GGUF={Path(gguf_path).stat().st_size / (1024**3):.2f} GiB", flush=True)
     return gguf_path, mmproj_path
 
 
@@ -633,6 +658,18 @@ def main() -> None:
     _wait_engine_ready(llm_proc)
 
     cf_proc, tunnel_url = _launch_cloudflared(cf_bin)
+    info_payload = {
+        "tunnel_url": tunnel_url,
+        "control_token": GPU_CONTROL_TOKEN,
+        "brain": LLM_ALIAS,
+        "provider": "kaggle-2x-t4",
+    }
+    if Path("/kaggle/working").exists():
+        with suppress(OSError):
+            (Path("/kaggle/working") / "tunnel_info.json").write_text(
+                json.dumps(info_payload, indent=2),
+                encoding="utf-8",
+            )
 
     import uvicorn
 
@@ -640,6 +677,8 @@ def main() -> None:
     banner = (
         "\n" + "=" * 72 + "\n"
         "  GEMMA 4 31B HERETIC V2 ONLINE NO KAGGLE (GPU T4 x2 • R$ 0,00)\n"
+        f"  TUNNEL_READY_URL={tunnel_url}\n"
+        f"  TUNNEL_READY_TOKEN={GPU_CONTROL_TOKEN}\n"
         f"  URL DO TÚNEL (cole no app):  {tunnel_url}\n"
         f"  TOKEN DE DESLIGAMENTO:       {GPU_CONTROL_TOKEN}\n"
         f"  ENDPOINT OPENAI /v1:         {tunnel_url}/v1\n"
