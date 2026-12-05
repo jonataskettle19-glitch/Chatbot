@@ -786,7 +786,11 @@ def _create_gateway_app(
         try:
             while True:
                 msg = json.loads(await ws.receive_text())
+                touch_activity()
                 mtype = msg.get("type", "")
+                if mtype == "ping":
+                    await send_json({"type": "pong"})
+                    continue
                 if mtype in ("auth", "start", "start_live"):
                     if "voice" in msg:
                         voice = "male" if msg["voice"] == "male" else "fem"

@@ -364,6 +364,8 @@ def test_kaggle_trio_gateway_filters_thoughts_and_streams_tts_by_sentence(tmp_pa
 
     events = []
     with client.websocket_connect("/ws/voice-loop") as ws:
+        ws.send_text(json.dumps({"type": "ping"}))
+        assert json.loads(ws.receive_text())["type"] == "pong"
         ws.send_text(json.dumps({"type": "start", "mode": "thinking", "voice": "male"}))
         ready = json.loads(ws.receive_text())
         assert ready["type"] == "ready"
