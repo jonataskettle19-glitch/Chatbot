@@ -75,48 +75,55 @@ image = (
 
 @app.cls(
     image=image,
-    gpu=["L40S", "A100-80GB", "H100"],
+    gpu="L40S",
     volumes={"/models": model_volume},
-    scaledown_window=300,
+    min_containers=0,
+    max_containers=1,
+    scaledown_window=15,
+    enable_memory_snapshot=True,
     timeout=3600,
     startup_timeout=900,
-    max_containers=1,
 )
 @modal.concurrent(max_inputs=10)
 class ChatbotService:
-    @modal.enter()
-    def startup(self) -> None:
+    @modal.enter(snap=True)
+    def prepare_snapshot(self) -> None:
         if "/root" not in sys.path:
             sys.path.insert(0, "/root")
 
+        # Pré-carrega módulos pesados e resolve pesos em Volume antes do snapshot de memória.
+        import fastapi  # noqa: F401
+        import httpx  # noqa: F401
+        import numpy  # noqa: F401
+        import qwen_asr  # noqa: F401
+        import soundfile  # noqa: F401
+        import torch  # noqa: F401
+        import uvicorn  # noqa: F401
         from chatbot_server import ChatbotBackend
         from huggingface_hub import hf_hub_download, snapshot_download
 
         os.makedirs("/models/gguf", exist_ok=True)
         os.makedirs("/models/hf", exist_ok=True)
 
-        # Usa arquivos já em cache no Volume para evitar chamadas de rede lentas a cada cold start.
         cached_gguf = os.path.join("/models/gguf", GGUF_FILE)
         cached_mmproj = os.path.join("/models/gguf", MMPROJ_FILE)
         cached_tts_dir = "/models/tts_base"
-        gguf_path = (
+        self._gguf_path = (
             cached_gguf
             if os.path.isfile(cached_gguf) and os.path.getsize(cached_gguf) > 100_000_000
             else hf_hub_download(repo_id=GGUF_REPO, filename=GGUF_FILE, local_dir="/models/gguf")
         )
-        mmproj_path = (
+        self._mmproj_path = (
             cached_mmproj
             if os.path.isfile(cached_mmproj) and os.path.getsize(cached_mmproj) > 10_000_000
             else hf_hub_download(repo_id=GGUF_REPO, filename=MMPROJ_FILE, local_dir="/models/gguf")
         )
-        tts_local_dir = (
+        self._tts_local_dir = (
             cached_tts_dir
             if os.path.isfile(os.path.join(cached_tts_dir, "model.safetensors"))
             and os.path.isfile(os.path.join(cached_tts_dir, "config.json"))
             else snapshot_download(repo_id=TTS_MODEL_ID, local_dir=cached_tts_dir)
         )
-
-        # Prepara ASR em paralelo enquanto llama-server e tts_sidecar sobem.
         self._backend = ChatbotBackend(
             vllm_url="http://127.0.0.1:8000/v1/chat/completions",
             llm_model=LLM_ALIAS,
@@ -125,6 +132,12 @@ class ChatbotService:
             dtype="bfloat16",
             tts_sidecar_url="http://127.0.0.1:8001/tts_stream",
         )
+
+    @modal.enter(snap=False)
+    def startup(self) -> None:
+        if "/root" not in sys.path:
+            sys.path.insert(0, "/root")
+
         asr_err: list[BaseException] = []
 
         def _warm_asr() -> None:
@@ -143,9 +156,9 @@ class ChatbotService:
         cmd = [
             llama_bin,
             "-m",
-            gguf_path,
+            self._gguf_path,
             "--mmproj",
-            mmproj_path,
+            self._mmproj_path,
             "--host",
             "127.0.0.1",
             "--port",
@@ -161,7 +174,7 @@ class ChatbotService:
             "--parallel",
             "1",
             "--ctx-size",
-            "16384",
+            "8192",
             "--cache-type-k",
             "q8_0",
             "--cache-type-v",
@@ -177,7 +190,7 @@ class ChatbotService:
         sidecar_env = os.environ.copy()
         sidecar_env["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
         sidecar_env["HF_HUB_DISABLE_XET"] = "1"
-        sidecar_env["TRIO_TTS_MODEL"] = tts_local_dir
+        sidecar_env["TRIO_TTS_MODEL"] = self._tts_local_dir
         sidecar_env["TTS_SIDECAR_PORT"] = "8001"
         self._tts_proc = subprocess.Popen(["/opt/tts_venv/bin/python", "/root/tts_sidecar_server.py"], env=sidecar_env)
 

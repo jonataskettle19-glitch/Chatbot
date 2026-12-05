@@ -9,6 +9,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 from chatbot_server import (  # noqa: E402
+    MAX_GENERATION_TOKENS,
     ChatbotBackend,
     ChatbotLiveSession,
     StreamingSentenceChunker,
@@ -24,6 +25,7 @@ class _FakeChatbotBackend(ChatbotBackend):
         super().__init__()
         self.seen_voices = []
         self.seen_thinking = []
+        self.seen_max_tokens = []
         self.asr_reply = "testando fala ao vivo"
 
     async def transcribe_pcm16(self, pcm_bytes: bytes) -> str:
@@ -31,6 +33,7 @@ class _FakeChatbotBackend(ChatbotBackend):
 
     async def stream_llm_events(self, messages, thinking=False, temperature=0.85, max_tokens=1024):
         self.seen_thinking.append(bool(thinking))
+        self.seen_max_tokens.append(max_tokens)
         if thinking:
             yield ("thinking", "Passo 1: analisando os princípios. ")
             yield ("thinking", "Passo 2: validando a resposta.")
@@ -72,15 +75,16 @@ def test_http_sse_chat_with_thinking_and_transcribe():
     assert h["repos"]["ear"] == "https://huggingface.co/Qwen/Qwen3-ASR-1.7B"
     assert h["repos"]["mouth"] == "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 
-    # SSE com thinking=True deve separar eventos `thinking` e `content`
+    # SSE com thinking=True deve separar eventos `thinking` e `content` e respeitar teto 2048
     with client.stream(
         "POST",
         "/chat/stream",
-        json={"messages": [{"role": "user", "content": "Explique livre arbítrio"}], "thinking": True},
+        json={"messages": [{"role": "user", "content": "Explique livre arbítrio"}], "thinking": True, "max_tokens": 99999},
     ) as resp:
         assert resp.status_code == 200
         lines = [l for l in resp.iter_lines() if l.startswith("data: ")]
     events = [json.loads(l[6:]) for l in lines]
+    assert fake.seen_max_tokens[-1] == MAX_GENERATION_TOKENS == 2048
     assert any(e["type"] == "thinking" and "Passo 1" in e["delta"] for e in events)
     assert any(e["type"] == "content" and "direta ao ponto" in e["delta"] for e in events)
     assert events[-1]["type"] == "done"

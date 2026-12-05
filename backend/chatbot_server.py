@@ -39,7 +39,7 @@ try:
         image_mime: str = "image/jpeg"
         file_text: Optional[str] = None
         file_name: Optional[str] = None
-        max_tokens: int = 1024
+        max_tokens: int = 2048
 
     class TranscribeRequest(BaseModel):
         audio_b64: str
@@ -70,6 +70,7 @@ DEFAULT_DTYPE = os.environ.get("TRIO_AUDIO_DTYPE", "bfloat16")
 MAX_AUDIO_B64_CHARS = 2_400_000
 MAX_IMAGE_B64_CHARS = 5_000_000
 MAX_MSG_CHARS = 32_000
+MAX_GENERATION_TOKENS = 2048
 INPUT_SAMPLE_RATE = 16_000
 OUTPUT_SAMPLE_RATE = 24_000
 
@@ -369,11 +370,12 @@ class ChatbotBackend:
         messages: List[Dict[str, Any]],
         thinking: bool = False,
         temperature: float = 0.85,
-        max_tokens: int = 1024,
+        max_tokens: int = MAX_GENERATION_TOKENS,
     ) -> AsyncIterator[Tuple[str, str]]:
         """Emite pares `('thinking'|'content', delta)` diretamente do servidor Gemma 4 Heretic."""
         if httpx is None:
             raise RuntimeError("httpx é necessário para streaming do servidor LLM local.")
+        capped_max_tokens = max(1, min(int(max_tokens or MAX_GENERATION_TOKENS), MAX_GENERATION_TOKENS))
         payload = {
             "model": self.llm_model,
             "messages": messages,
@@ -381,7 +383,7 @@ class ChatbotBackend:
             "top_p": 0.95,
             "top_k": 64,
             "repeat_penalty": 1.0,
-            "max_tokens": max(max_tokens, 2048) if thinking else max_tokens,
+            "max_tokens": capped_max_tokens,
             "cache_prompt": True,
             "stream": True,
             "chat_template_kwargs": {"enable_thinking": bool(thinking)},
@@ -770,7 +772,7 @@ def create_app(backend: Optional[ChatbotBackend] = None) -> Any:
                 async for kind, delta in srv.stream_llm_events(
                     msgs,
                     thinking=bool(body.thinking),
-                    max_tokens=body.max_tokens,
+                    max_tokens=min(int(body.max_tokens), MAX_GENERATION_TOKENS),
                 ):
                     yield f"data: {json.dumps({'type': kind, 'delta': delta}, ensure_ascii=False)}\n\n"
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
