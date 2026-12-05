@@ -938,8 +938,42 @@ def _report_boot_stage(stage: str, detail: str) -> None:
             pass
 
 
+def _kill_stale_processes() -> None:
+    """Mata llama-server/cloudflared/TTS órfãos de execuções anteriores na mesma sessão Kaggle."""
+    if not sys.platform.startswith("linux"):
+        return
+    for pattern in ("llama-server", "cloudflared", "tts_sidecar_server.py"):
+        with suppress(Exception):
+            subprocess.run(["pkill", "-f", pattern], check=False, timeout=10)
+    time.sleep(1.0)
+
+
+def _serve_gateway(app: Any, host: str, port: int) -> Tuple[Any, threading.Thread]:
+    """Sobe o FastAPI em thread própria (funciona dentro de Jupyter/Kaggle editor, onde já existe event loop)."""
+    import uvicorn
+
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info"))
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+    thread = threading.Thread(target=server.run, name="uvicorn-gateway", daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _wait_gateway_ready(port: int, thread: threading.Thread, timeout_s: float = 60.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline and thread.is_alive():
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health?passive=1", timeout=2.0) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.5)
+    return False
+
+
 def main() -> None:
     try:
+        _kill_stale_processes()
         _report_boot_stage("RUNNING", "Kaggle em execução: instalando ffmpeg, sox e dependências...")
         _ensure_dependencies()
         _, sidecar_script, ref_fem, ref_male = _ensure_support_files()
@@ -970,7 +1004,16 @@ def main() -> None:
             tts_ready[0] = _wait_http(f"http://127.0.0.1:{INTERNAL_TTS_PORT}/health", tts_proc, timeout_s=180.0, label="BOCA")
         asr_thread.join(timeout=180.0)
 
+        # 1) Primeiro abre o gateway FastAPI (thread própria), 2) depois o túnel Cloudflare, 3) só então registra no Render.
+        cf_holder: List[Any] = [None]
+        app = _create_gateway_app(lambda: llm_proc, lambda: tts_proc, lambda: cf_holder[0], asr_engine, tts_ready, engine_name)
+        _report_boot_stage("RUNNING", "Abrindo gateway HTTP/WebSocket na porta pública...")
+        server, server_thread = _serve_gateway(app, "0.0.0.0", PUBLIC_PORT)
+        if not _wait_gateway_ready(PUBLIC_PORT, server_thread):
+            raise RuntimeError(f"Gateway FastAPI não abriu na porta {PUBLIC_PORT}.")
+
         cf_proc, tunnel_url = _launch_cloudflared(cf_bin)
+        cf_holder[0] = cf_proc
         with suppress(Exception):
             Path("/kaggle/working/tunnel_info.json").write_text(
                 json.dumps({
@@ -993,9 +1036,6 @@ def main() -> None:
         if RENDER_URL:
             threading.Thread(target=_render_heartbeat, daemon=True).start()
 
-        import uvicorn
-
-        app = _create_gateway_app(lambda: llm_proc, lambda: tts_proc, lambda: cf_proc, asr_engine, tts_ready, engine_name)
         print(
             "\n" + "=" * 72 + "\n"
             f"  TRIO KAGGLE ONLINE ({gpu_count}x GPU T4 • R$ 0,00)\n"
@@ -1005,7 +1045,8 @@ def main() -> None:
             + "=" * 72 + "\n",
             flush=True,
         )
-        uvicorn.run(app, host="0.0.0.0", port=PUBLIC_PORT, log_level="info")
+        while server_thread.is_alive():
+            time.sleep(2.0)
     except Exception as exc:
         _report_boot_stage("ERROR", f"Erro durante boot no Kaggle: {exc}")
         raise

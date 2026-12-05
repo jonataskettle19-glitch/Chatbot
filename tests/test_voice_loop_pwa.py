@@ -493,6 +493,34 @@ def test_cloud_only_proxy_never_uses_localhost_and_discovers_kaggle(tmp_path, mo
     assert ctrl.control_token == "tok-auto-77"
 
 
+def test_gateway_serves_inside_running_event_loop_like_kaggle_jupyter(monkeypatch):
+    """Regressão: uvicorn.run() quebra em Jupyter/Kaggle editor; _serve_gateway deve funcionar com loop ativo."""
+    import socket
+    import kaggle_heretic_server as ksrv
+    from fastapi import FastAPI
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    app = FastAPI()
+
+    @app.get("/health")
+    async def _h():
+        return {"status": "ok"}
+
+    async def inside_running_loop() -> int:
+        server, thread = ksrv._serve_gateway(app, "127.0.0.1", port)
+        ready = await asyncio.to_thread(ksrv._wait_gateway_ready, port, thread, 15.0)
+        assert ready is True
+        server.should_exit = True
+        await asyncio.to_thread(thread.join, 10.0)
+        return port
+
+    assert asyncio.run(inside_running_loop()) == port
+
+
 def test_kaggle_server_exec_without_dunder_file_does_not_raise_name_error(tmp_path, monkeypatch):
     src_path = Path(__file__).resolve().parent.parent / "kaggle_heretic_server.py"
     code = src_path.read_text(encoding="utf-8")
