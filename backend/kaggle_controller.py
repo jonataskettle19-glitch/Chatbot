@@ -243,6 +243,8 @@ class KaggleGpuController:
         elif fresh_boot and self.boot_stage == "ERROR" and session_state != "QUEUED":
             session_state = "ERROR"
             reason = self.boot_detail or "Sessão Kaggle terminou com erro no último boot (status: ERROR)."
+        elif fresh_boot and self.boot_stage == "ERROR":
+            reason = f"Boot interativo no Kaggle falhou: {self.boot_detail} (há também uma execução em fila: QUEUED)."
         elif session_state == "QUEUED":
             reason = "GPU Kaggle na fila aguardando 2x T4 disponíveis (status: QUEUED)."
         elif session_state == "RUNNING":
@@ -259,6 +261,8 @@ class KaggleGpuController:
             "state": "off",
             "kaggle_llm_url": base,
             "kaggle_session_state": session_state or "",
+            "boot_stage": self.boot_stage,
+            "boot_detail": self.boot_detail,
             "reason": reason,
             "uptime_seconds": 0,
         }
