@@ -168,7 +168,12 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                 ),
                 const SizedBox(width: 8),
                 Flexible(
-                  child: Text('Gerando com Gemma 4 31B Heretic...', style: ChatbotType.caption),
+                  child: Text(
+                    m.statusText.isNotEmpty
+                        ? m.statusText
+                        : 'Gerando com Gemma 4 31B Heretic...',
+                    style: ChatbotType.caption,
+                  ),
                 ),
               ],
             ),

@@ -766,13 +766,16 @@ def create_app(backend: Optional[ChatbotBackend] = None) -> Any:
                     user_text = f"[Arquivo anexado: {fname}]\n{condensed}\n\n{user_text}".strip()
                 msgs[-1]["content"] = build_multimodal_user_content(user_text, body.image_b64, body.image_mime)
 
-            async for kind, delta in srv.stream_llm_events(
-                msgs,
-                thinking=bool(body.thinking),
-                max_tokens=body.max_tokens,
-            ):
-                yield f"data: {json.dumps({'type': kind, 'delta': delta}, ensure_ascii=False)}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            try:
+                async for kind, delta in srv.stream_llm_events(
+                    msgs,
+                    thinking=bool(body.thinking),
+                    max_tokens=body.max_tokens,
+                ):
+                    yield f"data: {json.dumps({'type': kind, 'delta': delta}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            except Exception as exc:
+                yield f"data: {json.dumps({'type': 'error', 'delta': f'Falha no motor Gemma 4: {exc}'}, ensure_ascii=False)}\n\n"
 
         return StreamingResponse(_sse(), media_type="text/event-stream")
 

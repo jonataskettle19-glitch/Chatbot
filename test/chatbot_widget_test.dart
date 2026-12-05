@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -119,6 +121,7 @@ void main() {
           home: const ChatbotHomeScreen(
             initialSettings: ChatbotSettings.defaults,
             initialHistory: <ChatConversation>[],
+            autoWarmOnStart: false,
           ),
         ),
       );
@@ -256,6 +259,7 @@ void main() {
             home: const ChatbotHomeScreen(
               initialSettings: ChatbotSettings.defaults,
               initialHistory: <ChatConversation>[],
+              autoWarmOnStart: false,
             ),
           ),
         );
@@ -317,6 +321,107 @@ void main() {
 
       expect(tester.takeException(), isNull);
       expect(find.text('Cadeia de pensamento • 1.4s'), findsOneWidget);
+    });
+  });
+
+  group('Fluxo Completo Cold-Start GPU + Toque Real (HTTP Local)', () {
+    testWidgets('Enviar "oi" com Modal dormindo (502 -> 200) aguarda GPU e entrega Gemma 4 + Pensar',
+        (WidgetTester tester) async {
+      final HttpOverrides? prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+
+      int healthCalls = 0;
+      late HttpServer server;
+      await tester.runAsync(() async {
+        server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((HttpRequest req) async {
+          if (req.uri.path == '/health') {
+            healthCalls++;
+            if (healthCalls < 2) {
+              req.response.statusCode = HttpStatus.badGateway;
+              await req.response.close();
+              return;
+            }
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode(<String, Object?>{
+                'status': 'ok',
+                'brain': 'gemma-4-31B-it-uncensored-heretic-v2',
+                'ear': 'Qwen/Qwen3-ASR-1.7B',
+                'mouth': 'Qwen/Qwen3-TTS-12Hz-1.7B-Base',
+              }),
+            );
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/chat/stream') {
+            final String rawBody = await utf8.decoder.bind(req).join();
+            final Map<String, Object?> body = (jsonDecode(rawBody) as Map).cast<String, Object?>();
+            expect(body['thinking'], isTrue);
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.set(HttpHeaders.contentTypeHeader, 'text/event-stream; charset=utf-8');
+            req.response.write(
+              'data: ${jsonEncode(<String, Object?>{'type': 'thinking', 'delta': 'Analisando saudação.'})}\n\n',
+            );
+            req.response.write(
+              'data: ${jsonEncode(<String, Object?>{'type': 'content', 'delta': 'E aí! Gemma 4 31B Heretic pronto.'})}\n\n',
+            );
+            req.response.write('data: {"type":"done"}\n\n');
+            await req.response.close();
+            return;
+          }
+          req.response.statusCode = HttpStatus.notFound;
+          await req.response.close();
+        });
+      });
+      addTearDown(() => server.close(force: true));
+
+      final ChatbotSettings localSettings = ChatbotSettings(
+        serverUrl: 'http://127.0.0.1:${server.port}',
+        voice: 'fem',
+        mode: ChatMode.fast,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: ChatbotHomeScreen(
+            initialSettings: localSettings,
+            initialHistory: const <ChatConversation>[],
+            autoWarmOnStart: false,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Robô de toque: alterna para Pensar, digita "oi" e envia
+      await tester.tap(find.text('Rápido'));
+      await tester.pump();
+      expect(find.text('Pensar'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField), 'oi');
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+      await tester.pump();
+
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 6));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tester.pump(const Duration(milliseconds: 500));
+          if (find.text('E aí! Gemma 4 31B Heretic pronto.').evaluate().isNotEmpty) {
+            break;
+          }
+        }
+      });
+      await tester.pump();
+
+      expect(healthCalls, greaterThanOrEqualTo(2));
+      expect(find.text('oi'), findsNWidgets(2)); // barra superior + bolha do usuário
+      expect(find.text('E aí! Gemma 4 31B Heretic pronto.'), findsOneWidget);
+      expect(find.textContaining('Cadeia de pensamento'), findsOneWidget);
     });
   });
 }

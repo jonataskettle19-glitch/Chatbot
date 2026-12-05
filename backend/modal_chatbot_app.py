@@ -77,7 +77,7 @@ image = (
     image=image,
     gpu=["L40S", "A100-80GB", "H100"],
     volumes={"/models": model_volume},
-    scaledown_window=90,
+    scaledown_window=300,
     timeout=3600,
     startup_timeout=900,
     max_containers=1,
@@ -95,9 +95,46 @@ class ChatbotService:
         os.makedirs("/models/gguf", exist_ok=True)
         os.makedirs("/models/hf", exist_ok=True)
 
-        gguf_path = hf_hub_download(repo_id=GGUF_REPO, filename=GGUF_FILE, local_dir="/models/gguf")
-        mmproj_path = hf_hub_download(repo_id=GGUF_REPO, filename=MMPROJ_FILE, local_dir="/models/gguf")
-        tts_local_dir = snapshot_download(repo_id=TTS_MODEL_ID, local_dir="/models/tts_base")
+        # Usa arquivos já em cache no Volume para evitar chamadas de rede lentas a cada cold start.
+        cached_gguf = os.path.join("/models/gguf", GGUF_FILE)
+        cached_mmproj = os.path.join("/models/gguf", MMPROJ_FILE)
+        cached_tts_dir = "/models/tts_base"
+        gguf_path = (
+            cached_gguf
+            if os.path.isfile(cached_gguf) and os.path.getsize(cached_gguf) > 100_000_000
+            else hf_hub_download(repo_id=GGUF_REPO, filename=GGUF_FILE, local_dir="/models/gguf")
+        )
+        mmproj_path = (
+            cached_mmproj
+            if os.path.isfile(cached_mmproj) and os.path.getsize(cached_mmproj) > 10_000_000
+            else hf_hub_download(repo_id=GGUF_REPO, filename=MMPROJ_FILE, local_dir="/models/gguf")
+        )
+        tts_local_dir = (
+            cached_tts_dir
+            if os.path.isfile(os.path.join(cached_tts_dir, "model.safetensors"))
+            and os.path.isfile(os.path.join(cached_tts_dir, "config.json"))
+            else snapshot_download(repo_id=TTS_MODEL_ID, local_dir=cached_tts_dir)
+        )
+
+        # Prepara ASR em paralelo enquanto llama-server e tts_sidecar sobem.
+        self._backend = ChatbotBackend(
+            vllm_url="http://127.0.0.1:8000/v1/chat/completions",
+            llm_model=LLM_ALIAS,
+            asr_model="Qwen/Qwen3-ASR-1.7B",
+            tts_model=TTS_MODEL_ID,
+            dtype="bfloat16",
+            tts_sidecar_url="http://127.0.0.1:8001/tts_stream",
+        )
+        asr_err: list[BaseException] = []
+
+        def _warm_asr() -> None:
+            try:
+                self._backend.warmup()
+            except BaseException as exc:  # pragma: no cover
+                asr_err.append(exc)
+
+        asr_thread = threading.Thread(target=_warm_asr, daemon=True)
+        asr_thread.start()
 
         llama_bin = next(
             (p for p in (shutil.which("llama-server"), "/app/llama-server", "/llama-server") if p and os.path.exists(p)),
@@ -170,16 +207,13 @@ class ChatbotService:
         else:
             raise TimeoutError(f"Timeout aguardando serviços (llm={llm_ok}, tts={tts_ok}).")
 
-        self._backend = ChatbotBackend(
-            vllm_url="http://127.0.0.1:8000/v1/chat/completions",
-            llm_model=LLM_ALIAS,
-            asr_model="Qwen/Qwen3-ASR-1.7B",
-            tts_model=TTS_MODEL_ID,
-            dtype="bfloat16",
-            tts_sidecar_url="http://127.0.0.1:8001/tts_stream",
-        )
-        self._backend.warmup()
-        model_volume.commit()
+        asr_thread.join(timeout=180.0)
+        if asr_err:
+            raise asr_err[0]
+        if not self._backend._loaded:
+            self._backend.warmup()
+        if not os.path.isdir("/models/hf/hub"):
+            model_volume.commit()
 
     @modal.exit()
     def shutdown(self) -> None:

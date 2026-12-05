@@ -33,6 +33,7 @@ class ChatMessage {
     required this.text,
     this.thinking = '',
     this.thinkingMs = 0,
+    this.statusText = '',
     this.isStreaming = false,
     this.imageBytes,
     this.fileName,
@@ -43,6 +44,7 @@ class ChatMessage {
   String text;
   String thinking;
   int thinkingMs;
+  String statusText;
   bool isStreaming;
   final Uint8List? imageBytes;
   final String? fileName;

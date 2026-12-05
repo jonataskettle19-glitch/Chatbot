@@ -22,10 +22,12 @@ class ChatbotHomeScreen extends StatefulWidget {
     super.key,
     this.initialSettings,
     this.initialHistory,
+    this.autoWarmOnStart = true,
   });
 
   final ChatbotSettings? initialSettings;
   final List<ChatConversation>? initialHistory;
+  final bool autoWarmOnStart;
 
   @override
   State<ChatbotHomeScreen> createState() => _ChatbotHomeScreenState();
@@ -47,6 +49,11 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   bool _isSending = false;
   bool _isDictating = false;
   bool _asrInFlight = false;
+  bool _gpuOnline = false;
+  bool _wakingGpu = false;
+  String _gpuStatusLabel = 'Gemma 4 31B Heretic';
+  ChatbotHealthInfo? _healthInfo;
+  Future<bool>? _activeWakeFuture;
   String _dictationPreview = '';
   double _dictationLevel = 0.0;
   String? _speakingMessageId;
@@ -66,9 +73,66 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     _controller.addListener(() {
       if (mounted) setState(() {});
     });
+    unawaited(_initAppStartup());
+  }
+
+  Future<void> _initAppStartup() async {
     if (widget.initialSettings == null || widget.initialHistory == null) {
-      unawaited(_loadPersistedState());
+      await _loadPersistedState();
     }
+    if (widget.autoWarmOnStart && mounted) {
+      unawaited(_ensureServerAwake());
+    }
+  }
+
+  Future<bool> _ensureServerAwake({
+    bool force = false,
+    void Function(String status)? onStatus,
+  }) {
+    if (!force && _gpuOnline && _healthInfo != null) {
+      return Future<bool>.value(true);
+    }
+    if (_activeWakeFuture != null) {
+      return _activeWakeFuture!;
+    }
+    final Future<bool> fut = () async {
+      if (mounted) {
+        setState(() {
+          _wakingGpu = true;
+          _gpuStatusLabel = 'Acordando Gemma 4...';
+        });
+      }
+      final bool ok = await ChatbotApiClient.wakeServer(
+        _settings.serverUrl,
+        shouldContinue: () => mounted,
+        onStatus: (String s) {
+          if (mounted) {
+            setState(() => _gpuStatusLabel = 'Acordando Gemma 4...');
+          }
+          onStatus?.call(s);
+        },
+        onHealthy: (ChatbotHealthInfo info) {
+          _healthInfo = info;
+          if (mounted) {
+            setState(() {
+              _gpuOnline = true;
+              _wakingGpu = false;
+              _gpuStatusLabel = 'Gemma 4 31B Heretic';
+            });
+          }
+        },
+      );
+      if (!ok && mounted) {
+        setState(() {
+          _gpuOnline = false;
+          _wakingGpu = false;
+          _gpuStatusLabel = 'GPU em espera';
+        });
+      }
+      return ok;
+    }();
+    _activeWakeFuture = fut.whenComplete(() => _activeWakeFuture = null);
+    return _activeWakeFuture!;
   }
 
   @override
@@ -436,6 +500,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       id: 'a-${DateTime.now().microsecondsSinceEpoch}',
       isUser: false,
       text: '',
+      statusText: _gpuOnline
+          ? 'Conectando ao Gemma 4 31B Heretic...'
+          : 'Acordando Gemma 4 31B Heretic na GPU...',
       isStreaming: true,
     );
 
@@ -450,6 +517,28 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     });
     _scrollToBottom();
 
+    // Acorda o container Modal via /health antes de abrir o POST SSE (evita timeout de cold boot ~85s).
+    final bool serverReady = await _ensureServerAwake(
+      onStatus: (String s) {
+        if (mounted) {
+          setState(() => assistantMsg.statusText = s);
+        }
+      },
+    );
+    if (!mounted) return;
+    if (!serverReady) {
+      setState(() {
+        assistantMsg.isStreaming = false;
+        assistantMsg.statusText = '';
+        assistantMsg.text =
+            'O servidor Gemma 4 31B Heretic não respondeu a tempo (${_settings.serverUrl}). '
+            'Verifique a internet ou os créditos na Modal e tente novamente.';
+        _isSending = false;
+      });
+      _saveActiveChatToHistory();
+      return;
+    }
+
     final bool thinkingEnabled =
         _settings.mode == ChatMode.thinking || currentAtt?.imageBytes != null;
     final Stopwatch watch = Stopwatch()..start();
@@ -463,16 +552,25 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       imageMime: currentAtt?.imageMime ?? 'image/jpeg',
       fileName: currentAtt?.fileName,
       fileText: currentAtt?.fileText,
+      ensureWarm: false,
+      onStatus: (String s) {
+        if (mounted) {
+          setState(() => assistantMsg.statusText = s);
+        }
+      },
     );
 
     _chatSub = stream.listen(
       (ChatStreamEvent evt) {
         if (!mounted) return;
         setState(() {
+          _gpuOnline = true;
           if (evt.type == 'thinking') {
+            assistantMsg.statusText = '';
             assistantMsg.thinking += evt.delta;
             assistantMsg.thinkingMs = watch.elapsedMilliseconds;
           } else if (evt.type == 'content') {
+            assistantMsg.statusText = '';
             if (!lockedThinkingTime && assistantMsg.thinking.isNotEmpty) {
               assistantMsg.thinkingMs = watch.elapsedMilliseconds;
               lockedThinkingTime = true;
@@ -482,13 +580,15 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
         });
         _scrollToBottom();
       },
-      onError: (_) {
+      onError: (Object err) {
         if (!mounted) return;
         setState(() {
+          _gpuOnline = false;
           assistantMsg.isStreaming = false;
+          assistantMsg.statusText = '';
           if (assistantMsg.text.trim().isEmpty) {
             assistantMsg.text =
-                'Não foi possível completar a resposta agora. Verifique a conexão ou tente novamente.';
+                'Falha na resposta ($err). Verifique a conexão ou toque no selo Gemma 4 acima e tente novamente.';
           }
           _isSending = false;
         });
@@ -498,6 +598,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
         if (!mounted) return;
         setState(() {
           assistantMsg.isStreaming = false;
+          assistantMsg.statusText = '';
           _isSending = false;
         });
         _saveActiveChatToHistory();
@@ -596,36 +697,55 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       builder: (BuildContext ctx) => AlertDialog(
         backgroundColor: ChatbotColors.surfaceElevated,
         title: const Text('Motor Gemma 4 & Voz Fixa', style: ChatbotType.title),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            const Text(
-              'Cérebro: llmfan46/gemma-4-31B-it-uncensored-heretic-v2-GGUF',
-              style: ChatbotType.caption,
-            ),
-            const SizedBox(height: 4),
-            const Text(
-              'Ouvido: Qwen/Qwen3-ASR-1.7B',
-              style: ChatbotType.caption,
-            ),
-            const SizedBox(height: 4),
-            const Text(
-              'Boca: Qwen/Qwen3-TTS-12Hz-1.7B-Base (PT-BR fixo)',
-              style: ChatbotType.caption,
-            ),
-            const SizedBox(height: 14),
-            TextField(
-              controller: urlCtrl,
-              style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
-              decoration: const InputDecoration(
-                labelText: 'Endpoint do servidor Modal',
-                border: OutlineInputBorder(),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                _gpuOnline
+                    ? 'Status GPU: Online (${_healthInfo?.brain ?? "gemma-4-31B-it-uncensored-heretic-v2"})'
+                    : (_wakingGpu ? 'Status GPU: Acordando...' : 'Status GPU: Em espera'),
+                style: ChatbotType.caption.copyWith(
+                  color: _gpuOnline ? ChatbotColors.activeGreen : ChatbotColors.thinkingAccent,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
-            ),
-          ],
+              const SizedBox(height: 8),
+              const Text(
+                'Cérebro: llmfan46/gemma-4-31B-it-uncensored-heretic-v2-GGUF',
+                style: ChatbotType.caption,
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Ouvido: Qwen/Qwen3-ASR-1.7B',
+                style: ChatbotType.caption,
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Boca: Qwen/Qwen3-TTS-12Hz-1.7B-Base (PT-BR fixo)',
+                style: ChatbotType.caption,
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: urlCtrl,
+                style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
+                decoration: const InputDecoration(
+                  labelText: 'Endpoint do servidor Modal',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
         ),
         actions: <Widget>[
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              unawaited(_ensureServerAwake(force: true));
+            },
+            child: const Text('Acordar GPU'),
+          ),
           TextButton(
             onPressed: () => Navigator.pop(ctx),
             child: const Text('Cancelar'),
@@ -633,8 +753,11 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
           FilledButton(
             onPressed: () {
               final String nextUrl = urlCtrl.text.trim();
-              if (nextUrl.isNotEmpty) {
+              if (nextUrl.isNotEmpty && nextUrl != _settings.serverUrl) {
+                _gpuOnline = false;
+                _healthInfo = null;
                 _updateSettings(_settings.copyWith(serverUrl: nextUrl));
+                unawaited(_ensureServerAwake(force: true));
               }
               Navigator.pop(ctx);
             },
@@ -668,14 +791,15 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
                   ),
                   Expanded(
                     child: Center(
-                      child: hasMessages
-                          ? Text(
-                              _activeChat.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ChatbotType.subhead.copyWith(color: ChatbotColors.secondary),
-                            )
-                          : const SizedBox.shrink(),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: _ModelStatusPill(
+                          label: hasMessages ? _activeChat.title : _gpuStatusLabel,
+                          online: _gpuOnline,
+                          waking: _wakingGpu,
+                          onTap: _showServerSettingsDialog,
+                        ),
+                      ),
                     ),
                   ),
                   if (hasMessages)
@@ -948,6 +1072,62 @@ class _TopCircleButton extends StatelessWidget {
           ),
           alignment: Alignment.center,
           child: child,
+        ),
+      ),
+    );
+  }
+}
+
+class _ModelStatusPill extends StatelessWidget {
+  const _ModelStatusPill({
+    required this.label,
+    required this.online,
+    required this.waking,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool online;
+  final bool waking;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color dotColor = online
+        ? ChatbotColors.activeGreen
+        : (waking ? ChatbotColors.thinkingAccent : ChatbotColors.secondary);
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(18),
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 230, minHeight: 34),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: ChatbotColors.surfaceElevated,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: ChatbotColors.hairline),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 7),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ChatbotType.caption.copyWith(
+                  color: ChatbotColors.label,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );
