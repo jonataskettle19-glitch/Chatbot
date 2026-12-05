@@ -108,6 +108,7 @@ def _ensure_dependencies() -> None:
         ("httpx", "httpx"),
         ("pydantic", "pydantic"),
         ("huggingface_hub", "huggingface_hub"),
+        ("hf_transfer", "hf-transfer"),
         ("websockets", "websockets"),
         ("numpy", "numpy"),
         ("soundfile", "soundfile"),
@@ -233,26 +234,40 @@ def _ensure_cloudflared() -> str:
     return str(target)
 
 
-def _download_heretic_models() -> Tuple[str, str]:
+def _download_heretic_models(gguf_quant: str = "") -> Tuple[str, str]:
     os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
     os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
     os.environ["HF_HOME"] = str(MODELS_DIR / ".hf_home")
+    from concurrent.futures import ThreadPoolExecutor
     from huggingface_hub import hf_hub_download
 
+    q_name = (gguf_quant or GGUF_QUANT).strip()
+    gguf_file = os.environ.get("HERETIC_GGUF_FILE", f"gemma-4-31B-it-uncensored-heretic-v2-{q_name}.gguf")
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    gguf_local = MODELS_DIR / GGUF_FILE
+    gguf_local = MODELS_DIR / gguf_file
     mmproj_local = MODELS_DIR / MMPROJ_FILE
-    print(f"[HF] Baixando {HF_REPO} em {MODELS_DIR}...", flush=True)
-    gguf_path = (
-        str(gguf_local)
-        if gguf_local.is_file() and gguf_local.stat().st_size > 1_000_000_000
-        else hf_hub_download(repo_id=HF_REPO, filename=GGUF_FILE, local_dir=str(MODELS_DIR))
-    )
-    mmproj_path = (
-        str(mmproj_local)
-        if mmproj_local.is_file() and mmproj_local.stat().st_size > 100_000_000
-        else hf_hub_download(repo_id=HF_REPO, filename=MMPROJ_FILE, local_dir=str(MODELS_DIR))
-    )
+    print(f"[HF] Baixando {HF_REPO} ({gguf_file}) em {MODELS_DIR}...", flush=True)
+
+    def _dl_gguf() -> str:
+        return (
+            str(gguf_local)
+            if gguf_local.is_file() and gguf_local.stat().st_size > 1_000_000_000
+            else hf_hub_download(repo_id=HF_REPO, filename=gguf_file, local_dir=str(MODELS_DIR))
+        )
+
+    def _dl_mmproj() -> str:
+        return (
+            str(mmproj_local)
+            if mmproj_local.is_file() and mmproj_local.stat().st_size > 100_000_000
+            else hf_hub_download(repo_id=HF_REPO, filename=MMPROJ_FILE, local_dir=str(MODELS_DIR))
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_g = pool.submit(_dl_gguf)
+        f_m = pool.submit(_dl_mmproj)
+        gguf_path = f_g.result()
+        mmproj_path = f_m.result()
     print(f"[HF] GGUF pronto ({Path(gguf_path).stat().st_size / (1024**3):.2f} GiB).", flush=True)
     return gguf_path, mmproj_path
 
@@ -287,7 +302,7 @@ def _start_llm_server(gguf_path: str, mmproj_path: str, has_two_gpus: bool) -> T
             "--port",
             str(INTERNAL_LLM_PORT),
             "-ngl",
-            "99",
+            "99" if has_two_gpus else "26",
             "-fa",
             "on",
             "-b",
@@ -295,7 +310,7 @@ def _start_llm_server(gguf_path: str, mmproj_path: str, has_two_gpus: bool) -> T
             "-ub",
             "2048",
             "--ctx-size",
-            str(N_CTX),
+            str(N_CTX if has_two_gpus else min(N_CTX, 4096)),
             "--cache-type-k",
             "q8_0",
             "--cache-type-v",
@@ -904,12 +919,14 @@ def main() -> None:
     _ensure_dependencies()
     _, sidecar_script, ref_fem, ref_male = _ensure_support_files()
     cf_bin = _ensure_cloudflared()
-    gguf_path, mmproj_path = _download_heretic_models()
 
     import torch
     gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
     has_two_gpus = gpu_count >= 2
     print(f"[GPU] GPUs detectadas: {gpu_count}", flush=True)
+
+    selected_quant = os.environ.get("GGUF_QUANT", "Q4_K_M" if has_two_gpus else "Q3_K_M").strip()
+    gguf_path, mmproj_path = _download_heretic_models(selected_quant)
 
     llm_proc, engine_name = _start_llm_server(gguf_path, mmproj_path, has_two_gpus=has_two_gpus)
     tts_proc = _start_qwen_tts_sidecar(sidecar_script, ref_fem, ref_male, has_two_gpus=has_two_gpus)
