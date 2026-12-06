@@ -8,6 +8,7 @@ const state = {
   nextKc: null,
   handsFreeActive: false,
   gpuOnline: false,
+  gpuWarm: false,
   gpuProvider: '',
   gpuSavingsPct: 100,
   gpuUptimeSec: 0,
@@ -575,7 +576,8 @@ async function refreshGpuStatus() {
       state.gpuSavingsPct = Math.round(d.savings_pct);
     }
     if (isModal) {
-      const warm = Boolean(d.warm || d.state === 'warm' || state.gpuOnline);
+      const warm = Boolean(d.warm || d.state === 'warm');
+      state.gpuWarm = warm;
       els.gpuDot.className = `dot ${warm ? 'on' : 'standby'}`;
       els.gpuPillText.textContent = warm
         ? `MODAL L40S: ATIVA • ${fmtClock(state.gpuUptimeSec)}`
@@ -583,6 +585,7 @@ async function refreshGpuStatus() {
       els.powerBtn.className = `power-btn ${warm ? 'on' : 'off'}`;
       els.powerBtn.textContent = warm ? 'Desligar GPU' : 'Aquecer GPU';
     } else {
+      state.gpuWarm = state.gpuOnline;
       els.gpuDot.className = `dot ${state.gpuOnline ? 'on' : 'off'}`;
       els.gpuPillText.textContent = state.gpuOnline
         ? `GPU KAGGLE: ATIVA • ${fmtClock(state.gpuUptimeSec)}`
@@ -623,9 +626,9 @@ async function loadFsrsNext() {
       return;
     }
     els.fsrsTitle.textContent = next.title || next.kc_id;
-    const masteryPct = Math.round((Number(next.p_mastery || 0)) * 100);
-    const dueCount = Number(d.summary?.due_count ?? 0);
-    els.fsrsMeta.textContent = `P(L) ${masteryPct}% • ${dueCount} vencido(s) • ${next.subject || state.track.toUpperCase()}`;
+    const masteryPct = Math.round(Number(next.mastery_prob ?? next.p_mastery ?? 0.15) * 100);
+    const dueCount = Number(d.summary?.due_reviews ?? d.summary?.due_count ?? 0);
+    els.fsrsMeta.textContent = `P(L) ${masteryPct}% • ${dueCount} vencido(s) • ${next.area || state.track.toUpperCase()}`;
     els.fsrsNextCard.classList.remove('hidden');
   } catch {}
 }
@@ -748,7 +751,8 @@ els.cfgSave.onclick = async () => {
 };
 
 els.powerBtn.onclick = async () => {
-  if (state.gpuOnline) {
+  const isRunning = state.gpuProvider.startsWith('modal') ? state.gpuWarm : state.gpuOnline;
+  if (isRunning) {
     await fetch('/gpu/stop', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -785,7 +789,8 @@ syncVoiceUi();
 syncTrackUi();
 refreshGpuStatus();
 setInterval(() => {
-  if (state.gpuOnline) {
+  const tickActive = state.gpuProvider.startsWith('modal') ? state.gpuWarm : state.gpuOnline;
+  if (tickActive) {
     state.gpuUptimeSec += 1;
     const prefix = state.gpuProvider.startsWith('modal') ? 'MODAL L40S' : 'GPU KAGGLE';
     els.gpuPillText.textContent = `${prefix}: ATIVA • ${fmtClock(state.gpuUptimeSec)}`;
