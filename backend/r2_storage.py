@@ -14,7 +14,7 @@ import secrets
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-ALLOWED_PREFIXES = ("snapshots", "essays", "attachments", "audio", "tmp")
+ALLOWED_PREFIXES = ("snapshots", "reviews", "essays", "attachments", "audio", "tmp")
 
 
 class CloudflareR2Storage:

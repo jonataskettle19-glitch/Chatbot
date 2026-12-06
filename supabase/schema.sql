@@ -104,3 +104,96 @@ grant all on table public.chatbot_media_assets to service_role;
 
 drop policy if exists "chatbot_service_all_conv" on public.chatbot_conversations;
 drop policy if exists "chatbot_service_all_msg" on public.chatbot_messages;
+
+-- Banco real de provas/questões ENEM + parâmetros oficiais TRI (ML3/3PL) + simulados
+create table if not exists public.chatbot_enem_exams (
+  year smallint primary key check (year between 1998 and 2100),
+  title text not null,
+  format_era text not null check (format_era in ('antigo_tct', 'novo_tri')),
+  has_tri boolean not null default false,
+  official_question_count smallint not null default 180,
+  ingested_question_count smallint not null default 0,
+  tri_calibrated_count smallint not null default 0,
+  portal_url text not null default 'https://www.gov.br/inep/pt-br/areas-de-atuacao/avaliacao-e-exames-educacionais/enem/provas-e-gabaritos',
+  day1_pdf_url text not null default '',
+  day2_pdf_url text not null default '',
+  day1_key_url text not null default '',
+  day2_key_url text not null default '',
+  notes text not null default '',
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.chatbot_enem_questions (
+  id text primary key,
+  year smallint not null references public.chatbot_enem_exams(year) on delete cascade,
+  question_index smallint not null check (question_index > 0),
+  area text not null check (area in ('LC', 'CH', 'CN', 'MT')),
+  discipline text not null default '',
+  language text not null default '',
+  caderno_cor text not null default 'AZUL',
+  title text not null default '',
+  context text not null default '',
+  alternatives_intro text not null default '',
+  alternatives jsonb not null default '[]'::jsonb,
+  correct_alternative text not null default '' check (correct_alternative in ('', 'A', 'B', 'C', 'D', 'E')),
+  is_canceled boolean not null default false,
+  files jsonb not null default '[]'::jsonb,
+  image_descriptions jsonb not null default '[]'::jsonb,
+  co_item bigint,
+  co_habilidade smallint check (co_habilidade is null or co_habilidade between 1 and 30),
+  eixo_cognitivo text not null default '' check (eixo_cognitivo in ('', 'DL', 'CF', 'SP', 'CA', 'EP')),
+  param_a double precision,
+  param_b double precision,
+  param_c double precision,
+  difficulty_band text not null default 'media' check (difficulty_band in ('facil', 'media', 'dificil', 'muito_dificil')),
+  distractor_rationales jsonb not null default '{}'::jsonb,
+  is_ai_generated boolean not null default false,
+  anchor_question_ids jsonb not null default '[]'::jsonb,
+  source text not null default '',
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_chatbot_enem_q_year_area_num
+  on public.chatbot_enem_questions (year desc, area, question_index asc);
+
+create index if not exists idx_chatbot_enem_q_area_hab_b
+  on public.chatbot_enem_questions (area, co_habilidade, param_b)
+  where is_canceled = false;
+
+create index if not exists idx_chatbot_enem_q_ai_flag
+  on public.chatbot_enem_questions (is_ai_generated, area, year desc);
+
+create index if not exists idx_chatbot_enem_q_fts_pt
+  on public.chatbot_enem_questions
+  using gin (to_tsvector('portuguese', coalesce(title, '') || ' ' || coalesce(context, '') || ' ' || coalesce(alternatives_intro, '')));
+
+create table if not exists public.chatbot_enem_simulados (
+  id text primary key,
+  user_id text not null default 'default',
+  title text not null,
+  mode text not null check (mode in ('real', 'hybrid', 'ai_predictive', 'adaptive_tri')),
+  target_count smallint not null check (target_count between 1 and 200),
+  areas jsonb not null default '["LC","CH","CN","MT"]'::jsonb,
+  question_ids jsonb not null default '[]'::jsonb,
+  blueprint jsonb not null default '{}'::jsonb,
+  answers jsonb not null default '{}'::jsonb,
+  tri_results jsonb not null default '{}'::jsonb,
+  status text not null default 'open' check (status in ('open', 'in_progress', 'completed')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_chatbot_enem_sim_user_updated
+  on public.chatbot_enem_simulados (user_id, updated_at desc);
+
+alter table public.chatbot_enem_exams enable row level security;
+alter table public.chatbot_enem_questions enable row level security;
+alter table public.chatbot_enem_simulados enable row level security;
+
+revoke all on table public.chatbot_enem_exams from anon, authenticated;
+revoke all on table public.chatbot_enem_questions from anon, authenticated;
+revoke all on table public.chatbot_enem_simulados from anon, authenticated;
+
+grant all on table public.chatbot_enem_exams to service_role;
+grant all on table public.chatbot_enem_questions to service_role;
+grant all on table public.chatbot_enem_simulados to service_role;

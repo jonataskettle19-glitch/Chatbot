@@ -201,3 +201,148 @@ class SupabaseStore:
             if resp.status_code != 200:
                 return []
             return resp.json()
+
+    # ---------------- ENEM real bank + TRI + Simulados ----------------
+
+    async def fetch_enem_exams(self) -> List[Dict[str, Any]]:
+        if not self.configured:
+            return []
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                f"{self.url}/rest/v1/chatbot_enem_exams",
+                headers=self._headers(),
+                params={"select": "*", "order": "year.desc"},
+            )
+            return resp.json() if resp.status_code == 200 else []
+
+    async def fetch_enem_questions(
+        self,
+        *,
+        year: Optional[int] = None,
+        area: Optional[str] = None,
+        co_habilidade: Optional[int] = None,
+        difficulty_band: Optional[str] = None,
+        language: Optional[str] = None,
+        search_text: Optional[str] = None,
+        include_ai: bool = True,
+        only_ai: bool = False,
+        only_calibrated: bool = False,
+        exclude_canceled: bool = True,
+        limit: int = 30,
+        offset: int = 0,
+        columns: str = (
+            "id,year,question_index,area,discipline,language,caderno_cor,title,context,"
+            "alternatives_intro,alternatives,correct_alternative,is_canceled,files,"
+            "image_descriptions,co_item,co_habilidade,eixo_cognitivo,param_a,param_b,"
+            "param_c,difficulty_band,distractor_rationales,is_ai_generated,anchor_question_ids,source"
+        ),
+    ) -> List[Dict[str, Any]]:
+        if not self.configured:
+            return []
+        params: Dict[str, str] = {
+            "select": columns,
+            "order": "year.desc,question_index.asc",
+            "limit": str(max(1, min(1000, int(limit)))),
+            "offset": str(max(0, int(offset))),
+        }
+        if year is not None:
+            params["year"] = f"eq.{int(year)}"
+        if area:
+            ar = area.strip().upper()
+            if ar in ("LC", "CH", "CN", "MT"):
+                params["area"] = f"eq.{ar}"
+        if co_habilidade is not None:
+            params["co_habilidade"] = f"eq.{int(co_habilidade)}"
+        if difficulty_band and difficulty_band in ("facil", "media", "dificil", "muito_dificil"):
+            params["difficulty_band"] = f"eq.{difficulty_band}"
+        if language and language.lower() in ("ingles", "espanhol"):
+            params["or"] = f"(language.eq.,language.eq.{language.lower()})"
+        if only_ai:
+            params["is_ai_generated"] = "eq.true"
+        elif not include_ai:
+            params["is_ai_generated"] = "eq.false"
+        if only_calibrated:
+            params["param_a"] = "not.is.null"
+            params["param_b"] = "not.is.null"
+        if exclude_canceled:
+            params["is_canceled"] = "eq.false"
+        if search_text and search_text.strip():
+            safe = search_text.strip().replace(",", " ").replace("(", " ").replace(")", " ")[:80]
+            params["context"] = f"ilike.*{safe}*"
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                f"{self.url}/rest/v1/chatbot_enem_questions",
+                headers=self._headers(),
+                params=params,
+            )
+            return resp.json() if resp.status_code == 200 else []
+
+    async def fetch_enem_questions_by_ids(self, ids: List[str]) -> List[Dict[str, Any]]:
+        clean = [str(i).strip() for i in ids if str(i).strip()]
+        if not self.configured or not clean:
+            return []
+        out: List[Dict[str, Any]] = []
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            for start in range(0, len(clean), 100):
+                chunk = clean[start : start + 100]
+                in_clause = ",".join(chunk)
+                resp = await client.get(
+                    f"{self.url}/rest/v1/chatbot_enem_questions",
+                    headers=self._headers(),
+                    params={"select": "*", "id": f"in.({in_clause})"},
+                )
+                if resp.status_code == 200:
+                    out.extend(resp.json())
+        return out
+
+    async def upsert_enem_question(self, row: Dict[str, Any]) -> bool:
+        if not self.configured or not row.get("id"):
+            return False
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.post(
+                f"{self.url}/rest/v1/chatbot_enem_questions?on_conflict=id",
+                headers=self._headers({"Prefer": "resolution=merge-duplicates,return=minimal"}),
+                json=row,
+            )
+            return resp.status_code in (200, 201, 204)
+
+    async def upsert_enem_simulado(self, row: Dict[str, Any]) -> bool:
+        if not self.configured or not row.get("id"):
+            return False
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.post(
+                f"{self.url}/rest/v1/chatbot_enem_simulados?on_conflict=id",
+                headers=self._headers({"Prefer": "resolution=merge-duplicates,return=minimal"}),
+                json=row,
+            )
+            return resp.status_code in (200, 201, 204)
+
+    async def fetch_enem_simulado(self, simulado_id: str) -> Optional[Dict[str, Any]]:
+        if not self.configured or not simulado_id:
+            return None
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                f"{self.url}/rest/v1/chatbot_enem_simulados",
+                headers=self._headers(),
+                params={"select": "*", "id": f"eq.{simulado_id}", "limit": "1"},
+            )
+            if resp.status_code != 200:
+                return None
+            rows = resp.json()
+            return rows[0] if rows else None
+
+    async def list_enem_simulados(self, user_id: str = "default", limit: int = 20) -> List[Dict[str, Any]]:
+        if not self.configured:
+            return []
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                f"{self.url}/rest/v1/chatbot_enem_simulados",
+                headers=self._headers(),
+                params={
+                    "select": "id,user_id,title,mode,target_count,areas,status,tri_results,created_at,updated_at",
+                    "user_id": f"eq.{user_id}",
+                    "order": "updated_at.desc",
+                    "limit": str(max(1, min(100, limit))),
+                },
+            )
+            return resp.json() if resp.status_code == 200 else []

@@ -33,6 +33,23 @@ _ROOT = _HERE.parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+from enem_tri_engine import (  # noqa: E402
+    ENEM_AREAS,
+    INEP_BNI_RULES,
+    INEP_COMPETENCE_BANDS,
+    INEP_FIVE_AXES,
+    DISTRACTOR_TAXONOMY,
+    build_inep_reverse_engineer_prompt,
+    build_simulado_blueprint,
+    classify_difficulty_band,
+    describe_skill,
+    parse_generated_item_json,
+    score_simulado_by_area,
+    select_items_for_blueprint,
+    select_next_adaptive_item,
+    tri_test_information_curve,
+    validate_inep_item_quality,
+)
 from fsrs7_engine import PedagogicalEngine  # noqa: E402
 from kaggle_controller import KaggleGpuController, normalize_kaggle_base_url  # noqa: E402
 from r2_storage import CloudflareR2Storage  # noqa: E402
@@ -106,6 +123,39 @@ class MediaUploadRequest(BaseModel):
     ephemeral_live_frame: bool = False
     ocr_text: str = ""
     ocr_engine: str = ""
+
+
+class EnemTriScoreRequest(BaseModel):
+    answers: Dict[str, str] = Field(default_factory=dict)
+    items: Optional[List[Dict[str, Any]]] = None
+    d_constant: float = 1.0
+
+
+class EnemSimuladoCreateRequest(BaseModel):
+    title: Optional[str] = None
+    mode: str = "real"  # real | hybrid | ai_predictive | adaptive_tri
+    total_count: int = Field(default=180, ge=1, le=200)
+    areas: List[str] = Field(default_factory=lambda: ["LC", "CH", "CN", "MT"])
+    year: Optional[int] = None
+    language: str = "ingles"
+    user_id: str = "default"
+    seed: Optional[int] = None
+    include_questions: bool = False
+
+
+class EnemSimuladoSubmitRequest(BaseModel):
+    answers: Dict[str, str] = Field(default_factory=dict)
+    d_constant: float = 1.0
+
+
+class EnemItemGenerateRequest(BaseModel):
+    area: str = "MT"
+    co_habilidade: int = Field(default=15, ge=1, le=30)
+    difficulty_band: str = "media"
+    target_b: Optional[float] = None
+    topic_hint: str = ""
+    save_to_bank: bool = True
+    thinking: bool = True
 
 
 def _to_ws_url(base_http_url: str, ws_path: str = "/ws/voice-loop") -> str:
@@ -460,6 +510,342 @@ def create_render_app(
             token = str(body.get("token", ""))
         ctrl.set_boot_progress("", "")
         return JSONResponse(await ctrl.stop_gpu(token))
+
+    # ---------------- ENEM Banco Real + TRI 3PL (EAP) + Engenharia Reversa BNI ----------------
+
+    @app.get("/enem/guide")
+    async def enem_guide() -> JSONResponse:
+        return JSONResponse({
+            "areas": ENEM_AREAS,
+            "five_cognitive_axes": INEP_FIVE_AXES,
+            "competence_bands": {
+                ar: [{"from_h": lo, "to_h": hi, "competence": c, "description": desc} for lo, hi, c, desc in rows]
+                for ar, rows in INEP_COMPETENCE_BANDS.items()
+            },
+            "distractor_taxonomy": DISTRACTOR_TAXONOMY,
+            "bni_rules": INEP_BNI_RULES,
+        })
+
+    @app.get("/enem/exams")
+    async def enem_exams() -> JSONResponse:
+        exams = await db.fetch_enem_exams()
+        total_ingested = sum(int(e.get("ingested_question_count") or 0) for e in exams)
+        total_tri = sum(int(e.get("tri_calibrated_count") or 0) for e in exams)
+        return JSONResponse({
+            "count": len(exams),
+            "total_ingested_questions": total_ingested,
+            "total_tri_calibrated": total_tri,
+            "exams": exams,
+        })
+
+    @app.get("/enem/questions")
+    async def enem_questions(
+        year: Optional[int] = None,
+        area: Optional[str] = None,
+        co_habilidade: Optional[int] = None,
+        difficulty_band: Optional[str] = None,
+        language: Optional[str] = None,
+        q: Optional[str] = None,
+        include_ai: int = 1,
+        only_ai: int = 0,
+        only_calibrated: int = 0,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> JSONResponse:
+        rows = await db.fetch_enem_questions(
+            year=year,
+            area=area,
+            co_habilidade=co_habilidade,
+            difficulty_band=difficulty_band,
+            language=language,
+            search_text=q,
+            include_ai=bool(include_ai),
+            only_ai=bool(only_ai),
+            only_calibrated=bool(only_calibrated),
+            limit=limit,
+            offset=offset,
+        )
+        return JSONResponse({
+            "count": len(rows),
+            "limit": max(1, min(1000, limit)),
+            "offset": max(0, offset),
+            "questions": rows,
+        })
+
+    @app.get("/enem/questions/next")
+    async def enem_question_next(
+        area: str = "MT",
+        theta: float = 0.0,
+        last_habilidade: Optional[int] = None,
+        answered: str = "",
+        language: str = "ingles",
+    ) -> JSONResponse:
+        cands = await db.fetch_enem_questions(
+            area=area.upper(),
+            language=language,
+            only_calibrated=True,
+            limit=400,
+        )
+        answered_ids = [s.strip() for s in answered.split(",") if s.strip()]
+        pick = select_next_adaptive_item(
+            theta=theta,
+            candidates=cands,
+            answered_ids=answered_ids,
+            last_habilidade=last_habilidade,
+        )
+        if not pick:
+            return JSONResponse({"ok": False, "detail": "Nenhum item elegível encontrado."}, status_code=404)
+        return JSONResponse({"ok": True, "target_theta": theta, "target_score_enem": round(500.0 + 100.0 * theta, 1), "question": pick})
+
+    @app.post("/enem/tri/score")
+    async def enem_tri_score(body: EnemTriScoreRequest) -> JSONResponse:
+        items_map: Dict[str, Dict[str, Any]] = {}
+        if body.items:
+            for it in body.items:
+                qid = str(it.get("id") or "")
+                if qid:
+                    items_map[qid] = it
+        elif body.answers:
+            fetched = await db.fetch_enem_questions_by_ids(list(body.answers.keys()))
+            items_map = {str(it["id"]): it for it in fetched if it.get("id")}
+        if not items_map:
+            return JSONResponse({"ok": False, "detail": "Forneça `answers` com IDs válidos ou `items` explícitos."}, status_code=400)
+        res = score_simulado_by_area(items_map, body.answers, d=body.d_constant)
+        return JSONResponse({"ok": True, **res})
+
+    @app.post("/enem/simulado/create")
+    async def enem_simulado_create(body: EnemSimuladoCreateRequest) -> JSONResponse:
+        mode = body.mode if body.mode in ("real", "hybrid", "ai_predictive", "adaptive_tri") else "real"
+        blueprint = build_simulado_blueprint(
+            total_count=body.total_count,
+            areas=body.areas,
+            mode=mode,
+            seed=body.seed,
+        )
+        chosen: List[Dict[str, Any]] = []
+        pending_slots: List[Dict[str, Any]] = list(blueprint["slots"])
+        if mode != "ai_predictive" and db.configured:
+            pool: List[Dict[str, Any]] = []
+            for ar in blueprint["areas"].keys():
+                ar_rows = await db.fetch_enem_questions(
+                    year=body.year,
+                    area=ar,
+                    language=body.language,
+                    include_ai=(mode == "hybrid"),
+                    only_calibrated=(body.year is None),
+                    limit=600,
+                    columns=(
+                        "id,year,question_index,area,discipline,language,title,correct_alternative,"
+                        "is_canceled,co_habilidade,eixo_cognitivo,param_a,param_b,param_c,difficulty_band,is_ai_generated"
+                        if not body.include_questions
+                        else "*"
+                    ),
+                )
+                pool.extend(ar_rows)
+            chosen, pending_slots = select_items_for_blueprint(blueprint, pool, seed=body.seed)
+
+        sim_id = f"sim-{int(time.time() * 1000)}-{abs(hash((body.user_id, body.total_count, mode))) % 10000:04d}"
+        title = (body.title or f"Simulado ENEM ({mode.upper()} • {body.total_count} questões)").strip()[:120]
+        q_ids = [str(it["id"]) for it in chosen]
+        fit_curve = tri_test_information_curve(chosen) if chosen else []
+        record = {
+            "id": sim_id,
+            "user_id": body.user_id,
+            "title": title,
+            "mode": mode,
+            "target_count": int(body.total_count),
+            "areas": list(blueprint["areas"].keys()),
+            "question_ids": q_ids,
+            "blueprint": {
+                "areas": blueprint["areas"],
+                "difficulty_distribution": blueprint["difficulty_distribution"],
+                "note": blueprint["note"],
+                "pending_ai_slots_count": len(pending_slots),
+                "pending_ai_slots": pending_slots[:200],
+            },
+            "answers": {},
+            "tri_results": {},
+            "status": "open",
+        }
+        persisted = await db.upsert_enem_simulado(record)
+        resp_payload: Dict[str, Any] = {
+            "ok": True,
+            "simulado_id": sim_id,
+            "title": title,
+            "mode": mode,
+            "target_count": body.total_count,
+            "matched_real_count": len(chosen),
+            "pending_ai_slots_count": len(pending_slots),
+            "areas": blueprint["areas"],
+            "note": blueprint["note"],
+            "persisted": persisted,
+            "question_ids": q_ids,
+            "test_information_curve": fit_curve,
+            "next_ai_batch_hint": (
+                "Use POST /enem/items/generate com os slots pendentes (em lotes de 5–10 itens) para gerar itens inéditos sob demanda sem desperdício de GPU."
+                if pending_slots
+                else ""
+            ),
+        }
+        if body.include_questions:
+            resp_payload["questions"] = chosen
+        return JSONResponse(resp_payload)
+
+    @app.get("/enem/simulado/{simulado_id}")
+    async def enem_simulado_get(simulado_id: str, include_questions: int = 0) -> JSONResponse:
+        sim = await db.fetch_enem_simulado(simulado_id)
+        if not sim:
+            return JSONResponse({"ok": False, "detail": "Simulado não encontrado."}, status_code=404)
+        out = dict(sim)
+        if include_questions and sim.get("question_ids"):
+            qs = await db.fetch_enem_questions_by_ids(sim["question_ids"])
+            order = {qid: i for i, qid in enumerate(sim["question_ids"])}
+            qs.sort(key=lambda x: order.get(str(x.get("id")), 9999))
+            out["questions"] = qs
+        return JSONResponse({"ok": True, "simulado": out})
+
+    @app.post("/enem/simulado/{simulado_id}/submit")
+    async def enem_simulado_submit(simulado_id: str, body: EnemSimuladoSubmitRequest) -> JSONResponse:
+        sim = await db.fetch_enem_simulado(simulado_id)
+        if not sim:
+            return JSONResponse({"ok": False, "detail": "Simulado não encontrado."}, status_code=404)
+        q_ids = list(sim.get("question_ids") or body.answers.keys())
+        qs = await db.fetch_enem_questions_by_ids(q_ids)
+        items_map = {str(it["id"]): it for it in qs if it.get("id")}
+        tri_res = score_simulado_by_area(items_map, body.answers, d=body.d_constant)
+        merged_answers = dict(sim.get("answers") or {})
+        merged_answers.update(body.answers)
+        sim["answers"] = merged_answers
+        sim["tri_results"] = tri_res
+        sim["status"] = "completed"
+        await db.upsert_enem_simulado(sim)
+        return JSONResponse({"ok": True, "simulado_id": simulado_id, "tri_results": tri_res})
+
+    @app.post("/enem/items/generate")
+    async def enem_items_generate(body: EnemItemGenerateRequest) -> JSONResponse:
+        """Gera 1 item INÉDITO por engenharia reversa de questões reais do INEP via Modal Gemma 4 31B."""
+        ar = body.area.strip().upper()
+        if ar not in ENEM_AREAS:
+            return JSONResponse({"ok": False, "detail": "Área inválida. Use LC, CH, CN ou MT."}, status_code=400)
+        anchors = await db.fetch_enem_questions(
+            area=ar,
+            co_habilidade=body.co_habilidade,
+            difficulty_band=body.difficulty_band,
+            include_ai=False,
+            only_calibrated=True,
+            limit=3,
+        )
+        if not anchors:
+            anchors = await db.fetch_enem_questions(
+                area=ar,
+                co_habilidade=body.co_habilidade,
+                include_ai=False,
+                limit=3,
+            )
+        messages = build_inep_reverse_engineer_prompt(
+            area=ar,
+            co_habilidade=body.co_habilidade,
+            difficulty_band=body.difficulty_band,
+            target_b=body.target_b,
+            anchor_items=anchors,
+            topic_hint=body.topic_hint,
+        )
+        target = await _resolve_upstream_url()
+        if not target:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "detail": "GPU indisponível. Retornando prompt de engenharia reversa pronto.",
+                    "skill": describe_skill(ar, body.co_habilidade),
+                    "anchor_ids": [a["id"] for a in anchors],
+                    "prompt_messages": messages,
+                },
+                status_code=503,
+            )
+
+        t0 = time.monotonic()
+        raw_reply_parts: List[str] = []
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=45.0)) as client:
+                async with client.stream(
+                    "POST",
+                    f"{target}/chat/stream",
+                    json={"messages": messages, "thinking": body.thinking, "track": "general"},
+                ) as up:
+                    if up.status_code != 200:
+                        txt = (await up.aread()).decode("utf-8", errors="replace")[:300]
+                        return JSONResponse({"ok": False, "detail": f"Upstream HTTP {up.status_code}: {txt}"}, status_code=502)
+                    async for line in up.aiter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        with suppress(Exception):
+                            ev = json.loads(line[6:])
+                            if ev.get("type") == "content":
+                                raw_reply_parts.append(str(ev.get("delta") or ""))
+        finally:
+            eco.record_l40s(time.monotonic() - t0)
+
+        raw_reply = "".join(raw_reply_parts).strip()
+        parsed = parse_generated_item_json(raw_reply)
+        if not parsed:
+            return JSONResponse(
+                {"ok": False, "detail": "O modelo não retornou JSON válido.", "raw_preview": raw_reply[:500]},
+                status_code=422,
+            )
+        audit = validate_inep_item_quality(parsed)
+        est_b = float(parsed.get("estimated_param_b") if parsed.get("estimated_param_b") is not None else (body.target_b or 0.15))
+        item_id = f"enem-ai-{ar.lower()}-h{body.co_habilidade:02d}-{int(time.time() * 1000)}"
+        corr = str(parsed.get("correct_alternative") or "").strip().upper()
+        alts_norm = [
+            {
+                "letter": str(a.get("letter") or "").strip().upper(),
+                "text": str(a.get("text") or "").strip(),
+                "file": "",
+                "is_correct": str(a.get("letter") or "").strip().upper() == corr,
+            }
+            for a in (parsed.get("alternatives") or [])[:5]
+        ]
+        db_row = {
+            "id": item_id,
+            "year": 2025,
+            "question_index": 900 + (int(time.time()) % 9000),
+            "area": ar,
+            "discipline": ENEM_AREAS[ar]["name"],
+            "language": "",
+            "caderno_cor": "IA-PREDITIVO",
+            "title": str(parsed.get("title") or f"Item Inédito {ar} H{body.co_habilidade}")[:180],
+            "context": str(parsed.get("context") or "").strip(),
+            "alternatives_intro": str(parsed.get("alternatives_intro") or "").strip(),
+            "alternatives": alts_norm,
+            "correct_alternative": corr if corr in ("A", "B", "C", "D", "E") else "",
+            "is_canceled": False,
+            "files": [],
+            "image_descriptions": [],
+            "co_habilidade": body.co_habilidade,
+            "param_a": 1.75,
+            "param_b": round(est_b, 3),
+            "param_c": 0.20,
+            "difficulty_band": classify_difficulty_band(est_b),
+            "distractor_rationales": {
+                **(parsed.get("distractor_rationales") or {}),
+                "_resolution": str(parsed.get("resolution_steps") or ""),
+                "_predicted_trend_reason": str(parsed.get("predicted_trend_reason") or ""),
+            },
+            "is_ai_generated": True,
+            "anchor_question_ids": [a["id"] for a in anchors],
+            "source": "ai-reverse-engineered/gemma-4-31b-heretic",
+        }
+        saved = False
+        if body.save_to_bank and audit["passed"] and db.configured:
+            saved = await db.upsert_enem_question(db_row)
+        return JSONResponse({
+            "ok": True,
+            "saved": saved,
+            "audit": audit,
+            "skill": describe_skill(ar, body.co_habilidade),
+            "anchor_ids": [a["id"] for a in anchors],
+            "item": db_row,
+        })
 
     # ---------------- FSRS-7 + BKT/Graph-KT (100% CPU · $0 GPU!) ----------------
 
