@@ -3,8 +3,13 @@ const state = {
   conversationId: `conv-${Date.now()}`,
   mode: localStorage.getItem('chatbot_mode') || 'fast',
   voice: localStorage.getItem('chatbot_voice') || 'fem',
+  track: localStorage.getItem('chatbot_track') || 'general',
+  activeKcId: null,
+  nextKc: null,
   handsFreeActive: false,
   gpuOnline: false,
+  gpuProvider: '',
+  gpuSavingsPct: 100,
   gpuUptimeSec: 0,
   ws: null,
   activeTurnId: 0,
@@ -33,6 +38,11 @@ const els = {
   historyList: document.getElementById('history-list'),
   voiceFem: document.getElementById('voice-fem'),
   voiceMale: document.getElementById('voice-male'),
+  trackBtns: Array.from(document.querySelectorAll('.track-grid [data-track]')),
+  fsrsNextCard: document.getElementById('fsrs-next-card'),
+  fsrsTitle: document.getElementById('fsrs-title'),
+  fsrsMeta: document.getElementById('fsrs-meta'),
+  fsrsStudyBtn: document.getElementById('fsrs-study-btn'),
   gpuPill: document.getElementById('gpu-pill'),
   gpuDot: document.getElementById('gpu-dot'),
   gpuPillText: document.getElementById('gpu-pill-text'),
@@ -230,7 +240,7 @@ function ensureVoiceWebSocket() {
     const ws = new WebSocket(`${proto}//${location.host}/ws/voice-loop?conversation_id=${encodeURIComponent(state.conversationId)}`);
     state.ws = ws;
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'start', mode: state.mode, voice: state.voice }));
+      ws.send(JSON.stringify({ type: 'start', mode: state.mode, voice: state.voice, track: state.track }));
       resolve(ws);
     };
     ws.onerror = (err) => reject(err);
@@ -500,6 +510,8 @@ async function sendTextMessage(overrideText = null) {
         conversation_id: state.conversationId,
         messages: [{ role: 'user', content: text }],
         thinking: state.mode === 'thinking',
+        track: state.track,
+        ...(state.activeKcId ? { kc_id: state.activeKcId } : {}),
       }),
     });
     if (!resp.ok || !resp.body) {
@@ -551,20 +563,70 @@ function fmtClock(sec) {
 
 async function refreshGpuStatus() {
   try {
-    const r = await fetch('/gpu/status');
+    const r = await fetch('/gpu/status?passive=1');
     const d = await r.json();
     state.gpuOnline = Boolean(d.active);
+    state.gpuProvider = String(d.provider || '');
     state.gpuUptimeSec = d.uptime_seconds || 0;
-    els.gpuDot.className = `dot ${state.gpuOnline ? 'on' : 'off'}`;
-    els.gpuPillText.textContent = state.gpuOnline
-      ? `GPU KAGGLE: ATIVA • ${fmtClock(state.gpuUptimeSec)}`
-      : (d.kaggle_session_state === 'QUEUED'
-          ? 'GPU KAGGLE: NA FILA (QUEUED)'
-          : (d.kaggle_session_state === 'RUNNING' ? 'GPU KAGGLE: INICIANDO...' : 'GPU KAGGLE: DESLIGADA'));
+    const isModal = state.gpuProvider.startsWith('modal');
+    if (typeof d.economy?.savings_pct === 'number') {
+      state.gpuSavingsPct = Math.round(d.economy.savings_pct);
+    } else if (typeof d.savings_pct === 'number') {
+      state.gpuSavingsPct = Math.round(d.savings_pct);
+    }
+    if (isModal) {
+      const warm = Boolean(d.warm || d.state === 'warm' || state.gpuOnline);
+      els.gpuDot.className = `dot ${warm ? 'on' : 'standby'}`;
+      els.gpuPillText.textContent = warm
+        ? `MODAL L40S: ATIVA • ${fmtClock(state.gpuUptimeSec)}`
+        : `MODAL ECO: STANDBY (${state.gpuSavingsPct}% eco)`;
+      els.powerBtn.className = `power-btn ${warm ? 'on' : 'off'}`;
+      els.powerBtn.textContent = warm ? 'Desligar GPU' : 'Aquecer GPU';
+    } else {
+      els.gpuDot.className = `dot ${state.gpuOnline ? 'on' : 'off'}`;
+      els.gpuPillText.textContent = state.gpuOnline
+        ? `GPU KAGGLE: ATIVA • ${fmtClock(state.gpuUptimeSec)}`
+        : (d.kaggle_session_state === 'QUEUED'
+            ? 'GPU KAGGLE: NA FILA (QUEUED)'
+            : (d.kaggle_session_state === 'RUNNING' ? 'GPU KAGGLE: INICIANDO...' : 'GPU KAGGLE: DESLIGADA'));
+      els.powerBtn.className = `power-btn ${state.gpuOnline ? 'on' : 'off'}`;
+      els.powerBtn.textContent = state.gpuOnline ? 'Desligar GPU' : 'Ligar GPU';
+    }
     els.gpuPill.title = d.reason || '';
-    els.powerBtn.className = `power-btn ${state.gpuOnline ? 'on' : 'off'}`;
-    els.powerBtn.textContent = state.gpuOnline ? 'Desligar GPU' : 'Ligar GPU';
     if (d.kaggle_llm_url && !els.cfgUrl.value) els.cfgUrl.value = d.kaggle_llm_url;
+  } catch {}
+}
+
+function syncTrackUi() {
+  for (const btn of els.trackBtns || []) {
+    btn.classList.toggle('active', btn.dataset.track === state.track);
+  }
+  if (state.track === 'general' && els.fsrsNextCard) {
+    els.fsrsNextCard.classList.add('hidden');
+  }
+}
+
+async function loadFsrsNext() {
+  if (!els.fsrsNextCard) return;
+  if (state.track === 'general') {
+    els.fsrsNextCard.classList.add('hidden');
+    return;
+  }
+  try {
+    const r = await fetch(`/fsrs/dashboard?track=${encodeURIComponent(state.track)}`);
+    if (!r.ok) return;
+    const d = await r.json();
+    const next = d.next_kc;
+    state.nextKc = next || null;
+    if (!next) {
+      els.fsrsNextCard.classList.add('hidden');
+      return;
+    }
+    els.fsrsTitle.textContent = next.title || next.kc_id;
+    const masteryPct = Math.round((Number(next.p_mastery || 0)) * 100);
+    const dueCount = Number(d.summary?.due_count ?? 0);
+    els.fsrsMeta.textContent = `P(L) ${masteryPct}% • ${dueCount} vencido(s) • ${next.subject || state.track.toUpperCase()}`;
+    els.fsrsNextCard.classList.remove('hidden');
   } catch {}
 }
 
@@ -608,8 +670,28 @@ function syncVoiceUi() {
   els.voiceMale.classList.toggle('active', state.voice === 'male');
 }
 
-els.menuBtn.onclick = () => { els.drawer.classList.remove('hidden'); loadHistory(); };
+els.menuBtn.onclick = () => { els.drawer.classList.remove('hidden'); loadHistory(); loadFsrsNext(); };
 els.closeDrawer.onclick = () => els.drawer.classList.add('hidden');
+for (const btn of els.trackBtns || []) {
+  btn.onclick = () => {
+    state.track = btn.dataset.track || 'general';
+    if (state.track === 'general') state.activeKcId = null;
+    localStorage.setItem('chatbot_track', state.track);
+    syncTrackUi();
+    loadFsrsNext();
+    if (state.ws?.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ type: 'config_update', track: state.track }));
+    }
+  };
+}
+if (els.fsrsStudyBtn) {
+  els.fsrsStudyBtn.onclick = () => {
+    if (!state.nextKc) return;
+    state.activeKcId = state.nextKc.kc_id;
+    els.drawer.classList.add('hidden');
+    sendTextMessage(`Me ensine "${state.nextKc.title}" pelo método Feynman em 3 passos e faça 1 pergunta diagnóstica.`);
+  };
+}
 els.newChatBtn.onclick = () => {
   state.conversationId = `conv-${Date.now()}`;
   els.chatStream.innerHTML = '';
@@ -687,7 +769,9 @@ els.powerBtn.onclick = async () => {
           await refreshGpuStatus();
         }
       } else {
-        els.gpuPillText.textContent = 'GPU KAGGLE: NA FILA (QUEUED)';
+        els.gpuPillText.textContent = state.gpuProvider.startsWith('modal')
+          ? 'MODAL L40S: AQUECENDO...'
+          : 'GPU KAGGLE: NA FILA (QUEUED)';
         setTimeout(refreshGpuStatus, 2500);
       }
     } catch (err) {
@@ -698,11 +782,13 @@ els.powerBtn.onclick = async () => {
 
 syncModeUi();
 syncVoiceUi();
+syncTrackUi();
 refreshGpuStatus();
 setInterval(() => {
   if (state.gpuOnline) {
     state.gpuUptimeSec += 1;
-    els.gpuPillText.textContent = `GPU KAGGLE: ATIVA • ${fmtClock(state.gpuUptimeSec)}`;
+    const prefix = state.gpuProvider.startsWith('modal') ? 'MODAL L40S' : 'GPU KAGGLE';
+    els.gpuPillText.textContent = `${prefix}: ATIVA • ${fmtClock(state.gpuUptimeSec)}`;
   }
 }, 1000);
 setInterval(refreshGpuStatus, 15000);

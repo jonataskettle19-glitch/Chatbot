@@ -705,6 +705,57 @@ textarea#prompt-input::placeholder {
   padding: 0 18px;
 }
 
+.track-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.track-grid .seg-btn {
+  font-size: 12.5px;
+  padding: 0 6px;
+}
+
+.fsrs-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 16px;
+  background: var(--elevated);
+  border: 0.5px solid var(--hairline);
+}
+
+.fsrs-kicker {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--blue);
+}
+
+.fsrs-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.3;
+}
+
+.fsrs-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.fsrs-action {
+  margin-top: 2px;
+  width: 100%;
+  font-size: 13px;
+}
+
+.dot.standby {
+  background: var(--blue);
+  box-shadow: 0 0 8px rgba(100, 210, 255, 0.55);
+}
+
 .hidden {
   display: none !important;
 }

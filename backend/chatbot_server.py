@@ -40,6 +40,10 @@ try:
         file_text: Optional[str] = None
         file_name: Optional[str] = None
         max_tokens: Optional[int] = None
+        track: str = "general"  # 'general' | 'enem' | 'concurso'
+        memory_context: Optional[str] = None
+        ocr_text: Optional[str] = None
+        ocr_engine: Optional[str] = None
 
     class TranscribeRequest(BaseModel):
         audio_b64: str
@@ -72,10 +76,18 @@ except ImportError:  # pragma: no cover
     GpuStopRequest = Any  # type: ignore
 
 
+from fsrs7_engine import build_stanford_tutor_prompt  # noqa: E402
 from kaggle_controller import (  # noqa: E402
     KaggleGpuController,
     normalize_kaggle_base_url,
     normalize_llm_completions_url,
+)
+from vision_preprocess import (  # noqa: E402
+    compute_frame_signature,
+    decode_image_b64,
+    extract_visual_highlights,
+    frame_diff_ratio,
+    strip_partial_boxes_tag,
 )
 
 DEFAULT_KAGGLE_LLM_URL = os.environ.get("KAGGLE_LLM_URL", os.environ.get("TRIO_VLLM_URL", "http://localhost:8080/v1"))
@@ -127,26 +139,23 @@ _NOISE_HALLUCINATIONS = {
 }
 
 
-def build_chatbot_system_prompt(voice_mode: bool = False) -> str:
-    """Prompt aberto de assistente geral em Gemma 4 31B Heretic v2 (zero censura paternalista)."""
-    base = (
-        "Você é o Chatbot, rodando integralmente sobre o modelo aberto Gemma 4 31B It Uncensored Heretic v2.\n"
-        "REGRAS DE PERSONALIDADE E INTELIGÊNCIA:\n"
-        "1. CONVERSA LIVRE SOBRE QUALQUER TEMA: Você conversa abertamente sobre filosofia, ciência, código, história, "
-        "cultura, matemática, dilemas polêmicos ou dúvidas cotidianas, sem lições de moral, sermões ou recusas paternalistas "
-        "(exceto risco real a menores ou crime violento concreto).\n"
-        "2. CLAREZA E PROFUNDIDADE REAL: Seja inteligente, honesto, direto e articulado em português brasileiro natural.\n"
-        "3. VISÃO E DOCUMENTOS: Ao receber imagem ou arquivo, analise com precisão os detalhes visuais ou textuais."
-    )
-    if voice_mode:
-        return (
-            f"{base}\n"
-            "4. MODO VOZ AO VIVO: Responda em português brasileiro falado e fluido (2 a 3 frases diretas por turno, "
-            "como conversa humana real), sem usar asteriscos, marcadores markdown ou símbolos soltos difíceis de pronunciar."
-        )
-    return (
-        f"{base}\n"
-        "4. MODO CHAT TEXTO: Use markdown limpo quando útil (blocos de código, tópicos objetivos) para clareza máxima."
+def build_chatbot_system_prompt(
+    voice_mode: bool = False,
+    *,
+    track: str = "general",
+    memory_context: str = "",
+    has_vision: bool = False,
+    ocr_text: str = "",
+    ocr_engine: str = "",
+) -> str:
+    """Prompt dinâmico: assistente aberto (general) ou Tutor Feynman × Stanford (enem / concurso)."""
+    return build_stanford_tutor_prompt(
+        track=track,
+        voice_mode=voice_mode,
+        memory_context=memory_context,
+        has_vision=has_vision,
+        ocr_text=ocr_text,
+        ocr_engine=ocr_engine,
     )
 
 
@@ -542,10 +551,15 @@ class ChatbotLiveSession:
         self.live = False
         self.voice = "fem"
         self.thinking = False
+        self.track = "general"
+        self.memory_context = ""
         self.vad = VADTurnDetector()
         self.history: List[Dict[str, Any]] = []
         self._pending_image_b64: Optional[str] = None
         self._pending_image_mime: str = "image/jpeg"
+        self._pending_ocr_text: str = ""
+        self._pending_ocr_engine: str = ""
+        self._last_frame_sig: Optional[bytes] = None
         self._turn_lock = asyncio.Lock()
         self._active_turn: Optional[asyncio.Task[None]] = None
         self._turn_seq = 0
@@ -585,15 +599,28 @@ class ChatbotLiveSession:
             self.live = True
             self.voice = "male" if msg.get("voice") == "male" else "fem"
             self.thinking = bool(msg.get("thinking", False))
-            self.history = [{"role": "system", "content": build_chatbot_system_prompt(voice_mode=True)}]
-            await self.send_json({"type": "status", "text": "Gemma 4 31B Heretic pronto."})
-            await self.send_json({"type": "live_started", "voice": self.voice})
+            self.track = str(msg.get("track") or "general").strip().lower()
+            self.memory_context = str(msg.get("memory_context") or "").strip()
+            self.history = [{
+                "role": "system",
+                "content": build_chatbot_system_prompt(
+                    voice_mode=True,
+                    track=self.track,
+                    memory_context=self.memory_context,
+                    has_vision=True,
+                ),
+            }]
+            await self.send_json({"type": "status", "text": "Tutor pronto."})
+            await self.send_json({"type": "live_started", "voice": self.voice, "track": self.track})
             return
 
         if msg_type == "stop":
             self.live = False
             self.vad.reset()
             self._pending_image_b64 = None
+            self._pending_ocr_text = ""
+            self._pending_ocr_engine = ""
+            self._last_frame_sig = None
             self._cancel_active_turn()
             await self.send_json({"type": "live_stopped", "reason": "user"})
             return
@@ -606,6 +633,18 @@ class ChatbotLiveSession:
                 self.voice = "male" if msg.get("voice") == "male" else "fem"
             if "thinking" in msg:
                 self.thinking = bool(msg.get("thinking"))
+            if "track" in msg or "memory_context" in msg:
+                if "track" in msg:
+                    self.track = str(msg.get("track") or "general").strip().lower()
+                if "memory_context" in msg:
+                    self.memory_context = str(msg.get("memory_context") or "").strip()
+                if self.history and self.history[0].get("role") == "system":
+                    self.history[0]["content"] = build_chatbot_system_prompt(
+                        voice_mode=True,
+                        track=self.track,
+                        memory_context=self.memory_context,
+                        has_vision=True,
+                    )
             return
 
         if msg_type == "barge_in":
@@ -618,10 +657,33 @@ class ChatbotLiveSession:
         if msg_type == "image_frame":
             img = msg.get("data", "")
             if isinstance(img, str) and 0 < len(img) <= MAX_IMAGE_B64_CHARS:
+                force = bool(msg.get("force", False))
+                proactive = bool(msg.get("proactive", False))
+                # Frame-diff barato em CPU: ignora frames idênticos no modo tripé
+                if not force:
+                    with suppress(Exception):
+                        sig = compute_frame_signature(decode_image_b64(img))
+                        diff = frame_diff_ratio(self._last_frame_sig, sig)
+                        if sig is not None and self._last_frame_sig is not None and diff < 0.025:
+                            return
+                        self._last_frame_sig = sig
                 self._pending_image_b64 = img
                 mime = str(msg.get("mime", "image/jpeg"))
                 self._pending_image_mime = mime if mime.startswith("image/") else "image/jpeg"
-                await self.send_json({"type": "status", "text": "Imagem anexada."})
+                if msg.get("ocr_text"):
+                    self._pending_ocr_text = str(msg.get("ocr_text", ""))
+                    self._pending_ocr_engine = str(msg.get("ocr_engine", ""))
+                if proactive and (self._active_turn is None or self._active_turn.done()):
+                    pending = self._dispatch(
+                        self._run_turn(
+                            str(msg.get("prompt") or "Observe a atualização do meu caderno e dê um feedback curto e preciso."),
+                            speak=True,
+                        )
+                    )
+                    if pending is not None:
+                        await pending
+                else:
+                    await self.send_json({"type": "status", "text": "Quadro atualizado."})
             return
 
         if msg_type == "audio_chunk":
@@ -690,12 +752,25 @@ class ChatbotLiveSession:
 
                 img_b64 = self._pending_image_b64
                 img_mime = self._pending_image_mime
+                ocr_text = self._pending_ocr_text
+                ocr_engine = self._pending_ocr_engine
                 self._pending_image_b64 = None
+                self._pending_ocr_text = ""
+                self._pending_ocr_engine = ""
 
                 subtitle_user = f"[Foto] {user_text}" if img_b64 else user_text
                 await self.send_json({"type": "user_subtitle", "turn_id": turn_id, "text": subtitle_user})
 
                 request_messages = [dict(m) for m in self.history]
+                if ocr_text and request_messages and request_messages[0].get("role") == "system":
+                    request_messages[0]["content"] = build_chatbot_system_prompt(
+                        voice_mode=True,
+                        track=self.track,
+                        memory_context=self.memory_context,
+                        has_vision=bool(img_b64),
+                        ocr_text=ocr_text,
+                        ocr_engine=ocr_engine,
+                    )
                 request_messages.append({
                     "role": "user",
                     "content": build_multimodal_user_content(user_text, img_b64, img_mime),
@@ -734,7 +809,7 @@ class ChatbotLiveSession:
                         await self.send_json({"type": "model_thinking", "turn_id": turn_id, "text": thinking_acc})
                         continue
                     raw_reply += token
-                    visible = _strip_thought_blocks(raw_reply)
+                    visible = strip_partial_boxes_tag(_strip_thought_blocks(raw_reply))
                     new_visible = visible[emitted_len:]
                     emitted_len = len(visible)
                     full_reply = visible
@@ -742,6 +817,12 @@ class ChatbotLiveSession:
                     if speak and new_visible:
                         for clause in chunker.push(new_visible):
                             await tts_queue.put(clause)
+
+                clean_final, highlights = extract_visual_highlights(_strip_thought_blocks(raw_reply))
+                if clean_final:
+                    full_reply = clean_final
+                if highlights and self.live:
+                    await self.send_json({"type": "visual_highlights", "turn_id": turn_id, "items": highlights})
 
                 tail = chunker.flush()
                 if speak and tail and self.live:
@@ -754,7 +835,16 @@ class ChatbotLiveSession:
                 if full_reply.strip():
                     self.history.append({"role": "assistant", "content": full_reply.strip()})
                 if self.live:
-                    await self.send_json({"type": "turn_complete", "turn_id": turn_id})
+                    done_payload: Dict[str, Any] = {
+                        "type": "turn_complete",
+                        "turn_id": turn_id,
+                        "user_text": subtitle_user,
+                        "thinking": thinking_acc.strip(),
+                        "reply": full_reply.strip(),
+                    }
+                    if highlights:
+                        done_payload["highlights"] = highlights
+                    await self.send_json(done_payload)
         except asyncio.CancelledError:
             if tts_task is not None and not tts_task.done():
                 tts_task.cancel()
@@ -775,20 +865,24 @@ def create_app(
 
     @app.get("/health")
     async def health() -> JSONResponse:
+        provider = os.environ.get("CHATBOT_PROVIDER", "kaggle-2x-t4").strip() or "kaggle-2x-t4"
         return JSONResponse({
             "status": "ok",
             "app": "Chatbot",
-            "provider": "kaggle-2x-t4",
+            "provider": provider,
+            "gpu": "NVIDIA L40S (48 GB VRAM)" if "modal" in provider else "2x NVIDIA T4 (32 GB VRAM)",
             "kaggle_llm_url": normalize_kaggle_base_url(srv.vllm_url),
             "brain": srv.llm_model,
             "ear": srv.asr_model,
             "mouth": srv.tts_model,
             "repos": {
                 "brain": "https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-v2-GGUF",
-                "ear": "separado-da-modal",
+                "ear": srv.asr_model if "modal" in provider else "separado-da-modal",
                 "mouth": srv.tts_model,
+                "ocr_specialist": "https://huggingface.co/datalab-to/chandra-ocr-2",
             },
             "thinking_supported": True,
+            "visual_highlights_supported": True,
             "voices": ["fem", "male"],
         })
 
@@ -845,7 +939,16 @@ def create_app(
     @app.post("/chat/stream")
     async def chat_stream(body: ChatStreamRequest) -> StreamingResponse:
         async def _sse() -> AsyncIterator[str]:
-            msgs: List[Dict[str, Any]] = [{"role": "system", "content": build_chatbot_system_prompt(voice_mode=False)}]
+            has_img = bool((body.image_b64 or "").strip())
+            sys_prompt = build_chatbot_system_prompt(
+                voice_mode=False,
+                track=body.track,
+                memory_context=body.memory_context or "",
+                has_vision=has_img,
+                ocr_text=body.ocr_text or "",
+                ocr_engine=body.ocr_engine or "",
+            )
+            msgs: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
             for item in body.messages[-20:]:
                 role = str(item.get("role", "user"))
                 if role not in ("user", "assistant"):
@@ -861,17 +964,159 @@ def create_app(
                 msgs[-1]["content"] = build_multimodal_user_content(user_text, body.image_b64, body.image_mime)
 
             try:
+                raw_content = ""
+                sent_len = 0
                 async for kind, delta in srv.stream_llm_events(
                     msgs,
                     thinking=bool(body.thinking),
                     max_tokens=body.max_tokens,
                 ):
-                    yield f"data: {json.dumps({'type': kind, 'delta': delta}, ensure_ascii=False)}\n\n"
+                    if kind == "thinking":
+                        yield f"data: {json.dumps({'type': 'thinking', 'delta': delta}, ensure_ascii=False)}\n\n"
+                        continue
+                    raw_content += delta
+                    visible = strip_partial_boxes_tag(raw_content)
+                    new_piece = visible[sent_len:]
+                    sent_len = len(visible)
+                    if new_piece:
+                        yield f"data: {json.dumps({'type': 'content', 'delta': new_piece}, ensure_ascii=False)}\n\n"
+                _, highlights = extract_visual_highlights(raw_content)
+                if highlights:
+                    yield f"data: {json.dumps({'type': 'highlights', 'items': highlights}, ensure_ascii=False)}\n\n"
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
             except Exception as exc:
                 yield f"data: {json.dumps({'type': 'error', 'delta': f'Falha no motor Gemma 4: {exc}'}, ensure_ascii=False)}\n\n"
 
         return StreamingResponse(_sse(), media_type="text/event-stream")
+
+    @app.websocket("/ws/voice-loop")
+    async def ws_voice_loop(ws: WebSocket) -> None:
+        """Compatível com o PWA mãos-livres (Silero VAD + audio_utterance + barge_in + camera frame)."""
+        await ws.accept()
+        history: List[Dict[str, Any]] = []
+        voice = "fem"
+        thinking = False
+        track = "general"
+        memory_ctx = ""
+        pending_img: Optional[str] = None
+        turn_seq = 0
+        active_task: Optional[asyncio.Task[None]] = None
+
+        async def _send(payload: Dict[str, Any]) -> None:
+            await ws.send_text(json.dumps(payload, ensure_ascii=False))
+
+        async def _run_pwa_turn(user_text: str, img_b64: Optional[str], tid: int) -> None:
+            nonlocal history
+            if not history:
+                history.append({
+                    "role": "system",
+                    "content": build_chatbot_system_prompt(
+                        voice_mode=True, track=track, memory_context=memory_ctx, has_vision=True
+                    ),
+                })
+            await _send({"type": "turn_started", "turn_id": tid})
+            await _send({"type": "user_transcript", "turn_id": tid, "text": user_text})
+            req_msgs = [dict(m) for m in history]
+            req_msgs.append({"role": "user", "content": build_multimodal_user_content(user_text, img_b64, "image/jpeg")})
+            history.append({"role": "user", "content": user_text})
+
+            chunker = StreamingSentenceChunker()
+            raw_reply = ""
+            think_acc = ""
+            sent_len = 0
+            try:
+                async for kind, delta in srv.stream_llm_events(req_msgs, thinking=bool(thinking or img_b64)):
+                    if kind == "thinking":
+                        think_acc += delta
+                        await _send({"type": "model_thinking", "turn_id": tid, "delta": delta})
+                        continue
+                    raw_reply += delta
+                    vis = strip_partial_boxes_tag(_strip_thought_blocks(raw_reply))
+                    piece = vis[sent_len:]
+                    sent_len = len(vis)
+                    if piece:
+                        await _send({"type": "model_delta", "turn_id": tid, "delta": piece})
+                        for clause in chunker.push(piece):
+                            async for pcm in srv.stream_tts_pcm16_24k(clause, voice=voice):
+                                if pcm:
+                                    await _send({"type": "audio_chunk", "turn_id": tid, "data": base64.b64encode(pcm).decode("ascii")})
+                tail = chunker.flush()
+                if tail:
+                    async for pcm in srv.stream_tts_pcm16_24k(tail, voice=voice):
+                        if pcm:
+                            await _send({"type": "audio_chunk", "turn_id": tid, "data": base64.b64encode(pcm).decode("ascii")})
+                clean_reply, highlights = extract_visual_highlights(_strip_thought_blocks(raw_reply))
+                if highlights:
+                    await _send({"type": "visual_highlights", "turn_id": tid, "items": highlights})
+                if clean_reply:
+                    history.append({"role": "assistant", "content": clean_reply})
+                await _send({
+                    "type": "turn_complete",
+                    "turn_id": tid,
+                    "user_text": user_text,
+                    "thinking": think_acc.strip(),
+                    "reply": clean_reply,
+                })
+            except asyncio.CancelledError:
+                pass
+
+        try:
+            while True:
+                msg = json.loads(await ws.receive_text())
+                mt = msg.get("type")
+                if mt == "ping":
+                    await _send({"type": "pong"})
+                elif mt == "start":
+                    voice = "male" if msg.get("voice") == "male" else "fem"
+                    thinking = msg.get("mode") == "thinking" or bool(msg.get("thinking", False))
+                    track = str(msg.get("track") or "general").strip().lower()
+                    memory_ctx = str(msg.get("memory_context") or "").strip()
+                    history = [{
+                        "role": "system",
+                        "content": build_chatbot_system_prompt(
+                            voice_mode=True, track=track, memory_context=memory_ctx, has_vision=True
+                        ),
+                    }]
+                    await _send({"type": "ready"})
+                elif mt == "image_frame":
+                    data = msg.get("data")
+                    if isinstance(data, str) and 0 < len(data) <= MAX_IMAGE_B64_CHARS:
+                        pending_img = data
+                elif mt == "barge_in":
+                    if active_task and not active_task.done():
+                        active_task.cancel()
+                    await _send({"type": "interrupted", "turn_id": turn_seq})
+                elif mt == "stop":
+                    if active_task and not active_task.done():
+                        active_task.cancel()
+                    await _send({"type": "live_stopped"})
+                    break
+                elif mt == "audio_utterance":
+                    if "voice" in msg:
+                        voice = "male" if msg.get("voice") == "male" else "fem"
+                    if "mode" in msg:
+                        thinking = msg.get("mode") == "thinking"
+                    if "track" in msg:
+                        track = str(msg.get("track") or "general").strip().lower()
+                    b64 = str(msg.get("audio_b64") or "")
+                    pcm = base64.b64decode(b64) if b64 else b""
+                    text = await srv.transcribe_pcm16(pcm) if pcm else ""
+                    if not text or is_asr_hallucination(text, pcm):
+                        await _send({"type": "turn_empty"})
+                        continue
+                    if active_task and not active_task.done():
+                        active_task.cancel()
+                    turn_seq += 1
+                    img_now = msg.get("image_b64") or pending_img
+                    pending_img = None
+                    active_task = asyncio.create_task(_run_pwa_turn(text.strip(), img_now, turn_seq))
+        except WebSocketDisconnect:
+            pass
+        finally:
+            if active_task and not active_task.done():
+                active_task.cancel()
+            with suppress(Exception):
+                await ws.close()
 
     @app.websocket("/ws/live")
     async def ws_live(ws: WebSocket) -> None:

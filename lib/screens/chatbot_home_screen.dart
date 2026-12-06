@@ -17,6 +17,7 @@ import '../theme/chatbot_motion.dart';
 import '../theme/chatbot_tokens.dart';
 import '../widgets/chat_message_bubble.dart';
 import '../widgets/chatbot_emblem.dart';
+import '../widgets/fsrs_study_sheet.dart';
 import '../widgets/grok_composer.dart';
 import '../widgets/spring_pressable.dart';
 import 'chatbot_live_screen.dart';
@@ -60,9 +61,13 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   bool _asrInFlight = false;
   bool _gpuOnline = false;
   bool _wakingGpu = false;
+  bool _isModalProvider = false;
+  double _gpuSavingsPct = 0.0;
   int _gpuSessionSeconds = 0;
   String _gpuSessionState = '';
   String _gpuStatusLabel = 'GPU KAGGLE: DESLIGADA';
+  String? _activeKcId;
+  String? _activeKcTitle;
   ChatbotHealthInfo? _healthInfo;
   Future<bool>? _activeWakeFuture;
   String _dictationPreview = '';
@@ -302,12 +307,19 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
         if (directCheck.active && directCheck.health != null) {
           _healthInfo = directCheck.health;
           _startSessionTimers(directCheck.health!.uptimeSeconds);
+          final bool isModal = directCheck.isModal;
           if (mounted) {
             setState(() {
               _gpuOnline = true;
               _wakingGpu = false;
-              _gpuSessionState = 'ACTIVE';
-              _gpuStatusLabel = 'GPU KAGGLE: ATIVA';
+              _isModalProvider = isModal;
+              _gpuSavingsPct = directCheck.savingsPct;
+              _gpuSessionState = isModal ? (directCheck.warm ? 'ACTIVE' : 'STANDBY') : 'ACTIVE';
+              _gpuStatusLabel = isModal
+                  ? (directCheck.warm
+                      ? 'MODAL L40S: ATIVA'
+                      : 'MODAL ECO: STANDBY (${directCheck.savingsPct.round()}% eco)')
+                  : 'GPU KAGGLE: ATIVA';
             });
           }
           return true;
@@ -955,9 +967,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       isUser: false,
       text: '',
       statusText: _gpuOnline
-          ? 'Conectando ao Gemma 4 31B Heretic...'
+          ? (_isModalProvider ? 'Gerando na Modal L40S...' : 'Conectando ao Gemma 4 31B Heretic...')
           : 'Acordando Gemma 4 31B Heretic na GPU...',
       isStreaming: true,
+      kcId: _settings.studyTrack == StudyTrack.general ? null : _activeKcId,
     );
 
     setState(() {
@@ -1014,6 +1027,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       imageMime: currentAtt?.imageMime ?? 'image/jpeg',
       fileName: currentAtt?.fileName,
       fileText: currentAtt?.fileText,
+      track: _settings.studyTrack.apiValue,
+      kcId: _activeKcId,
+      useChandraOcr: _settings.useChandraOcr && currentAtt?.imageBytes != null,
+      saveToR2: _settings.saveMediaToR2 && currentAtt?.imageBytes != null,
       ensureWarm: false,
       onStatus: (String s) {
         if (mounted) {
@@ -1027,7 +1044,15 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
         if (!mounted) return;
         setState(() {
           _gpuOnline = true;
-          if (evt.type == 'thinking') {
+          if (evt.type == 'ocr') {
+            assistantMsg.ocrText = evt.delta;
+            assistantMsg.ocrEngine = evt.ocrEngine;
+          } else if (evt.type == 'highlights' && evt.highlights.isNotEmpty) {
+            assistantMsg.highlights = evt.highlights;
+            if (userMsg.imageBytes != null) {
+              userMsg.highlights = evt.highlights;
+            }
+          } else if (evt.type == 'thinking') {
             assistantMsg.statusText = '';
             assistantMsg.thinking += evt.delta;
             assistantMsg.thinkingMs = watch.elapsedMilliseconds;
@@ -1106,7 +1131,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     );
   }
 
-  Future<void> _openLiveVoice() async {
+  Future<void> _openLiveVoice({bool startWithCamera = false}) async {
     _stopSpeaking();
     await Navigator.of(context).push<List<ChatMessage>>(
       CupertinoPageRoute<List<ChatMessage>>(
@@ -1114,6 +1139,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
           settings: _settings,
           onSettingsChanged: _updateSettings,
           initialMessages: _activeChat.messages,
+          startWithCamera: startWithCamera,
+          activeKcId: _activeKcId,
+          activeKcTitle: _activeKcTitle,
           onMessagesSynced: (List<ChatMessage> synced) {
             if (!mounted) return;
             setState(() {
@@ -1127,6 +1155,74 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       ),
     );
     _saveActiveChatToHistory();
+  }
+
+  void _openFsrsSheet() {
+    if (_scaffoldKey.currentState?.isDrawerOpen == true) {
+      Navigator.of(context).pop();
+    }
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (BuildContext ctx) => FsrsStudySheet(
+        serverUrl: _settings.serverUrl,
+        initialTrack: _settings.studyTrack,
+        onTrackChanged: (StudyTrack next) {
+          _updateSettings(_settings.copyWith(studyTrack: next));
+          if (next == StudyTrack.general && mounted) {
+            setState(() {
+              _activeKcId = null;
+              _activeKcTitle = null;
+            });
+          }
+        },
+        onStudyKc: (FsrsKcItem kc) {
+          setState(() {
+            _activeKcId = kc.kcId;
+            _activeKcTitle = kc.title;
+          });
+          unawaited(
+            _sendMessage(
+              'Me ensine "${kc.title}" (${kc.area}) pelos primeiros princípios usando o método Feynman e faça uma pergunta rápida de recuperação ativa antes de avançar.',
+            ),
+          );
+        },
+        onOpenLiveCamera: (FsrsKcItem? kc) {
+          if (kc != null) {
+            setState(() {
+              _activeKcId = kc.kcId;
+              _activeKcTitle = kc.title;
+            });
+          }
+          unawaited(_openLiveVoice(startWithCamera: true));
+        },
+      ),
+    );
+  }
+
+  Future<void> _rateMessageFsrs(ChatMessage msg, int rating) async {
+    final String? kid = msg.kcId;
+    if (kid == null || kid.isEmpty) return;
+    setState(() => msg.ratedValue = rating);
+    final ({bool ok, String intervalDisplay, String? weakPrereqTitle, String message}) res =
+        await ChatbotApiClient.submitFsrsReview(
+      _settings.serverUrl,
+      kcId: kid,
+      rating: rating,
+      source: 'chat',
+    );
+    if (!mounted) return;
+    if (res.ok) {
+      _showNotice(
+        res.weakPrereqTitle != null
+            ? 'FSRS-7: próxima em ${res.intervalDisplay} · Base fraca: ${res.weakPrereqTitle}'
+            : 'FSRS-7: próxima revisão em ${res.intervalDisplay}',
+      );
+      _saveActiveChatToHistory();
+    } else {
+      _showNotice(res.message);
+    }
   }
 
   void _scrollToBottom() {
@@ -1266,6 +1362,11 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
                             !_settings.serverUrl.contains('localhost'),
                         onTap: _showServerSettingsDialog,
                       ),
+                      const SizedBox(width: 8),
+                      _FsrsPillButton(
+                        track: _settings.studyTrack,
+                        onTap: _openFsrsSheet,
+                      ),
                     ],
                   ),
                 ),
@@ -1395,12 +1496,12 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
             onTap: () => unawaited(_pickImage(ImageSource.gallery)),
           ),
           _ActionChipPill(
-            icon: Icons.graphic_eq_rounded,
-            label: 'Conversar por voz',
-            subtitle: 'Em tempo real',
+            icon: Icons.videocam_outlined,
+            label: 'Câmera no caderno',
+            subtitle: 'Chandra OCR 2 + voz',
             accentColor: ChatbotColors.activeGreen,
             stacked: useGrid,
-            onTap: _openLiveVoice,
+            onTap: () => unawaited(_openLiveVoice(startWithCamera: true)),
           ),
         ];
 
@@ -1490,6 +1591,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
               (isLastAssistant && !msg.isStreaming && !_isSending)
                   ? () => _regenerateAssistantAt(index)
                   : null,
+          onRateFsrs: (!msg.isUser && !msg.isStreaming && msg.kcId != null)
+              ? (int r) => unawaited(_rateMessageFsrs(msg, r))
+              : null,
         );
       },
     );
@@ -1604,6 +1708,57 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
                             ),
                           ),
                     contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              const Text('TUTOR FSRS-7 (MEMÓRIA)', style: ChatbotType.sectionHeader),
+              const SizedBox(height: 8),
+              SpringPressable(
+                onTap: _openFsrsSheet,
+                expandWidth: true,
+                pressedScale: 0.97,
+                hapticStyle: HigHaptic.light,
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+                  decoration: ShapeDecoration(
+                    color: ChatbotColors.surfaceElevated,
+                    shape: higSquircle(
+                      14,
+                      side: BorderSide(
+                        color: _settings.studyTrack == StudyTrack.general
+                            ? ChatbotColors.hairline
+                            : ChatbotColors.systemBlue.withAlpha(110),
+                        width: 0.6,
+                      ),
+                    ),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      const Icon(Icons.hub_outlined, size: 18, color: ChatbotColors.thinkingAccent),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              _settings.studyTrack == StudyTrack.general
+                                  ? 'Ativar ENEM / Concurso'
+                                  : 'Trilha ${_settings.studyTrack.label} ativa',
+                              style: ChatbotType.subhead,
+                            ),
+                            Text(
+                              _isModalProvider
+                                  ? 'Modal Eco • ${_gpuSavingsPct.round()}% economia GPU'
+                                  : 'FSRS-7 (34 params) + BKT/DAG',
+                              style: ChatbotType.caption,
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Icon(Icons.chevron_right_rounded, size: 18, color: ChatbotColors.secondary),
+                    ],
                   ),
                 ),
               ),
@@ -2059,6 +2214,61 @@ class _KagglePowerButton extends StatelessWidget {
               maxLines: 1,
               softWrap: false,
               style: ChatbotType.caption.copyWith(color: ink, fontWeight: FontWeight.w600),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _FsrsPillButton extends StatelessWidget {
+  const _FsrsPillButton({
+    required this.track,
+    required this.onTap,
+  });
+
+  final StudyTrack track;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool active = track != StudyTrack.general;
+    final String label = active ? '${track.label} • FSRS-7' : 'FSRS-7';
+    return SpringPressable(
+      onTap: onTap,
+      hapticStyle: HigHaptic.selection,
+      semanticLabel: 'Abrir tutor FSRS-7',
+      child: AnimatedContainer(
+        duration: ChatbotMotion.layoutDuration,
+        curve: ChatbotMotion.smooth,
+        constraints: const BoxConstraints(minHeight: 34),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        decoration: BoxDecoration(
+          color: active ? ChatbotColors.systemBlue.withAlpha(32) : ChatbotColors.glassFill,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: active ? ChatbotColors.systemBlue.withAlpha(130) : ChatbotColors.hairline,
+            width: 0.6,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              Icons.hub_outlined,
+              size: 14,
+              color: active ? ChatbotColors.thinkingAccent : ChatbotColors.secondary,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              style: ChatbotType.caption.copyWith(
+                color: active ? ChatbotColors.label : ChatbotColors.label,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+              ),
             ),
           ],
         ),

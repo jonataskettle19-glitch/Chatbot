@@ -3,11 +3,20 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-class ChatStreamEvent {
-  const ChatStreamEvent({required this.type, this.delta = ''});
+import '../models/chat_models.dart';
 
-  final String type; // 'thinking' | 'content' | 'done' | 'status' | 'error'
+class ChatStreamEvent {
+  const ChatStreamEvent({
+    required this.type,
+    this.delta = '',
+    this.ocrEngine = '',
+    this.highlights = const <VisualHighlightBox>[],
+  });
+
+  final String type; // 'thinking' | 'content' | 'ocr' | 'highlights' | 'done' | 'status' | 'error'
   final String delta;
+  final String ocrEngine;
+  final List<VisualHighlightBox> highlights;
 }
 
 class ChatbotHealthInfo {
@@ -59,6 +68,11 @@ class ChatbotGpuStatus {
     this.uptimeSeconds = 0,
     this.isCloudProxy = false,
     this.health,
+    this.provider = 'kaggle-2x-t4',
+    this.warm = false,
+    this.savingsPct = 0.0,
+    this.ocrConfigured = false,
+    this.r2Configured = false,
   });
 
   final bool active;
@@ -68,6 +82,13 @@ class ChatbotGpuStatus {
   final int uptimeSeconds;
   final bool isCloudProxy;
   final ChatbotHealthInfo? health;
+  final String provider;
+  final bool warm;
+  final double savingsPct;
+  final bool ocrConfigured;
+  final bool r2Configured;
+
+  bool get isModal => provider.toLowerCase().contains('modal');
 }
 
 class ChatbotApiClient {
@@ -210,6 +231,13 @@ class ChatbotApiClient {
               if (sParsed is Map) {
                 final Map<String, Object?> sm = sParsed.cast<String, Object?>();
                 final bool active = sm['active'] == true;
+                final String provider = '${sm['provider'] ?? 'kaggle-2x-t4'}'.trim();
+                final bool isModal = provider.toLowerCase().contains('modal');
+                final bool warm = sm['warm'] == true || (!isModal && active);
+                final Map<String, Object?> ecoMap = (sm['economy'] is Map)
+                    ? (sm['economy'] as Map).cast<String, Object?>()
+                    : const <String, Object?>{};
+                final double savingsPct = (ecoMap['savings_pct'] as num?)?.toDouble() ?? 0.0;
                 final String sess = '${sm['kaggle_session_state'] ?? ''}'.trim().toUpperCase();
                 final String reason = '${sm['reason'] ?? ''}'.trim();
                 final String kUrl = '${sm['kaggle_llm_url'] ?? ''}'.trim();
@@ -219,20 +247,25 @@ class ChatbotApiClient {
                         brain: '${sm['brain'] ?? 'gemma-4-31B-it-uncensored-heretic-v2'}',
                         ear: '${sm['ear'] ?? 'Qwen/Qwen3-ASR-1.7B'}',
                         mouth: '${sm['mouth'] ?? 'Qwen/Qwen3-TTS-12Hz-1.7B-Base'}',
-                        provider: 'kaggle-2x-t4',
+                        provider: provider,
                         uptimeSeconds: upSec,
                         idleSeconds: (sm['idle_seconds'] as num?)?.toInt() ?? 0,
-                        idleTimeoutSeconds: (sm['idle_timeout_seconds'] as num?)?.toInt() ?? 600,
+                        idleTimeoutSeconds: (sm['idle_timeout_seconds'] as num?)?.toInt() ?? (isModal ? 20 : 600),
                       )
                     : null;
                 return ChatbotGpuStatus(
                   active: active,
-                  sessionState: active ? 'ACTIVE' : sess,
+                  sessionState: isModal ? (warm ? 'ACTIVE' : 'STANDBY') : (active ? 'ACTIVE' : sess),
                   reason: reason,
                   kaggleLlmUrl: kUrl,
                   uptimeSeconds: upSec,
                   isCloudProxy: true,
                   health: info,
+                  provider: provider,
+                  warm: warm,
+                  savingsPct: savingsPct,
+                  ocrConfigured: '${sm['modal_ocr_url'] ?? ''}'.trim().isNotEmpty,
+                  r2Configured: sm['r2_configured'] == true,
                 );
               }
             }
@@ -437,6 +470,10 @@ class ChatbotApiClient {
     String imageMime = 'image/jpeg',
     String? fileName,
     String? fileText,
+    String track = 'general',
+    String? kcId,
+    bool useChandraOcr = false,
+    bool saveToR2 = false,
     void Function(String status)? onStatus,
     bool ensureWarm = true,
   }) async* {
@@ -447,40 +484,44 @@ class ChatbotApiClient {
       final ChatbotHealthInfo? fastCheck =
           await checkHealth(serverUrl, timeout: const Duration(seconds: 5), passive: false);
       if (fastCheck == null) {
-        onStatus?.call('Aguardando GPU Kaggle responder...');
+        onStatus?.call('Acordando GPU na nuvem...');
         final bool woke = await wakeServer(
           serverUrl,
           shouldContinue: () => true,
           onStatus: onStatus,
         );
         if (!woke) {
-          throw const HttpException('GPU do Kaggle desligada ou URL do túnel expirada.');
+          throw const HttpException('GPU desligada ou indisponível na nuvem.');
         }
       }
     }
 
     final Uri chatUri = buildEndpointUri(serverUrl, websocket: false, httpPath: '/chat/stream');
     final HttpClient client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 20)
+      ..connectionTimeout = const Duration(seconds: 25)
       ..idleTimeout = const Duration(seconds: 5);
     try {
       onStatus?.call(
-        thinking
-            ? 'Gemma 4 31B Heretic pensando no Kaggle...'
-            : 'Gerando resposta nas 2x T4...',
+        imageBytes != null && useChandraOcr
+            ? 'Lendo letra cursiva (Chandra OCR 2)...'
+            : (thinking ? 'Gemma 4 31B pensando...' : 'Gerando resposta...'),
       );
       final HttpClientRequest req = await client.postUrl(chatUri);
       req.headers.set(HttpHeaders.connectionHeader, 'close');
       _writeJson(req, <String, Object?>{
         'messages': messages,
         'thinking': thinking,
+        if (track != 'general') 'track': track,
+        if (kcId != null && kcId.isNotEmpty) 'kc_id': kcId,
         if (imageBytes != null) 'image_b64': base64Encode(imageBytes),
         if (imageBytes != null) 'image_mime': imageMime,
+        if (imageBytes != null && useChandraOcr) 'use_chandra_ocr': true,
+        if (imageBytes != null && saveToR2) 'save_to_r2': true,
         if (fileName != null) 'file_name': fileName,
         if (fileText != null) 'file_text': fileText,
       });
       await req.flush();
-      final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 180));
+      final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 240));
       if (res.statusCode == 404) {
         await res.drain<void>();
         // Se apontar direto para /v1 OpenAI-compatible puro (ex.: llama-server sem wrapper).
@@ -500,7 +541,7 @@ class ChatbotApiClient {
         throw HttpException(explainHttpStatus(res.statusCode, errBody, serverUrl: serverUrl));
       }
       await for (final String line
-          in res.transform(utf8.decoder).transform(const LineSplitter()).timeout(const Duration(seconds: 180))) {
+          in res.transform(utf8.decoder).transform(const LineSplitter()).timeout(const Duration(seconds: 240))) {
         if (!line.startsWith('data: ')) continue;
         final String payload = line.substring(6).trim();
         if (payload.isEmpty) continue;
@@ -511,9 +552,25 @@ class ChatbotApiClient {
         } catch (_) {}
         if (ev == null) continue;
         final String evType = '${ev['type'] ?? ''}';
-        final String delta = '${ev['delta'] ?? ''}';
+        final String delta = '${ev['delta'] ?? ev['text'] ?? ''}';
         if (evType == 'error') {
-          throw HttpException(delta.isNotEmpty ? delta : 'Erro no servidor Kaggle');
+          throw HttpException(delta.isNotEmpty ? delta : 'Erro no servidor na nuvem');
+        }
+        if (evType == 'ocr') {
+          yield ChatStreamEvent(
+            type: 'ocr',
+            delta: '${ev['text'] ?? ''}',
+            ocrEngine: '${ev['engine'] ?? 'datalab-to/chandra-ocr-2'}',
+          );
+          continue;
+        }
+        if (evType == 'highlights') {
+          final List<VisualHighlightBox> boxes = ((ev['items'] as List?) ?? const <dynamic>[])
+              .map(VisualHighlightBox.fromJson)
+              .whereType<VisualHighlightBox>()
+              .toList();
+          yield ChatStreamEvent(type: 'highlights', highlights: boxes);
+          continue;
         }
         yield ChatStreamEvent(type: evType, delta: delta);
       }
@@ -865,6 +922,104 @@ class ChatbotApiClient {
       await for (final List<int> chunk in res) {
         if (chunk.isNotEmpty) yield Uint8List.fromList(chunk);
       }
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  // ---------------- FSRS-7 + BKT/Graph-KT (100% CPU · $0 GPU) ----------------
+
+  static Future<FsrsDashboardData?> fetchFsrsDashboard(
+    String serverUrl, {
+    String track = 'enem',
+    String userId = 'default',
+    String? lastKcId,
+  }) async {
+    if (!isConfiguredUrl(serverUrl)) return null;
+    final Uri base = buildEndpointUri(serverUrl, websocket: false, httpPath: '/fsrs/dashboard');
+    final Uri uri = base.replace(queryParameters: <String, String>{
+      'track': track == 'concurso' ? 'concurso' : 'enem',
+      'user_id': userId,
+      if (lastKcId != null && lastKcId.isNotEmpty) 'last_kc_id': lastKcId,
+    });
+    final HttpClient client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final HttpClientRequest req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.connectionHeader, 'close');
+      final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 15));
+      final String body = await utf8.decodeStream(res);
+      if (res.statusCode != 200) {
+        throw HttpException(explainHttpStatus(res.statusCode, body, serverUrl: serverUrl));
+      }
+      final Object? parsed = jsonDecode(body);
+      if (parsed is Map) {
+        return FsrsDashboardData.fromJson(parsed.cast<String, dynamic>());
+      }
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static Future<({bool ok, String intervalDisplay, String? weakPrereqTitle, String message})>
+      submitFsrsReview(
+    String serverUrl, {
+    required String kcId,
+    required int rating,
+    String userId = 'default',
+    String source = 'chat',
+    String note = '',
+  }) async {
+    if (!isConfiguredUrl(serverUrl)) {
+      return (
+        ok: false,
+        intervalDisplay: '',
+        weakPrereqTitle: null,
+        message: 'Servidor na nuvem não configurado.',
+      );
+    }
+    final Uri uri = buildEndpointUri(serverUrl, websocket: false, httpPath: '/fsrs/review');
+    final HttpClient client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final HttpClientRequest req = await client.postUrl(uri);
+      req.headers.set(HttpHeaders.connectionHeader, 'close');
+      _writeJson(req, <String, Object?>{
+        'kc_id': kcId,
+        'rating': rating.clamp(1, 4),
+        'user_id': userId,
+        'source': source,
+        'note': note,
+      });
+      await req.flush();
+      final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 15));
+      final String body = await utf8.decodeStream(res);
+      if (res.statusCode == 200) {
+        final Map<String, dynamic> d = (jsonDecode(body) as Map).cast<String, dynamic>();
+        final Map<String, dynamic> log =
+            (d['log'] is Map) ? (d['log'] as Map).cast<String, dynamic>() : const <String, dynamic>{};
+        final Map<String, dynamic>? weak =
+            (d['weak_prerequisite'] is Map) ? (d['weak_prerequisite'] as Map).cast<String, dynamic>() : null;
+        final String iv = '${log['interval_display'] ?? ''}';
+        return (
+          ok: true,
+          intervalDisplay: iv.isNotEmpty ? iv : 'em breve',
+          weakPrereqTitle: weak != null ? '${weak['title'] ?? ''}' : null,
+          message: 'Revisão registrada no FSRS-7.',
+        );
+      }
+      return (
+        ok: false,
+        intervalDisplay: '',
+        weakPrereqTitle: null,
+        message: explainHttpStatus(res.statusCode, body, serverUrl: serverUrl),
+      );
+    } catch (e) {
+      return (
+        ok: false,
+        intervalDisplay: '',
+        weakPrereqTitle: null,
+        message: explainError(e, serverUrl: serverUrl),
+      );
     } finally {
       client.close(force: true);
     }

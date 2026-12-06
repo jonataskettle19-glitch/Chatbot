@@ -5,7 +5,9 @@ import 'package:flutter/services.dart';
 import '../models/chat_models.dart';
 import '../theme/chatbot_motion.dart';
 import '../theme/chatbot_tokens.dart';
+import 'fsrs_study_sheet.dart';
 import 'spring_pressable.dart';
+import 'visual_highlight_overlay.dart';
 
 /// Bolha de mensagem refinada segundo a Apple HIG:
 /// - bolha do usuário com curvatura contínua (squircle) e largura confortável;
@@ -20,12 +22,14 @@ class ChatMessageBubble extends StatefulWidget {
     this.isSpeakingThis = false,
     this.onSpeakTap,
     this.onRegenerateTap,
+    this.onRateFsrs,
   });
 
   final ChatMessage message;
   final bool isSpeakingThis;
   final VoidCallback? onSpeakTap;
   final VoidCallback? onRegenerateTap;
+  final ValueChanged<int>? onRateFsrs;
 
   @override
   State<ChatMessageBubble> createState() => _ChatMessageBubbleState();
@@ -33,6 +37,7 @@ class ChatMessageBubble extends StatefulWidget {
 
 class _ChatMessageBubbleState extends State<ChatMessageBubble> {
   bool _thoughtExpanded = false;
+  bool _ocrExpanded = false;
   bool _copied = false;
 
   Widget _wrapAnimatedSize({required bool reduceMotion, required Widget child}) {
@@ -76,7 +81,18 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
               if (m.imageBytes != null) ...<Widget>[
                 ClipRRect(
                   borderRadius: BorderRadius.circular(14),
-                  child: Image.memory(m.imageBytes!, height: 156, fit: BoxFit.cover),
+                  child: Stack(
+                    children: <Widget>[
+                      Image.memory(m.imageBytes!, height: 176, fit: BoxFit.cover),
+                      if (m.highlights.isNotEmpty)
+                        Positioned.fill(
+                          child: VisualHighlightOverlay(
+                            highlights: m.highlights,
+                            dimOutside: false,
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
                 const SizedBox(height: 8),
               ],
@@ -213,6 +229,63 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
             ),
             const SizedBox(height: 10),
           ],
+          if (m.ocrText.trim().isNotEmpty) ...<Widget>[
+            SpringPressable(
+              onTap: () => setState(() => _ocrExpanded = !_ocrExpanded),
+              pressedScale: 0.985,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: ShapeDecoration(
+                  color: ChatbotColors.surfaceElevated,
+                  shape: higSquircle(
+                    13,
+                    side: BorderSide(color: ChatbotColors.systemBlue.withAlpha(85), width: 0.5),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        const Icon(
+                          Icons.document_scanner_outlined,
+                          size: 15,
+                          color: ChatbotColors.systemBlue,
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            'Transcrição literal (${m.ocrEngine.contains('chandra') ? 'Chandra OCR 2' : 'OCR'})',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ChatbotType.caption.copyWith(
+                              color: ChatbotColors.systemBlue,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Icon(
+                          _ocrExpanded ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded,
+                          size: 16,
+                          color: ChatbotColors.secondary,
+                        ),
+                      ],
+                    ),
+                    if (_ocrExpanded) ...<Widget>[
+                      const SizedBox(height: 6),
+                      SelectableText(
+                        m.ocrText.trim(),
+                        style: ChatbotType.footnote.copyWith(color: ChatbotColors.body),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
           if (m.text.isNotEmpty)
             _FormattedAssistantText(text: m.text)
           else if (m.isStreaming && !stillThinking)
@@ -268,6 +341,13 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                   ),
               ],
             ),
+            if (widget.onRateFsrs != null && m.kcId != null && m.kcId!.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              FsrsRatingBar(
+                selectedRating: m.ratedValue,
+                onRate: widget.onRateFsrs!,
+              ),
+            ],
           ],
         ],
       ),

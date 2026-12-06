@@ -115,7 +115,8 @@ void main() {
         'Chip Explorar': find.text('Explorar uma ideia'),
         'Chip Pensar': find.text('Pensar passo a passo'),
         'Chip Foto': find.text('Analisar uma foto'),
-        'Chip Voz': find.text('Conversar por voz'),
+        'Chip Câmera': find.text('Câmera no caderno'),
+        'Pill FSRS-7': find.text('FSRS-7'),
       };
       for (final MapEntry<String, Finder> e in targets.entries) {
         expect(e.value, findsWidgets, reason: 'alvo ausente: ${e.key}');
@@ -447,7 +448,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('Modo Voz ao Vivo: alvos >= 44pt, spinner nativo e zero overflow',
+    testWidgets('Modo Voz e Câmera estilo Grok Live: 4 cápsulas + Encerrar >= 44pt, spinner e ajustes',
         (WidgetTester tester) async {
       await tester.pumpWidget(
         MaterialApp(
@@ -463,30 +464,33 @@ void main() {
       );
       // Frame inicial (antes das microtasks de boot): exibe CupertinoActivityIndicator nativo.
       expect(find.byType(CupertinoActivityIndicator), findsOneWidget);
-      expect(
-        tester.getSize(_pressableOf(find.byTooltip('Voltar ao chat'))).shortestSide,
-        greaterThanOrEqualTo(kMinTouchTarget),
-      );
-      expect(
-        tester.getSize(_pressableOf(find.text('Voz Clara (Fixa)'))).height,
-        greaterThanOrEqualTo(kMinTouchTarget),
-      );
-      expect(
-        tester.getSize(_pressableOf(find.text('Voz Lucas (Fixa)'))).height,
-        greaterThanOrEqualTo(kMinTouchTarget),
-      );
-      expect(
-        tester.getSize(_pressableOf(find.text('Encerrar'))).height,
-        greaterThanOrEqualTo(kMinTouchTarget),
-      );
-      // Após o boot detectar URL vazia, exibe estado honesto com botão Reconectar >= 44pt.
+      for (final String tip in const <String>[
+        'Voltar ao chat',
+        'Ligar câmera no caderno',
+        'Silenciar som do tutor',
+        'Pausar microfone',
+        'Ajustes de voz, OCR e FSRS-7',
+        'Encerrar',
+      ]) {
+        expect(find.byTooltip(tip), findsOneWidget, reason: 'faltou $tip');
+        final Size sz = tester.getSize(_pressableOf(find.byTooltip(tip)));
+        expect(sz.height, greaterThanOrEqualTo(kMinTouchTarget), reason: '$tip altura ${sz.height}');
+      }
+      // Após o boot detectar URL vazia, exibe botão Reconectar >= 44pt.
       await tester.pump();
       expect(find.text('Reconectar'), findsOneWidget);
       expect(
         tester.getSize(_pressableOf(find.text('Reconectar'))).height,
         greaterThanOrEqualTo(kMinTouchTarget),
       );
-      await tester.pump(const Duration(milliseconds: 50));
+      // Abre sheet de ajustes (Voz fixa, Trilha FSRS-7, Chandra OCR 2, Tripé, R2)
+      await tester.tap(find.byTooltip('Ajustes de voz, OCR e FSRS-7'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Ajustes do Modo Ao Vivo'), findsOneWidget);
+      expect(find.text('Chandra OCR 2 (cursiva)'), findsOneWidget);
+      expect(find.text('Modo Tripé econômico'), findsOneWidget);
+      expect(find.text('Voz Clara (Fixa)'), findsOneWidget);
+      expect(find.text('Voz Lucas (Fixa)'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 

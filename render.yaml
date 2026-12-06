@@ -7,17 +7,25 @@ services:
     startCommand: uvicorn backend.render_proxy:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
-      - key: KAGGLE_LLM_URL
+      - key: MODAL_WEB_URL
         sync: false
+      - key: MODAL_OCR_URL
+        sync: false
+      - key: MODAL_SCALEDOWN_SECONDS
+        value: "20"
       - key: GPU_CONTROL_TOKEN
         generateValue: true
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
-      - key: KAGGLE_USERNAME
+      - key: R2_ACCOUNT_ID
         sync: false
-      - key: KAGGLE_KEY
+      - key: R2_ACCESS_KEY_ID
         sync: false
-      - key: KAGGLE_KERNEL_SLUG
-        value: jonataskettlebarbosa/chatbot-heretic-kaggle
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET
+        value: chatbot-media
+      - key: R2_PUBLIC_URL
+        sync: false

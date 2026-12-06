@@ -1,27 +1,27 @@
-"""Cliente assíncrono leve para persistir turnos (transcrição + resposta) no Supabase sem bloquear voz."""
+"""Cliente assíncrono leve para persistir turnos, FSRS-7/BKT e metadados R2 no Supabase sem bloquear voz."""
 
 from __future__ import annotations
 
 import os
 from contextlib import suppress
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import httpx
 
 
 class SupabaseStore:
-    """Persiste conversas e mensagens no Supabase PostgREST em background."""
+    """Persiste conversas, mensagens, estados FSRS-7/BKT e mídias R2 no Supabase PostgREST."""
 
     def __init__(
         self,
         supabase_url: Optional[str] = None,
         supabase_key: Optional[str] = None,
     ) -> None:
-        self.url = (supabase_url or os.environ.get("SUPABASE_URL", "")).strip().rstrip("/")
+        self.url = (supabase_url if supabase_url is not None else os.environ.get("SUPABASE_URL", "")).strip().rstrip("/")
         self.key = (
             supabase_key
-            or os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
-            or os.environ.get("SUPABASE_KEY", "")
+            if supabase_key is not None
+            else (os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "") or os.environ.get("SUPABASE_KEY", ""))
         ).strip()
 
     @property
@@ -50,6 +50,7 @@ class SupabaseStore:
         """Grava turno do usuário e resposta final do assistente no Supabase."""
         if not self.configured or not conversation_id:
             return False
+        safe_source = source if source in ("text", "voice", "camera") else "text"
         title = (user_text.strip()[:48] or "Conversa por voz").replace("\n", " ")
         async with httpx.AsyncClient(timeout=10.0) as client:
             with suppress(Exception):
@@ -65,7 +66,7 @@ class SupabaseStore:
                     "role": "user",
                     "content": user_text.strip(),
                     "thinking": "",
-                    "source": source,
+                    "source": safe_source,
                 })
             if assistant_reply.strip():
                 rows.append({
@@ -73,7 +74,7 @@ class SupabaseStore:
                     "role": "assistant",
                     "content": assistant_reply.strip(),
                     "thinking": thinking_text.strip(),
-                    "source": source,
+                    "source": safe_source,
                 })
             if not rows:
                 return True
@@ -109,6 +110,93 @@ class SupabaseStore:
                     "conversation_id": f"eq.{conversation_id}",
                     "order": "created_at.asc",
                 },
+            )
+            if resp.status_code != 200:
+                return []
+            return resp.json()
+
+    # ---------------- FSRS-7 + BKT/Graph-KT ----------------
+
+    async def fetch_kc_states(self, user_id: str = "default") -> List[Dict[str, Any]]:
+        if not self.configured:
+            return []
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                f"{self.url}/rest/v1/chatbot_kc_states",
+                headers=self._headers(),
+                params={"user_id": f"eq.{user_id}", "select": "*"},
+            )
+            if resp.status_code != 200:
+                return []
+            return resp.json()
+
+    async def upsert_kc_states(self, rows: Sequence[Dict[str, Any]]) -> bool:
+        if not self.configured or not rows:
+            return False
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"{self.url}/rest/v1/chatbot_kc_states",
+                headers=self._headers({"Prefer": "resolution=merge-duplicates"}),
+                json=list(rows),
+            )
+            return resp.status_code in (200, 201, 204)
+
+    async def insert_review_log(self, row: Dict[str, Any]) -> bool:
+        if not self.configured or not row:
+            return False
+        payload = {
+            "user_id": row.get("user_id", "default"),
+            "kc_id": row.get("kc_id", ""),
+            "rating": int(row.get("rating", 3)),
+            "elapsed_days": float(row.get("elapsed_days", 0.0)),
+            "scheduled_days": float(row.get("scheduled_days", 0.0)),
+            "retrievability": float(row.get("retrievability", 0.0)),
+            "mastery_before": float(row.get("mastery_before", 0.15)),
+            "mastery_after": float(row.get("mastery_after", 0.15)),
+            "source": str(row.get("source", "chat")),
+            "note": str(row.get("note", ""))[:500],
+        }
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"{self.url}/rest/v1/chatbot_review_logs",
+                headers=self._headers(),
+                json=payload,
+            )
+            return resp.status_code in (200, 201, 204)
+
+    # ---------------- Cloudflare R2 media metadata ----------------
+
+    async def insert_media_asset(self, row: Dict[str, Any]) -> bool:
+        if not self.configured or not row.get("r2_key"):
+            return False
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"{self.url}/rest/v1/chatbot_media_assets",
+                headers=self._headers({"Prefer": "resolution=merge-duplicates"}),
+                json=row,
+            )
+            return resp.status_code in (200, 201, 204)
+
+    async def fetch_media_assets(
+        self,
+        *,
+        conversation_id: Optional[str] = None,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        if not self.configured:
+            return []
+        params: Dict[str, str] = {
+            "select": "id,r2_key,kind,mime_type,bytes_size,ocr_text,ocr_engine,highlights,created_at,expires_at",
+            "order": "created_at.desc",
+            "limit": str(limit),
+        }
+        if conversation_id:
+            params["conversation_id"] = f"eq.{conversation_id}"
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                f"{self.url}/rest/v1/chatbot_media_assets",
+                headers=self._headers(),
+                params=params,
             )
             if resp.status_code != 200:
                 return []
