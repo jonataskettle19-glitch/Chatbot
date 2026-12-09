@@ -49,7 +49,7 @@ class ChatbotLiveScreen extends StatefulWidget {
 }
 
 class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final AudioRecorder _recorder = AudioRecorder();
   final ImagePicker _picker = ImagePicker();
   final TextEditingController _textController = TextEditingController();
@@ -107,6 +107,7 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _settings = widget.settings;
     _messages = List<ChatMessage>.from(widget.initialMessages);
     _pulseCtrl = AnimationController(
@@ -123,7 +124,51 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Proteção anti-gasto no Galaxy A36: bloqueou a tela ou trocou de app -> fecha WS em 0 ms ($0,00 GPU!)
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      unawaited(_pauseForBackgroundEco());
+    }
+  }
+
+  Future<void> _pauseForBackgroundEco() async {
+    if (_disposed) return;
+    _clockTimer?.cancel();
+    _pingTimer?.cancel();
+    _tripodTimer?.cancel();
+    _wsSub?.cancel();
+    _wsSub = null;
+    _micSub?.cancel();
+    _micSub = null;
+    _player.flushImmediate();
+    try {
+      _channel?.sink.add(jsonEncode(<String, Object?>{'type': 'stop'}));
+      await _channel?.sink.close();
+    } catch (_) {}
+    _channel = null;
+    try {
+      if (await _recorder.isRecording()) {
+        await _recorder.stop();
+      }
+    } catch (_) {}
+    await _disposeCamera();
+    if (mounted && !_disposed) {
+      setState(() {
+        _connected = false;
+        _connecting = false;
+        _aiTurnActive = false;
+        _hasError = true;
+        _cameraEnabled = false;
+        _statusText = 'Pausado em segundo plano (\$0,00 GPU) — toque em Reconectar';
+      });
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _disposed = true;
     _clockTimer?.cancel();
     _pingTimer?.cancel();
@@ -379,28 +424,37 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
     setState(() {
       _connecting = true;
       _hasError = false;
-      _statusText = 'Conectando ao servidor na nuvem...';
+      _statusText = 'Conectando ao modo ao vivo (26B-A4B)...';
     });
 
-    final bool awake = await ChatbotApiClient.wakeServer(
-      _settings.serverUrl,
-      shouldContinue: () => !_disposed && mounted,
-      onStatus: (String s) {
-        if (mounted) setState(() => _statusText = s);
-      },
-    );
+    // Checagem 100% passiva: no Modal NÃO chama wakeServer() (que acordaria a GPU do 31B à toa!)
+    // O WebSocket /ws/live acorda exclusivamente a LiveRealtimeService (26B-A4B MoE).
+    final ChatbotGpuStatus? passiveSt =
+        await ChatbotApiClient.checkGpuStatus(_settings.serverUrl, passive: true);
     if (_disposed || !mounted) return;
-    if (!awake) {
-      final String reason = await ChatbotApiClient.fetchProxyReason(_settings.serverUrl);
+    final bool isModalServer =
+        (passiveSt?.isModal ?? false) || _settings.serverUrl.contains('.modal.run');
+    if (!isModalServer) {
+      final bool awake = await ChatbotApiClient.wakeServer(
+        _settings.serverUrl,
+        shouldContinue: () => !_disposed && mounted,
+        onStatus: (String s) {
+          if (mounted) setState(() => _statusText = s);
+        },
+      );
       if (_disposed || !mounted) return;
-      setState(() {
-        _connecting = false;
-        _hasError = true;
-        _statusText = reason.isNotEmpty
-            ? 'Indisponível: $reason'
-            : 'GPU indisponível agora. Toque em Reconectar.';
-      });
-      return;
+      if (!awake) {
+        final String reason = await ChatbotApiClient.fetchProxyReason(_settings.serverUrl);
+        if (_disposed || !mounted) return;
+        setState(() {
+          _connecting = false;
+          _hasError = true;
+          _statusText = reason.isNotEmpty
+              ? 'Indisponível: $reason'
+              : 'GPU indisponível agora. Toque em Reconectar.';
+        });
+        return;
+      }
     }
 
     final Uri wsUri = ChatbotApiClient.buildEndpointUri(_settings.serverUrl, websocket: true);
@@ -684,6 +738,22 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
           _statusText = _paused ? 'Microfone pausado' : 'Ouvindo você';
         });
         widget.onMessagesSynced?.call(List<ChatMessage>.from(_messages));
+        break;
+
+      case 'live_stopped':
+        _clockTimer?.cancel();
+        _pingTimer?.cancel();
+        _tripodTimer?.cancel();
+        unawaited(_micSub?.cancel());
+        _micSub = null;
+        _player.flushImmediate();
+        setState(() {
+          _connected = false;
+          _connecting = false;
+          _aiTurnActive = false;
+          _hasError = true;
+          _statusText = '${msg['message'] ?? 'Modo ao vivo pausado por silêncio (\$0,00 GPU) — toque em Reconectar.'}';
+        });
         break;
 
       case 'error':

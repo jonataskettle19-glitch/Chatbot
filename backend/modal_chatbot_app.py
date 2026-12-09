@@ -294,6 +294,29 @@ def _start_llama_and_sidecar(
             except Exception:
                 pass
         if llm_ok and tts_ok:
+            # 1-token dry-run para congelar kernels CUDA e cache KV do llama-server dentro do GPU Memory Snapshot!
+            try:
+                import json as _json
+
+                w_req = urllib.request.Request(
+                    "http://127.0.0.1:8000/v1/chat/completions",
+                    data=_json.dumps(
+                        {
+                            "model": alias,
+                            "messages": [{"role": "user", "content": "Oi"}],
+                            "max_tokens": 2,
+                            "temperature": 0.0,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(w_req, timeout=30) as wr:
+                    wr.read()
+                print(f"[modal] llama-server warmup 1-token congelado no GPU Snapshot ({alias})!", flush=True)
+            except Exception as wexc:
+                print(f"[modal] aviso warmup llama-server: {wexc}", flush=True)
             return llm_proc, tts_proc
         time.sleep(1.0)
     raise TimeoutError(f"Timeout aguardando serviços (llm={llm_ok}, tts={tts_ok}).")
@@ -308,7 +331,7 @@ def _start_llama_and_sidecar(
     volumes={"/models": model_volume},
     min_containers=0,
     max_containers=1,
-    scaledown_window=15,  # 15s ocioso -> $0,00! (zero risco de queimar GPU dormindo)
+    scaledown_window=8,  # 8s após a última palavra do output -> DESLIGA PARA $0,00!
     enable_memory_snapshot=True,
     experimental_options={"enable_gpu_snapshot": True},  # NVIDIA CUDA Checkpoint VRAM snapshot!
     timeout=900,
@@ -438,7 +461,7 @@ class ChatbotService:
     volumes={"/models": model_volume},
     min_containers=0,
     max_containers=1,
-    scaledown_window=15,  # 15s ocioso -> $0,00!
+    scaledown_window=10,  # 10s após encerrar/silêncio -> DESLIGA PARA $0,00!
     enable_memory_snapshot=True,
     experimental_options={"enable_gpu_snapshot": True},  # NVIDIA CUDA Checkpoint VRAM snapshot!
     timeout=900,

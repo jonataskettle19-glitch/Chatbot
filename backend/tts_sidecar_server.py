@@ -59,8 +59,8 @@ class TtsRequest(BaseModel):
     voice: str = "fem"
     chunk_size: int = 6
     exaggeration: float = 0.48
-    cfg_weight: float = 0.45
-    temperature: float = 0.75
+    cfg_weight: float = 0.35
+    temperature: float = 0.72
 
 
 def _prepare_clean_wav(raw_path: str, tag: str) -> str:
@@ -172,17 +172,35 @@ def _warmup_chatterbox() -> None:
             if default_conds is not None:
                 _voice_conds[tag] = default_conds
 
-    # Warmup de 1 frase curta em PT-BR para compilar kernels CUDA
+    # Otimização Ada/L40S: converte o backbone T3 (originalmente float32) para bfloat16 (~2x mais rápido!)
+    if device == "cuda":
+        try:
+            _tts_model.t3.to(dtype=torch.bfloat16)
+            for tag, cond in _voice_conds.items():
+                if cond is not None and getattr(cond, "t3", None) is not None:
+                    cond.t3 = cond.t3.to(device=device, dtype=torch.bfloat16)
+            if hasattr(_tts_model.t3, "_step_compilation_target"):
+                _tts_model.t3._step_compilation_target = torch.compile(
+                    _tts_model.t3._step_compilation_target,
+                    fullgraph=True,
+                    backend="cudagraphs",
+                )
+            print("[tts_sidecar] Chatterbox PT-BR acelerado em bfloat16 + cudagraphs!", flush=True)
+        except Exception as exc:
+            print(f"[tts_sidecar] aviso ao ativar bf16/cudagraphs (seguindo com autocast): {exc}", file=sys.stderr, flush=True)
+
+    # Warmup de 2 frases curtas em PT-BR ANTES do GPU Memory Snapshot
     if "fem" in _voice_conds:
         _tts_model.conds = _voice_conds["fem"]
-    with torch.inference_mode():
-        _ = _tts_model.generate(
-            "Pronto para conversar.",
-            exaggeration=0.48,
-            cfg_weight=0.45,
-            temperature=0.75,
-            language_id="pt",
-        )
+    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device == "cuda")):
+        for phrase in ("Pronto para conversar.", "Tudo certo por aqui."):
+            _ = _tts_model.generate(
+                phrase,
+                exaggeration=0.48,
+                cfg_weight=0.35,
+                temperature=0.72,
+                language_id="pt",
+            )
 
 
 def _warmup_qwen_fallback() -> None:
@@ -245,12 +263,13 @@ def _stream_chatterbox(req: TtsRequest, tag: str) -> Iterator[bytes]:
     text = req.text.strip()[:420]
     if not text:
         return
+    use_cuda = torch.cuda.is_available()
     with _gpu_lock:
         if tag in _voice_conds:
             _tts_model.conds = _voice_conds[tag]
         elif "fem" in _voice_conds:
             _tts_model.conds = _voice_conds["fem"]
-        with torch.inference_mode():
+        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
             wav_tensor = _tts_model.generate(
                 text,
                 exaggeration=max(0.25, min(1.5, float(req.exaggeration))),

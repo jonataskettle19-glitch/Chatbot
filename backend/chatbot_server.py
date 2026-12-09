@@ -105,7 +105,7 @@ MAX_IMAGE_B64_CHARS = 5_000_000
 MAX_MSG_CHARS = 32_000
 INPUT_SAMPLE_RATE = 16_000
 OUTPUT_SAMPLE_RATE = 24_000
-LIVE_IDLE_SLEEP_SECONDS = float(os.environ.get("LIVE_IDLE_SLEEP_SECONDS", "45"))
+LIVE_IDLE_SLEEP_SECONDS = float(os.environ.get("LIVE_IDLE_SLEEP_SECONDS", "25"))
 
 _FIRST_SPLIT_RE = re.compile(r"([.!?;,:\n]+)\s*")
 _SENTENCE_SPLIT_RE = re.compile(r"([.!?;\n]+)\s*")
@@ -251,7 +251,7 @@ def split_text_for_mapreduce(text: str, max_chunks: int = 4, target_chunk_chars:
 class StreamingSentenceChunker:
     """Agrupa tokens em frases naturais curtas para mínima latência até a 1ª palavra no TTS."""
 
-    def __init__(self, min_chars: int = 38, first_min_chars: int = 24, split_first_on_comma: bool = True) -> None:
+    def __init__(self, min_chars: int = 36, first_min_chars: int = 18, split_first_on_comma: bool = True) -> None:
         self.min_chars = min_chars
         self.first_min_chars = first_min_chars
         self.split_first_on_comma = split_first_on_comma

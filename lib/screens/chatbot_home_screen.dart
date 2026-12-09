@@ -38,7 +38,7 @@ class ChatbotHomeScreen extends StatefulWidget {
   State<ChatbotHomeScreen> createState() => _ChatbotHomeScreenState();
 }
 
-class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
+class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindingObserver {
   static const MethodChannel _nativeSpeechChannel = MethodChannel('com.chatbot/speech_asr');
 
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
@@ -94,6 +94,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _settings = widget.initialSettings ?? ChatbotSettings.defaults;
     _history = List<ChatConversation>.from(widget.initialHistory ?? const <ChatConversation>[]);
     _activeChat = _createFreshConversation();
@@ -193,11 +194,13 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     _passivePollTimer?.cancel();
     _gpuSessionSeconds = initialSeconds;
     _gpuClockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && _gpuOnline) {
+      if (mounted && _gpuOnline && (!_isModalProvider || _gpuSessionState == 'ACTIVE')) {
         setState(() => _gpuSessionSeconds++);
       }
     });
-    if (widget.autoWarmOnStart) {
+    // CRÍTICO ANTI-GASTO: nunca faz polling periódico quando Modal está ativo ou URL direta .modal.run
+    final bool isDirectModal = _isModalProvider || _settings.serverUrl.contains('.modal.run');
+    if (widget.autoWarmOnStart && !isDirectModal) {
       _passivePollTimer = Timer.periodic(const Duration(seconds: 15), (_) async {
         if (!mounted || !_gpuOnline) return;
         final ChatbotHealthInfo? info =
@@ -214,6 +217,21 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
           _healthInfo = info;
         }
       });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _passivePollTimer?.cancel();
+      _passivePollTimer = null;
+      _gpuClockTimer?.cancel();
+      _gpuClockTimer = null;
+      if (_isDictating) {
+        unawaited(_cancelDictation());
+      }
     }
   }
 
@@ -544,6 +562,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _nativeSpeechChannel.setMethodCallHandler(null);
     unawaited(_stopNativeSpeech(cancel: true));
     _chatSub?.cancel();

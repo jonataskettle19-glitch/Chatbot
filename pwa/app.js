@@ -797,3 +797,10 @@ setInterval(() => {
   }
 }, 1000);
 setInterval(refreshGpuStatus, 15000);
+
+// Proteção anti-gasto: ao bloquear a tela ou trocar de aba, encerra o loop de voz na hora ($0,00 GPU)
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && state.handsFreeActive) {
+    stopHandsFreeLoop();
+  }
+});

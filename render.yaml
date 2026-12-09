@@ -14,7 +14,7 @@ services:
       - key: MODAL_OCR_URL
         sync: false
       - key: MODAL_SCALEDOWN_SECONDS
-        value: "15"
+        value: "8"
       - key: GPU_CONTROL_TOKEN
         generateValue: true
       - key: SUPABASE_URL
