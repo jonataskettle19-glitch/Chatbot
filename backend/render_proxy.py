@@ -58,6 +58,7 @@ from instant_pool import (  # noqa: E402
     pcm16_rms,
     stream_instant_pool_chat,
     synthesize_cpu_edge_tts_pcm24k,
+    synthesize_instant_pool_pcm24k,
     transcribe_instant_pool_pcm16,
 )
 from kaggle_controller import KaggleGpuController, normalize_kaggle_base_url  # noqa: E402
@@ -1295,7 +1296,9 @@ def create_render_app(
                 raw_b64 = str(body.get("audio_b64") or "").strip()
                 pcm = base64.b64decode(raw_b64) if raw_b64 else b""
                 sr = int(body.get("sample_rate") or 16_000)
-                txt = await transcribe_instant_pool_pcm16(pool_cfg, pcm, sample_rate=sr)
+                txt = await transcribe_instant_pool_pcm16(
+                    pool_cfg, pcm, sample_rate=sr, raise_on_error=True
+                )
                 return JSONResponse({"text": txt, "engine": f"{pool_cfg.provider}-whisper"})
             except Exception as exc:
                 return JSONResponse({"text": "", "detail": f"Falha STT Instant Pool: {exc}"}, status_code=502)
@@ -1319,13 +1322,21 @@ def create_render_app(
         )
         if force_cpu_tts:
             try:
-                pcm = await synthesize_cpu_edge_tts_pcm24k(
-                    str(body.get("text") or ""),
-                    voice=str(body.get("voice") or "fem"),
-                )
+                if pool_cfg.active:
+                    pcm = await synthesize_instant_pool_pcm24k(
+                        pool_cfg,
+                        str(body.get("text") or ""),
+                        voice=str(body.get("voice") or "fem"),
+                        instructions=str(body.get("instructions") or ""),
+                    )
+                else:
+                    pcm = await synthesize_cpu_edge_tts_pcm24k(
+                        str(body.get("text") or ""),
+                        voice=str(body.get("voice") or "fem"),
+                    )
                 return StreamingResponse(iter([pcm]), media_type="application/octet-stream")
             except Exception as exc:
-                return JSONResponse({"detail": f"Falha no Edge-TTS CPU: {exc}"}, status_code=502)
+                return JSONResponse({"detail": f"Falha na síntese de voz na nuvem: {exc}"}, status_code=502)
 
         target_base = await _resolve_upstream_url()
         if not target_base:
@@ -1518,7 +1529,7 @@ def create_render_app(
                     await _send({"type": "interrupted", "turn_id": prev_tid})
 
         async def _speak_clause(tid: int, clause: str, v: str) -> None:
-            pcm = await synthesize_cpu_edge_tts_pcm24k(clause, voice=v)
+            pcm = await synthesize_instant_pool_pcm24k(pool_cfg, clause, voice=v)
             if not pcm:
                 return
             # Envia em fatias de ~0,4s (19200 bytes @ 24kHz PCM16) para barge-in imediato
@@ -1688,7 +1699,7 @@ def create_render_app(
                         "mode": "instant-pool",
                         "provider": f"instant-pool-{pool_cfg.provider}",
                         "brain": pool_cfg.model,
-                        "mouth": "edge-tts-pt-br-neural",
+                        "mouth": "gpt-4o-mini-tts-expressive" if pool_cfg.provider == "nanogpt" else "edge-tts-pt-br-neural",
                     })
                 elif mt == "ping":
                     await _send({"type": "pong"})

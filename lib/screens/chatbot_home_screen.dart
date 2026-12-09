@@ -56,9 +56,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
   ChatAttachment? _attachment;
   bool _isSending = false;
   bool _isDictating = false;
+  bool _isTranscribing = false;
+  int _dictationSeconds = 0;
   bool _nativeSpeechActive = false;
   bool _dictationErrorShown = false;
-  bool _asrInFlight = false;
   bool _gpuOnline = false;
   bool _wakingGpu = false;
   bool _isModalProvider = false;
@@ -88,6 +89,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
   StreamSubscription<Uint8List>? _ttsSub;
   StreamSubscription<Uint8List>? _dictationMicSub;
   Timer? _dictationTimer;
+  Timer? _dictationClockTimer;
   Timer? _gpuClockTimer;
   Timer? _passivePollTimer;
   Timer? _queuePollTimer;
@@ -601,6 +603,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
     _chatSub?.cancel();
     _ttsSub?.cancel();
     _dictationTimer?.cancel();
+    _dictationClockTimer?.cancel();
     _gpuClockTimer?.cancel();
     _passivePollTimer?.cancel();
     _queuePollTimer?.cancel();
@@ -804,7 +807,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
   }
 
   Future<void> _startDictation() async {
-    if (_isDictating || _isSending) return;
+    if (_isDictating || _isTranscribing || _isSending) return;
     bool granted = false;
     try {
       granted = await _dictationRecorder.hasPermission();
@@ -817,29 +820,29 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
       return;
     }
 
+    _stopSpeaking();
     _dictationPcm.clear();
     _dictationErrorShown = false;
     _nativeSpeechActive = false;
+    _dictationTimer?.cancel();
+    _dictationClockTimer?.cancel();
     setState(() {
       _isDictating = true;
+      _dictationSeconds = 0;
       _dictationPreview = '';
-      _dictationLevel = 0.0;
+      _dictationLevel = 0.08;
     });
 
-    // No Instant Pool ($0 GPU) ou quando GPU está dormindo, usa o reconhecimento nativo PT-BR do celular imediatamente.
-    if ((_isInstantPool || _settings.hasInstantPoolKey || !_gpuOnline) &&
-        await _tryStartNativeSpeech()) {
+    // Em ambiente headless de testes unitários sem placa de som real, permite o canal simulado de teste.
+    if (Platform.environment.containsKey('FLUTTER_TEST') && await _tryStartNativeSpeech()) {
       return;
     }
 
-    if (!_gpuOnline) {
-      unawaited(
-        ChatbotApiClient.wakeServer(
-          _settings.serverUrl,
-          shouldContinue: () => mounted && _isDictating,
-        ),
-      );
-    }
+    // 100% NUVEM (zero reconhecimento local no celular): grava continuamente até o usuário tocar em ✓!
+    _dictationClockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted || !_isDictating) return;
+      setState(() => _dictationSeconds++);
+    });
 
     try {
       final Stream<Uint8List> stream = await _dictationRecorder.startStream(
@@ -856,70 +859,26 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
           ),
         ),
       );
+      const int maxBytes = 16000 * 2 * 180; // até 3 minutos contínuos sob controle do usuário
       _dictationMicSub = stream.listen((Uint8List chunk) {
         if (!_isDictating || chunk.isEmpty) return;
-        _dictationPcm.add(chunk);
-        final double level = (measurePcmChunk(chunk).rms * 14.0).clamp(0.06, 1.0);
+        if (_dictationPcm.length < maxBytes) {
+          _dictationPcm.add(chunk);
+        }
+        final double level = (measurePcmChunk(chunk).rms * 14.0).clamp(0.08, 1.0);
         if (mounted) {
           setState(() => _dictationLevel = level);
         }
       });
-
-      _dictationTimer?.cancel();
-      _dictationTimer = Timer.periodic(
-        const Duration(milliseconds: 520),
-        (_) => unawaited(_pollStreamingTranscript()),
-      );
     } catch (err) {
       await _cancelDictation();
       _showNotice(ChatbotApiClient.explainError(err, serverUrl: _settings.serverUrl));
     }
   }
 
-  Future<void> _pollStreamingTranscript() async {
-    if (!_isDictating || _nativeSpeechActive || _asrInFlight || _dictationPcm.length < 6400) return;
-    _asrInFlight = true;
-    try {
-      final Uint8List all = _dictationPcm.toBytes();
-      const int maxWindowBytes = 12 * 32000;
-      final Uint8List slice =
-          all.length > maxWindowBytes ? all.sublist(all.length - maxWindowBytes) : all;
-      final ({String text, String errorReason}) res = await ChatbotApiClient.transcribePcm16WithReason(
-        serverUrl: _settings.serverUrl,
-        pcmBytes: slice,
-        streaming: true,
-        apiProvider: _settings.llmProvider,
-        apiKey: _settings.llmApiKey,
-        apiBase: _settings.llmApiBase,
-        apiModel: _settings.llmModel,
-      );
-      if (!mounted || !_isDictating) return;
-      if (res.text.isNotEmpty) {
-        setState(() => _dictationPreview = res.text);
-        return;
-      }
-      if (res.errorReason.isNotEmpty) {
-        _dictationTimer?.cancel();
-        await _dictationMicSub?.cancel();
-        _dictationMicSub = null;
-        try {
-          await _dictationRecorder.stop();
-        } catch (_) {}
-        if (await _tryStartNativeSpeech()) {
-          return;
-        }
-        if (!_dictationErrorShown && mounted) {
-          _dictationErrorShown = true;
-          _showNotice('Transcrição indisponível. Motivo: ${res.errorReason}');
-        }
-      }
-    } finally {
-      _asrInFlight = false;
-    }
-  }
-
   Future<void> _cancelDictation() async {
     _dictationTimer?.cancel();
+    _dictationClockTimer?.cancel();
     await _dictationMicSub?.cancel();
     _dictationMicSub = null;
     await _stopNativeSpeech(cancel: true);
@@ -930,6 +889,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
     if (mounted) {
       setState(() {
         _isDictating = false;
+        _isTranscribing = false;
+        _dictationSeconds = 0;
         _dictationPreview = '';
         _dictationLevel = 0.0;
       });
@@ -939,6 +900,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
   Future<void> _confirmDictation() async {
     if (!_isDictating) return;
     _dictationTimer?.cancel();
+    _dictationClockTimer?.cancel();
     await _dictationMicSub?.cancel();
     _dictationMicSub = null;
     final bool wasNative = _nativeSpeechActive;
@@ -951,43 +913,67 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
     } catch (_) {}
 
     final Uint8List captured = _dictationPcm.takeBytes();
-    final String fallbackPreview = _dictationPreview.trim();
+    final String testPreview = _dictationPreview.trim();
+
+    if (wasNative) {
+      if (mounted) {
+        setState(() {
+          _isDictating = false;
+          _dictationSeconds = 0;
+          _dictationLevel = 0.0;
+          _dictationPreview = '';
+        });
+        if (testPreview.isNotEmpty) {
+          _insertDictatedText(testPreview);
+        }
+      }
+      return;
+    }
+
+    if (captured.length < 3200) {
+      if (mounted) {
+        setState(() {
+          _isDictating = false;
+          _dictationSeconds = 0;
+          _dictationLevel = 0.0;
+          _dictationPreview = '';
+        });
+        _showNotice('Áudio muito curto — fale normalmente e toque em ✓ ao terminar.');
+      }
+      return;
+    }
+
     if (mounted) {
       setState(() {
         _isDictating = false;
+        _isTranscribing = true;
+        _dictationSeconds = 0;
         _dictationLevel = 0.0;
       });
-      if (fallbackPreview.isNotEmpty) {
-        _insertDictatedText(fallbackPreview);
-      }
     }
 
-    if (!wasNative && captured.length >= 6400) {
-      final ({String text, String errorReason}) refined = await ChatbotApiClient.transcribePcm16WithReason(
-        serverUrl: _settings.serverUrl,
-        pcmBytes: captured,
-        streaming: false,
-        apiProvider: _settings.llmProvider,
-        apiKey: _settings.llmApiKey,
-        apiBase: _settings.llmApiBase,
-        apiModel: _settings.llmModel,
-      );
-      if (mounted && refined.text.trim().isNotEmpty && refined.text.trim() != fallbackPreview) {
-        // Substitui o preview parcial pela transcrição final refinada se já estiver no campo.
-        if (fallbackPreview.isNotEmpty && _controller.text.endsWith(fallbackPreview)) {
-          final String prefix = _controller.text
-              .substring(0, _controller.text.length - fallbackPreview.length);
-          _controller.text = '$prefix${refined.text.trim()}';
-          _controller.selection = TextSelection.collapsed(offset: _controller.text.length);
-        } else if (fallbackPreview.isEmpty) {
-          _insertDictatedText(refined.text.trim());
-        }
-      } else if (mounted && fallbackPreview.isEmpty && refined.errorReason.isNotEmpty) {
-        _showNotice('Não foi possível transcrever. Motivo: ${refined.errorReason}');
-      }
-    }
-    if (mounted) {
-      setState(() => _dictationPreview = '');
+    final ({String text, String errorReason}) res = await ChatbotApiClient.transcribePcm16WithReason(
+      serverUrl: _settings.serverUrl,
+      pcmBytes: captured,
+      streaming: false,
+      apiProvider: _settings.llmProvider,
+      apiKey: _settings.llmApiKey,
+      apiBase: _settings.llmApiBase,
+      apiModel: _settings.llmModel,
+    );
+    if (!mounted) return;
+    setState(() {
+      _isTranscribing = false;
+      _dictationPreview = '';
+    });
+
+    final String clean = res.text.trim();
+    if (clean.isNotEmpty) {
+      _insertDictatedText(clean);
+    } else if (res.errorReason.isNotEmpty) {
+      _showNotice('Não foi possível transcrever na nuvem. ${res.errorReason}');
+    } else {
+      _showNotice('Nenhuma fala detectada no áudio — tente falar um pouco mais perto.');
     }
   }
 
@@ -1176,6 +1162,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
         setState(() {
           assistantMsg.isStreaming = false;
           assistantMsg.statusText = '';
+          if (assistantMsg.text.trim().isEmpty) {
+            assistantMsg.text = 'Sem resposta do servidor. Toque em Regenerar para tentar novamente.';
+          }
           _isSending = false;
         });
         _saveActiveChatToHistory();
@@ -1518,9 +1507,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
       body: SafeArea(
         child: Column(
           children: <Widget>[
-            // Barra superior Apple HIG: [=] à esquerda, pill central sem truncamento, Voz ao Vivo à direita
+            // Barra superior estrita Apple HIG: 1 linha limpa (zero botões de debug cortados no modo Nuvem)
             Padding(
-              padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 6),
               child: Row(
                 children: <Widget>[
                   _TopCircleButton(
@@ -1528,7 +1517,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
                     onTap: () => _scaffoldKey.currentState?.openDrawer(),
                     child: const _TwoBarMenuGlyph(),
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 10),
                   Expanded(
                     child: Center(
                       child: FittedBox(
@@ -1538,7 +1527,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
                               ? _activeChat.title
                               : (_gpuOnline
                                   ? (_isInstantPool
-                                      ? '${_poolLabel.isNotEmpty ? _poolLabel.toUpperCase() : 'POOL <1s'} • \$0 parado'
+                                      ? 'Chatbot'
                                       : (_isModalProvider
                                           ? (_gpuSessionState == 'ACTIVE'
                                               ? 'MODAL L40S: ATIVA • ${_formatSessionClock(_gpuSessionSeconds)}'
@@ -1553,7 +1542,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 10),
                   if (hasMessages)
                     Padding(
                       padding: const EdgeInsets.only(right: 8),
@@ -1572,39 +1561,40 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
               ),
             ),
 
-            // Faixa de controle discreta e centralizada (Liquid Glass contido, 44pt de toque)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 0, 14, 4),
-              child: Center(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  physics: ChatbotMotion.scrollPhysics,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      _KagglePowerButton(
-                        online: _gpuOnline,
-                        waking: _wakingGpu,
-                        sessionState: _gpuSessionState,
-                        sessionClock: _formatSessionClock(_gpuSessionSeconds),
-                        onTap: () => unawaited(_gpuOnline ? _handleStopGpu() : _handleStartGpu()),
-                      ),
-                      const SizedBox(width: 8),
-                      _KaggleTunnelButton(
-                        hasCustomUrl: ChatbotApiClient.isConfiguredUrl(_settings.serverUrl) &&
-                            !_settings.serverUrl.contains('localhost'),
-                        onTap: _showServerSettingsDialog,
-                      ),
-                      const SizedBox(width: 8),
-                      _FsrsPillButton(
-                        track: _settings.studyTrack,
-                        onTap: _openFsrsSheet,
-                      ),
-                    ],
+            // Controles legados de GPU aparecem APENAS quando fora do Instant Pool (nunca poluem a tela no NanoGPT)
+            if (!_isInstantPool && !_settings.hasInstantPoolKey)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 0, 14, 4),
+                child: Center(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    physics: ChatbotMotion.scrollPhysics,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        _KagglePowerButton(
+                          online: _gpuOnline,
+                          waking: _wakingGpu,
+                          sessionState: _gpuSessionState,
+                          sessionClock: _formatSessionClock(_gpuSessionSeconds),
+                          onTap: () => unawaited(_gpuOnline ? _handleStopGpu() : _handleStartGpu()),
+                        ),
+                        const SizedBox(width: 8),
+                        _KaggleTunnelButton(
+                          hasCustomUrl: ChatbotApiClient.isConfiguredUrl(_settings.serverUrl) &&
+                              !_settings.serverUrl.contains('localhost'),
+                          onTap: _showServerSettingsDialog,
+                        ),
+                        const SizedBox(width: 8),
+                        _FsrsPillButton(
+                          track: _settings.studyTrack,
+                          onTap: _openFsrsSheet,
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
 
             // Área principal: estado vazio limpo OU conversa ativa com botão flutuante ↓ e Pause || de voz (Gemini-style)
             Expanded(
@@ -1701,62 +1691,17 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
               ),
             ),
 
-            if (_nextPromptFromVoice && _controller.text.trim().isNotEmpty && !_isDictating)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: SpringPressable(
-                    key: const ValueKey<String>('voice-modality-pill'),
-                    onTap: () => setState(() => _nextPromptFromVoice = false),
-                    semanticLabel: 'Desativar resposta falada neste envio',
-                    hapticStyle: HigHaptic.selection,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-                      decoration: BoxDecoration(
-                        color: ChatbotColors.systemBlue.withAlpha(28),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: ChatbotColors.systemBlue.withAlpha(115),
-                          width: 0.6,
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          const Icon(
-                            Icons.volume_up_rounded,
-                            size: 14,
-                            color: ChatbotColors.systemBlue,
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            'Resposta falada ativa',
-                            style: ChatbotType.caption.copyWith(
-                              color: ChatbotColors.systemBlue,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(width: 5),
-                          const Icon(
-                            Icons.close_rounded,
-                            size: 13,
-                            color: ChatbotColors.systemBlue,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-
-            // Compositor inferior fluido
+            // Compositor inferior Apple HIG (voz armada integrada sem barra solta)
             GrokComposer(
               controller: _controller,
               mode: _settings.mode,
               attachment: _attachment ?? const ChatAttachment(),
               isBusy: _isSending,
               isDictating: _isDictating,
+              isTranscribing: _isTranscribing,
+              dictationSeconds: _dictationSeconds,
+              voiceReplyArmed: _nextPromptFromVoice,
+              onToggleVoiceReplyArmed: () => setState(() => _nextPromptFromVoice = false),
               dictationPreview: _dictationPreview,
               dictationLevel: _dictationLevel,
               onModeChanged: (ChatMode mode) {

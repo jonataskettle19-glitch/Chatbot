@@ -11,9 +11,9 @@ class ChatbotColors {
   static const Color surfaceTertiary = Color(0xFF2C2C2E); // tertiarySystemBackground
   static const Color surfaceHighlight = Color(0xFF3A3A3C); // quaternarySystemFill elevated
   static const Color glassFill = Color(0xCC1C1C1E); // Liquid Glass dark chrome (80%)
-  static const Color glassComposer = Color(0xE6161618);
-  static const Color hairline = Color(0x24FFFFFF); // ~0.14 alpha (iOS dark separator)
-  static const Color specular = Color(0x38FFFFFF); // ~0.22 alpha (borda superior sutil)
+  static const Color glassComposer = Color(0xFF1C1C1E); // Apple HIG secondarySystemGroupedBackground
+  static const Color hairline = Color(0x1FFFFFFF); // ~0.12 alpha (iOS dark separator)
+  static const Color specular = Color(0x24FFFFFF); // ~0.14 alpha (borda sutil Apple HIG)
   static const Color label = Color(0xFFFFFFFF);
   static const Color body = Color(0xEBFFFFFF); // 92% contraste confortável em OLED
   static const Color secondary = Color(0x99FFFFFF); // 60% (secondaryLabel)
@@ -113,10 +113,10 @@ class ChatbotType {
   );
 }
 
-/// Curvatura contínua estilo squircle da Apple (`ContinuousRectangleBorder`).
+/// Curvatura contínua simétrica Apple HIG (sem distorção de canto em containers compactos).
 ShapeBorder higSquircle(double radius, {BorderSide side = BorderSide.none}) {
-  return ContinuousRectangleBorder(
-    borderRadius: BorderRadius.circular(radius * 2.1),
+  return RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(radius),
     side: side,
   );
 }

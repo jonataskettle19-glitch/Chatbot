@@ -70,12 +70,12 @@ def test_render_proxy_instant_pool_routes(monkeypatch: pytest.MonkeyPatch) -> No
         yield {"type": "content", "delta": f"Oi instantâneo via {cfg.provider}!"}
         yield {"type": "done"}
 
-    async def _fake_tts(text: str, voice: str = "fem") -> bytes:
+    async def _fake_tts(cfg: instant_pool.PoolConfig, text: str, *, voice: str = "fem", instructions: str = "") -> bytes:
         assert text.strip()
         return b"\x01\x00" * 480
 
     monkeypatch.setattr(render_proxy, "stream_instant_pool_chat", _fake_stream)
-    monkeypatch.setattr(render_proxy, "synthesize_cpu_edge_tts_pcm24k", _fake_tts)
+    monkeypatch.setattr(render_proxy, "synthesize_instant_pool_pcm24k", _fake_tts)
 
     app = render_proxy.create_render_app()
     client = TestClient(app)
@@ -129,7 +129,7 @@ def test_instant_pool_live_websocket_full_protocol(monkeypatch: pytest.MonkeyPat
         yield {"type": "content", "delta": "Olá! Estou vendo seu caderno agora."}
         yield {"type": "done"}
 
-    async def _fake_tts(text: str, voice: str = "fem") -> bytes:
+    async def _fake_tts(cfg: instant_pool.PoolConfig, text: str, *, voice: str = "fem", instructions: str = "") -> bytes:
         return b"\x02\x00" * 240
 
     async def _fake_stt(cfg: instant_pool.PoolConfig, pcm_bytes: bytes, *, sample_rate: int = 16_000, language: str = "pt") -> str:
@@ -137,7 +137,7 @@ def test_instant_pool_live_websocket_full_protocol(monkeypatch: pytest.MonkeyPat
         return "o que você vê na folha?"
 
     monkeypatch.setattr(render_proxy, "stream_instant_pool_chat", _fake_stream)
-    monkeypatch.setattr(render_proxy, "synthesize_cpu_edge_tts_pcm24k", _fake_tts)
+    monkeypatch.setattr(render_proxy, "synthesize_instant_pool_pcm24k", _fake_tts)
     monkeypatch.setattr(render_proxy, "transcribe_instant_pool_pcm16", _fake_stt)
 
     app = render_proxy.create_render_app()
@@ -195,14 +195,14 @@ def test_ws_voice_loop_audio_utterance_pwa(monkeypatch):
         yield {"type": "content", "delta": "Resposta falada no PWA em tempo real."}
         yield {"type": "done"}
 
-    async def _fake_tts(text, voice="fem"):
+    async def _fake_tts(cfg, text, voice="fem", instructions=""):
         return b"\x02\x00" * 240
 
     async def _fake_stt(cfg, pcm, sample_rate=16000, language="pt"):
         return "oi pelo microfone do PWA"
 
     monkeypatch.setattr(render_proxy, "stream_instant_pool_chat", _fake_stream)
-    monkeypatch.setattr(render_proxy, "synthesize_cpu_edge_tts_pcm24k", _fake_tts)
+    monkeypatch.setattr(render_proxy, "synthesize_instant_pool_pcm24k", _fake_tts)
     monkeypatch.setattr(render_proxy, "transcribe_instant_pool_pcm16", _fake_stt)
 
     app = render_proxy.create_render_app()
@@ -227,5 +227,35 @@ def test_ws_voice_loop_audio_utterance_pwa(monkeypatch):
         assert "model_delta" in seen
         assert "audio_chunk" in seen
         assert "turn_complete" in seen
+
+
+def test_adaptive_voice_instructions_and_nanogpt_tts_routing(monkeypatch):
+    """Valida adaptação emocional do tom (empatia/entusiasmo/pergunta) + roteamento gpt-4o-mini-tts no NanoGPT."""
+    from instant_pool import build_adaptive_voice_instructions
+
+    assert "empático" in build_adaptive_voice_instructions("Calma, eu entendo você, foi difícil mesmo.")
+    assert "entusiasmado" in build_adaptive_voice_instructions("Isso ficou incrível, parabéns!")
+    assert "perguntas" in build_adaptive_voice_instructions("Como você prefere continuar?")
+
+    monkeypatch.setenv("LLM_PROVIDER", "nanogpt")
+    monkeypatch.setenv("NANOGPT_API_KEY", "sk-nano-test")
+
+    called = {}
+
+    async def _fake_nanogpt_tts(cfg, text, voice="fem", instructions=""):
+        called["provider"] = cfg.provider
+        called["text"] = text
+        called["voice"] = voice
+        return b"\x01\x00" * 120
+
+    monkeypatch.setattr(render_proxy, "synthesize_instant_pool_pcm24k", _fake_nanogpt_tts)
+    app = render_proxy.create_render_app()
+    client = TestClient(app)
+    resp = client.post("/synthesize", json={"text": "Oi! Tudo ótimo?", "voice": "fem"})
+    assert resp.status_code == 200
+    assert len(resp.content) == 240
+    assert called["provider"] == "nanogpt"
+    assert called["voice"] == "fem"
+
 
 

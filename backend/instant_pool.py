@@ -530,8 +530,9 @@ async def transcribe_instant_pool_pcm16(
     *,
     sample_rate: int = 16_000,
     language: str = "pt",
+    raise_on_error: bool = False,
 ) -> str:
-    """Transcreve PCM16 16 kHz via NanoGPT Whisper-Large-V3 (ou endpoint compatível) sem acordar Modal."""
+    """Transcreve PCM16 via NanoGPT Whisper-Large-V3 (100% na nuvem) sem acordar GPU Modal."""
     if not pcm_bytes or len(pcm_bytes) < 1600 or not cfg.active:
         return ""
     wav_bytes = pcm16_to_wav_bytes(pcm_bytes, sample_rate=sample_rate)
@@ -540,15 +541,114 @@ async def transcribe_instant_pool_pcm16(
     headers = {"Authorization": f"Bearer {cfg.api_key}"}
     files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
     data = {"model": model_name, "language": language}
-    async with httpx.AsyncClient(timeout=35.0) as client:
+    async with httpx.AsyncClient(timeout=45.0) as client:
         resp = await client.post(stt_url, headers=headers, files=files, data=data)
         if resp.status_code != 200:
+            if raise_on_error:
+                raise RuntimeError(f"STT {cfg.short_label} HTTP {resp.status_code}: {resp.text[:200]}")
             return ""
         try:
             payload = resp.json()
             return str(payload.get("text") or "").strip()
         except Exception:
             return resp.text.strip()
+
+
+def build_adaptive_voice_instructions(text: str) -> str:
+    """Adapta o tom, ritmo e emoção da voz humana em PT-BR conforme o contexto da fala."""
+    low = (text or "").lower()
+    if any(w in low for w in ("desculp", "sinto muito", "calma", "entendo você", "frustr", "difícil", "tranquilo", "lamento")):
+        return (
+            "Fale em português brasileiro extremamente natural, empático e acolhedor, "
+            "com voz humana suave, pausas reais e ritmo calmo. Nunca soe robótico ou monótono."
+        )
+    if "!" in text or any(w in low for w in ("incrível", "excelente", "perfeito", "parabéns", "genial", "bora", "show", "ótimo")):
+        return (
+            "Fale em português brasileiro expressivo, caloroso e entusiasmado, "
+            "com energia natural e entonação viva de conversa humana real, zero tom robótico."
+        )
+    if "?" in text:
+        return (
+            "Fale em português brasileiro espontâneo, próximo e curioso, com entonação natural "
+            "nas perguntas e cadência humana fluida, como alguém conversando frente a frente."
+        )
+    return (
+        "Fale em português brasileiro extremamente natural, fluente e humano, adaptando a entonação "
+        "e as pausas ao sentido da frase, como uma conversa real de perto. Nunca soe monótono nem robótico."
+    )
+
+
+async def synthesize_nanogpt_expressive_pcm24k(
+    cfg: PoolConfig,
+    text: str,
+    *,
+    voice: str = "fem",
+    instructions: str = "",
+) -> bytes:
+    """Voz humana expressiva na nuvem via NanoGPT `gpt-4o-mini-tts` (24 kHz PCM16 nativo, adapta tom)."""
+    cleaned = _MARKDOWN_CLEAN_RE.sub("", (text or "")).strip()
+    if not cleaned or not cfg.api_key.strip():
+        return b""
+    tts_model = os.environ.get("LLM_TTS_MODEL", "gpt-4o-mini-tts").strip() or "gpt-4o-mini-tts"
+    is_male = (voice or "").strip().lower() == "male"
+    oai_voice = (
+        os.environ.get("LLM_TTS_VOICE_MALE", "ash").strip()
+        if is_male
+        else os.environ.get("LLM_TTS_VOICE_FEM", "coral").strip()
+    )
+    tone = instructions.strip() or build_adaptive_voice_instructions(cleaned)
+    base = cfg.api_base.rstrip("/")
+    url = f"{base}/audio/speech"
+    headers = {
+        "Authorization": f"Bearer {cfg.api_key}",
+        "Content-Type": "application/json",
+    }
+    payload: Dict[str, Any] = {
+        "model": tts_model,
+        "input": cleaned[:3800],
+        "text": cleaned[:3800],
+        "voice": oai_voice,
+        "instructions": tone,
+        "speed": 1.0,
+        "response_format": "pcm",
+    }
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        resp = await client.post(url, headers=headers, json=payload)
+        if resp.status_code != 200:
+            raise RuntimeError(f"NanoGPT TTS HTTP {resp.status_code}: {resp.text[:200]}")
+        raw = resp.content
+        ct = (resp.headers.get("content-type") or "").lower()
+        if not raw:
+            return b""
+        # OpenAI / NanoGPT pcm já sai em 24 kHz 16-bit mono signed little-endian
+        if "pcm" in ct or ("mpeg" not in ct and "mp3" not in ct and "wav" not in ct and "ogg" not in ct and not raw.startswith((b"ID3", b"\xff\xf3", b"\xff\xfb", b"RIFF"))):
+            return raw[: len(raw) - (len(raw) % 2)]
+        return await asyncio.to_thread(_decode_audio_to_pcm24k, raw)
+
+
+async def synthesize_instant_pool_pcm24k(
+    cfg: PoolConfig,
+    text: str,
+    *,
+    voice: str = "fem",
+    instructions: str = "",
+) -> bytes:
+    """Seleciona a melhor voz expressiva na nuvem: NanoGPT gpt-4o-mini-tts -> fal.ai Chatterbox -> Edge-TTS fallback."""
+    cleaned = _MARKDOWN_CLEAN_RE.sub("", (text or "")).strip()
+    if not cleaned:
+        return b""
+    tts_backend = os.environ.get("TTS_BACKEND", "auto").strip().lower()
+    if cfg.active and cfg.provider == "nanogpt" and tts_backend not in ("edge", "chatterbox_fal"):
+        with suppress(Exception):
+            pcm = await synthesize_nanogpt_expressive_pcm24k(
+                cfg,
+                cleaned,
+                voice=voice,
+                instructions=instructions,
+            )
+            if pcm:
+                return pcm
+    return await synthesize_cpu_edge_tts_pcm24k(cleaned, voice=voice)
 
 
 async def synthesize_chatterbox_fal_pcm24k(text: str, *, fal_key: str) -> bytes:
