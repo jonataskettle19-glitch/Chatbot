@@ -1,48 +1,60 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
-import 'package:springster/springster.dart';
+import 'package:motor/motor.dart';
 
 import 'chatbot_tokens.dart';
 import '../widgets/spring_pressable.dart';
 
 /// Motor oficial de molas físicas Apple TV / SwiftUI (WWDC23 + WWDC18),
-/// alimentado pelo pacote real `springster` (pub.dev):
-/// - Presets idênticos ao `SwiftUI.Spring` (`.default`, `.smooth`, `.snappy`, `.bouncy`, `.interactiveSpring`);
-/// - Preservação contínua de velocidade ao interromper ou inverter qualquer gesto (zero reset brusco);
+/// alimentado pelo pacote oficial `motor 1.1.0` (`CupertinoMotion`) sobre Flutter 3.50.2:
+/// - Presets idênticos ao `SwiftUI.Spring` (`CupertinoMotion.smooth`, `.snappy`, `.bouncy`, `.interactive`);
+/// - Preservação contínua de velocidade ao interromper ou inverter qualquer gesto (`SingleMotionController`);
 /// - Projeção de momento WWDC18 (`projectVelocity`) + rubber-banding logarítmico autêntico do iOS;
 /// - Rotas (`AppleSpringPageRoute`) e folhas (`showAppleSpringSheet`) 100% dirigidas por física real.
 @immutable
 class ChatbotMotion {
-  /// Mola padrão oficial do iOS/SwiftUI (`duration: 0.55s, bounce: 0.0`).
-  static const Spring appleDefault = Spring.defaultIOS;
+  /// Mola padrão oficial do iOS/SwiftUI (`duration: 550 ms, bounce: 0.0`).
+  static const CupertinoMotion appleDefault = CupertinoMotion();
 
   /// Mola exata da transição espacial do Apple TV (Buscar / telas / overlays):
   /// decolagem imediata com assentamento sedoso e micro-presença orgânica.
-  static const Spring appleTvTransition = Spring(durationSeconds: 0.42, bounce: 0.08);
+  static const CupertinoMotion appleTvTransition = CupertinoMotion(
+    duration: Duration(milliseconds: 420),
+    bounce: 0.08,
+  );
 
   /// Mola SwiftUI `.snappy` ajustada para controles táteis, pills deslizantes e soltura de botões.
-  static const Spring appleSnappy = Spring(durationSeconds: 0.34, bounce: 0.14);
+  static const CupertinoMotion appleSnappy = CupertinoMotion.snappy(
+    duration: Duration(milliseconds: 340),
+  );
 
   /// Mola SwiftUI `.bouncy` para feedback vivo e expressivo.
-  static const Spring appleBouncy = Spring.bouncy;
+  static const CupertinoMotion appleBouncy = CupertinoMotion.bouncy();
 
-  /// Mola SwiftUI `.interactiveSpring` (`duration: 0.15s, dampingFraction: 0.86`)
+  /// Mola SwiftUI `.interactiveSpring` (`duration: 150 ms, bounce: 0.14`)
   /// para rastreamento instantâneo 1:1 do toque/arraste.
-  static const Spring appleInteractive = Spring.interactive;
+  static const CupertinoMotion appleInteractive = CupertinoMotion.interactive();
 
   /// Mola Apple iOS/tvOS para folhas modais com transferência de velocidade do dedo.
-  static const Spring appleSheet = Spring(durationSeconds: 0.46, bounce: 0.05);
+  static const CupertinoMotion appleSheet = CupertinoMotion(
+    duration: Duration(milliseconds: 460),
+    bounce: 0.05,
+  );
 
   /// Mola criticamente amortecida para o menu lateral deslizante (zero overshoot).
-  static const Spring appleDrawer = Spring(durationSeconds: 0.44, bounce: 0.0);
+  static const CupertinoMotion appleDrawer = CupertinoMotion.smooth(
+    duration: Duration(milliseconds: 440),
+  );
 
   /// Mola rápida sem rebote para mudanças discretas de layout/opacidade.
-  static const Spring appleSmoothQuick = Spring(durationSeconds: 0.28, bounce: 0.0);
+  static const CupertinoMotion appleSmoothQuick = CupertinoMotion.smooth(
+    duration: Duration(milliseconds: 280),
+  );
 
   /// Aliases compatíveis com toda a base do app.
-  static const Spring press = appleSnappy;
-  static const Spring settle = appleSmoothQuick;
+  static const CupertinoMotion press = appleSnappy;
+  static const CupertinoMotion settle = appleSmoothQuick;
 
   /// Escala contida durante o toque (Apple HIG).
   static const double pressedScale = 0.96;
@@ -54,7 +66,7 @@ class ChatbotMotion {
   static const Duration layoutDuration = Duration(milliseconds: 380);
   static const Duration microDuration = Duration(milliseconds: 240);
 
-  /// Curva baseada na mola `springster` para widgets implícitos do Flutter.
+  /// Curva baseada na mola `CupertinoMotion` (`motor`) para widgets implícitos do Flutter.
   static final Curve smooth = appleTvTransition.toCurve;
 
   /// Curva suave para barras de waveform contínuas.
@@ -104,17 +116,17 @@ class ChatbotScrollBehavior extends MaterialScrollBehavior {
 }
 
 /// Controller de rota que substitui curvas cúbicas do Flutter por `SpringSimulation` real
-/// preservando velocidade tanto em `forward()` quanto em `reverse()` (`animateBackWith`).
+/// (`CupertinoMotion`) preservando velocidade tanto em `forward()` quanto em `reverse()`.
 class _SpringRouteController extends AnimationController {
   _SpringRouteController({
     required super.vsync,
-    required this.forwardSpring,
-    required this.reverseSpring,
+    required this.forwardMotion,
+    required this.reverseMotion,
     super.debugLabel,
   }) : super.unbounded(value: 0.0);
 
-  final SpringDescription forwardSpring;
-  final SpringDescription reverseSpring;
+  final CupertinoMotion forwardMotion;
+  final CupertinoMotion reverseMotion;
 
   static const Tolerance _routeTolerance = Tolerance(distance: 0.002, velocity: 0.002);
 
@@ -123,7 +135,7 @@ class _SpringRouteController extends AnimationController {
     final double start = from ?? value;
     return animateWith(
       SpringSimulation(
-        forwardSpring,
+        forwardMotion.description,
         start,
         1.0,
         velocity,
@@ -137,7 +149,7 @@ class _SpringRouteController extends AnimationController {
     final double start = from ?? value;
     return animateBackWith(
       SpringSimulation(
-        reverseSpring,
+        reverseMotion.description,
         start,
         0.0,
         velocity,
@@ -148,18 +160,18 @@ class _SpringRouteController extends AnimationController {
 }
 
 /// Entrada física com mola Apple TV (scale `0.965 -> 1.0` + lift `14 -> 0` + fade)
-/// alimentada por `SpringBuilder` real do pacote `springster`.
+/// alimentada por `SingleMotionBuilder` real do pacote `motor`.
 class AppleSpringEntrance extends StatelessWidget {
   const AppleSpringEntrance({
     super.key,
     required this.child,
-    this.spring = ChatbotMotion.appleTvTransition,
+    this.motion = ChatbotMotion.appleTvTransition,
     this.offsetY = 14.0,
     this.beginScale = 0.965,
   });
 
   final Widget child;
-  final SpringDescription spring;
+  final Motion motion;
   final double offsetY;
   final double beginScale;
 
@@ -167,10 +179,10 @@ class AppleSpringEntrance extends StatelessWidget {
   Widget build(BuildContext context) {
     final bool reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
     if (reduceMotion) return child;
-    return SpringBuilder(
+    return SingleMotionBuilder(
       from: 0.0,
       value: 1.0,
-      spring: spring,
+      motion: motion,
       child: child,
       builder: (BuildContext ctx, double v, Widget? c) {
         final double opacity = v.clamp(0.0, 1.0);
@@ -189,7 +201,7 @@ class AppleSpringEntrance extends StatelessWidget {
 }
 
 /// Controle segmentado estilo Apple TV / iOS com pílula deslizante movida por
-/// `SpringBuilder` (`ChatbotMotion.appleSnappy`, velocidade contínua em toques rápidos).
+/// `SingleMotionBuilder` (`CupertinoMotion.snappy`, velocidade contínua em toques rápidos).
 class AppleSlidingPillToggle extends StatelessWidget {
   const AppleSlidingPillToggle({
     super.key,
@@ -220,10 +232,10 @@ class AppleSlidingPillToggle extends StatelessWidget {
           final double halfWidth = constraints.maxWidth / 2;
           return Stack(
             children: <Widget>[
-              SpringBuilder(
+              SingleMotionBuilder(
                 value: isLeftSelected ? 0.0 : 1.0,
-                spring: ChatbotMotion.appleSnappy,
-                simulate: !reduceMotion,
+                motion: ChatbotMotion.appleSnappy,
+                active: !reduceMotion,
                 builder: (BuildContext c, double t, Widget? _) {
                   return Transform.translate(
                     offset: Offset(t * halfWidth, 0),
@@ -293,18 +305,58 @@ class AppleSlidingPillToggle extends StatelessWidget {
   }
 }
 
-/// Transição de tela estilo Apple TV (profundidade espacial + mola física real `SpringSimulation`):
-/// a tela entrante emerge com escala `0.955 -> 1.0` + elevação `26 -> 0` + fade,
+/// Transição global de página com a curva física do Apple TV (`motor` `CupertinoMotion`)
+/// compatível com Flutter 3.50+.
+class AppleTvPageTransitionsBuilder extends PageTransitionsBuilder {
+  const AppleTvPageTransitionsBuilder();
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    final bool reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    if (reduceMotion) return child;
+    final CurvedAnimation curved = CurvedAnimation(
+      parent: animation,
+      curve: ChatbotMotion.smooth,
+      reverseCurve: ChatbotMotion.appleSmoothQuick.toCurve,
+    );
+    return AnimatedBuilder(
+      animation: curved,
+      child: child,
+      builder: (BuildContext ctx, Widget? c) {
+        final double v = curved.value;
+        final double opacity = v.clamp(0.0, 1.0);
+        final double scale = 0.96 + 0.04 * v;
+        final double dy = 20.0 * (1.0 - v);
+        return Opacity(
+          opacity: opacity,
+          child: Transform.translate(
+            offset: Offset(0, dy),
+            child: Transform.scale(scale: scale, child: c),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Transição de tela estilo Apple TV (profundidade espacial + mola física real `CupertinoMotion`):
+/// a tela entrante emerge com escala `0.955 -> 1.0` + elevação `24 -> 0` + fade,
 /// preservando velocidade se interrompida no meio.
 class AppleSpringPageRoute<T> extends PageRoute<T> {
   AppleSpringPageRoute({
     required this.builder,
     super.settings,
-    this.spring = ChatbotMotion.appleTvTransition,
+    this.motion = ChatbotMotion.appleTvTransition,
   });
 
   final WidgetBuilder builder;
-  final SpringDescription spring;
+  final CupertinoMotion motion;
 
   @override
   bool get opaque => false;
@@ -331,8 +383,8 @@ class AppleSpringPageRoute<T> extends PageRoute<T> {
   AnimationController createAnimationController() {
     return _SpringRouteController(
       vsync: navigator!,
-      forwardSpring: spring,
-      reverseSpring: ChatbotMotion.appleSmoothQuick,
+      forwardMotion: motion,
+      reverseMotion: ChatbotMotion.appleSmoothQuick,
       debugLabel: 'AppleSpringPageRoute',
     );
   }
@@ -395,7 +447,7 @@ class AppleSpringPageRoute<T> extends PageRoute<T> {
   }
 }
 
-/// Folha modal Apple TV / iOS 100% movida por física real `SpringSimulation`:
+/// Folha modal Apple TV / iOS 100% movida por física real `CupertinoMotion` (`motor 1.1.0`):
 /// - abre com mola orgânica real (`ChatbotMotion.appleSheet`), nunca o slide rígido de 250ms do Android;
 /// - suporta arrastar com o dedo 1:1 para baixo (com projeção de momento WWDC18 + transferência de velocidade);
 /// - puxar para cima aplica rubber-banding autêntico do iOS sem quebrar o layout.
@@ -440,8 +492,8 @@ class _AppleSpringSheetRoute<T> extends PopupRoute<T> {
   AnimationController createAnimationController() {
     return _SpringRouteController(
       vsync: navigator!,
-      forwardSpring: ChatbotMotion.appleSheet,
-      reverseSpring: ChatbotMotion.appleSmoothQuick,
+      forwardMotion: ChatbotMotion.appleSheet,
+      reverseMotion: ChatbotMotion.appleSmoothQuick,
       debugLabel: 'AppleSpringSheetRoute',
     );
   }
@@ -500,8 +552,8 @@ class _AppleSpringSheetBody extends StatefulWidget {
 
 class _AppleSpringSheetBodyState extends State<_AppleSpringSheetBody>
     with SingleTickerProviderStateMixin {
-  late final SpringSimulationController _dragCtrl = SpringSimulationController.unbounded(
-    spring: ChatbotMotion.appleSheet,
+  late final SingleMotionController _dragCtrl = SingleMotionController(
+    motion: ChatbotMotion.appleSheet,
     vsync: this,
     initialValue: 0.0,
   );

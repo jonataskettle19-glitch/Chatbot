@@ -40,7 +40,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
       child: AppleSpringEntrance(
         offsetY: 12.0,
         beginScale: 0.975,
-        spring: ChatbotMotion.appleTvTransition,
+        motion: ChatbotMotion.appleTvTransition,
         child: widget.message.isUser ? _buildUserBubble() : _buildAssistantBlock(),
       ),
     );

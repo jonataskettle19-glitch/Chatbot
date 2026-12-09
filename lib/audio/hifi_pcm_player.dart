@@ -4,7 +4,6 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart';
-import 'package:flutter_pcm_sound/flutter_pcm_sound.dart';
 
 class PcmChunkStats {
   const PcmChunkStats({required this.rms, required this.zcr, required this.samples});
@@ -47,41 +46,33 @@ class NativeHiFiPcmSink implements PcmSink {
   bool get _isAndroid => defaultTargetPlatform == TargetPlatform.android;
 
   @override
-  Future<void> open(int sampleRate) {
-    if (_isAndroid) {
-      return _channel.invokeMethod<void>('open', <String, Object?>{
-        'sampleRate': sampleRate,
-        'channelCount': 1,
-      });
-    }
-    return FlutterPcmSound.setup(sampleRate: sampleRate, channelCount: 1);
+  Future<void> open(int sampleRate) async {
+    if (!_isAndroid) return;
+    await _channel.invokeMethod<void>('open', <String, Object?>{
+      'sampleRate': sampleRate,
+      'channelCount': 1,
+    });
   }
 
   @override
-  Future<void> write(Uint8List pcm) {
+  Future<void> write(Uint8List pcm) async {
+    if (!_isAndroid) return;
     final Uint8List exact = (pcm.offsetInBytes == 0 && pcm.lengthInBytes == pcm.buffer.lengthInBytes)
         ? pcm
         : Uint8List.fromList(pcm);
-    if (_isAndroid) {
-      return _channel.invokeMethod<void>('write', <String, Object?>{'bytes': exact});
-    }
-    return FlutterPcmSound.feed(PcmArrayInt16(bytes: exact.buffer.asByteData()));
+    await _channel.invokeMethod<void>('write', <String, Object?>{'bytes': exact});
   }
 
   @override
-  Future<void> flushImmediate() {
-    if (_isAndroid) {
-      return _channel.invokeMethod<void>('flushImmediate');
-    }
-    return close();
+  Future<void> flushImmediate() async {
+    if (!_isAndroid) return;
+    await _channel.invokeMethod<void>('flushImmediate');
   }
 
   @override
-  Future<void> close() {
-    if (_isAndroid) {
-      return _channel.invokeMethod<void>('close');
-    }
-    return FlutterPcmSound.release();
+  Future<void> close() async {
+    if (!_isAndroid) return;
+    await _channel.invokeMethod<void>('close');
   }
 }
 

@@ -1,7 +1,7 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:springster/springster.dart';
+import 'package:motor/motor.dart';
 
 import '../theme/chatbot_motion.dart';
 import '../theme/chatbot_tokens.dart';
@@ -9,10 +9,10 @@ import '../theme/chatbot_tokens.dart';
 /// Níveis de feedback tátil (Apple HIG • Playing Haptics).
 enum HigHaptic { none, selection, light, medium }
 
-/// Controle tátil alimentado pelas molas físicas reais do pacote `springster` (Apple TV / SwiftUI):
+/// Controle tátil alimentado pelo pacote oficial `motor 1.1.0` (`CupertinoMotion`):
 /// - área mínima de toque de 44×44 pt (Apple HIG);
-/// - resposta imediata no `onPointerDown` com `ChatbotMotion.appleInteractive` (0.15s);
-/// - retorno elástico com `ChatbotMotion.appleSnappy` preservando 100% da velocidade em interrupções;
+/// - resposta imediata no `onPointerDown` com `CupertinoMotion.interactive` (150 ms);
+/// - retorno elástico com `CupertinoMotion.snappy` preservando 100% da velocidade em interrupções;
 /// - cancelamento natural quando o dedo arrasta além de `kTouchSlop`;
 /// - respeita "Reduzir movimento" (`MediaQuery.disableAnimations`).
 class SpringPressable extends StatefulWidget {
@@ -46,8 +46,8 @@ class SpringPressable extends StatefulWidget {
 }
 
 class _SpringPressableState extends State<SpringPressable> with SingleTickerProviderStateMixin {
-  late final SpringSimulationController _scale = SpringSimulationController.unbounded(
-    spring: ChatbotMotion.appleSnappy,
+  late final SingleMotionController _scale = SingleMotionController(
+    motion: ChatbotMotion.appleSnappy,
     vsync: this,
     initialValue: 1.0,
   );
@@ -73,7 +73,7 @@ class _SpringPressableState extends State<SpringPressable> with SingleTickerProv
       _scale.value = 1.0;
       return;
     }
-    _scale.spring = pressing ? ChatbotMotion.appleInteractive : ChatbotMotion.appleSnappy;
+    _scale.motion = pressing ? ChatbotMotion.appleInteractive : ChatbotMotion.appleSnappy;
     _scale.animateTo(target);
   }
 

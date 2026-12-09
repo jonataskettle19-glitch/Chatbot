@@ -49,11 +49,11 @@ class ChatbotApp extends StatelessWidget {
         ),
         pageTransitionsTheme: const PageTransitionsTheme(
           builders: <TargetPlatform, PageTransitionsBuilder>{
-            TargetPlatform.android: CupertinoPageTransitionsBuilder(),
-            TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
-            TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
-            TargetPlatform.windows: CupertinoPageTransitionsBuilder(),
-            TargetPlatform.linux: CupertinoPageTransitionsBuilder(),
+            TargetPlatform.android: AppleTvPageTransitionsBuilder(),
+            TargetPlatform.iOS: AppleTvPageTransitionsBuilder(),
+            TargetPlatform.macOS: AppleTvPageTransitionsBuilder(),
+            TargetPlatform.windows: AppleTvPageTransitionsBuilder(),
+            TargetPlatform.linux: AppleTvPageTransitionsBuilder(),
           },
         ),
         fontFamily: 'Inter',

@@ -1,14 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:motor/motor.dart';
 import 'package:record/record.dart';
-import 'package:springster/springster.dart';
 
 import '../audio/hifi_pcm_player.dart';
 import '../models/chat_models.dart';
@@ -54,18 +53,18 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   final AudioRecorder _dictationRecorder = AudioRecorder();
   final HiFiStreamPlayer _ttsPlayer = HiFiStreamPlayer(sampleRate: 24000);
 
-  late final SpringSimulationController _drawerSpring = SpringSimulationController.unbounded(
-    spring: ChatbotMotion.appleDrawer,
+  late final SingleMotionController _drawerSpring = SingleMotionController(
+    motion: ChatbotMotion.appleDrawer,
     vsync: this,
     initialValue: 0.0,
   );
-  late final SpringSimulationController _searchSpring = SpringSimulationController.unbounded(
-    spring: ChatbotMotion.appleTvTransition,
+  late final SingleMotionController _searchSpring = SingleMotionController(
+    motion: ChatbotMotion.appleTvTransition,
     vsync: this,
     initialValue: 0.0,
   );
-  late final SpringSimulationController _searchDragSpring = SpringSimulationController.unbounded(
-    spring: ChatbotMotion.appleSheet,
+  late final SingleMotionController _searchDragSpring = SingleMotionController(
+    motion: ChatbotMotion.appleSheet,
     vsync: this,
     initialValue: 0.0,
   );
@@ -179,14 +178,14 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     HapticFeedback.selectionClick();
     if (_searchOpen) _closeSearch();
     setState(() => _drawerOpen = true);
-    _drawerSpring.spring = ChatbotMotion.appleDrawer;
+    _drawerSpring.motion = ChatbotMotion.appleDrawer;
     _drawerSpring.animateTo(1.0, withVelocity: velocity);
   }
 
   void _closeDrawer({double velocity = 0.0}) {
     FocusScope.of(context).unfocus();
     setState(() => _drawerOpen = false);
-    _drawerSpring.spring = ChatbotMotion.appleSmoothQuick;
+    _drawerSpring.motion = ChatbotMotion.appleSmoothQuick;
     _drawerSpring.animateTo(0.0, withVelocity: velocity);
   }
 
@@ -197,7 +196,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _searchDragSpring.value = 0.0;
     _searchDragRaw = 0.0;
     setState(() => _searchOpen = true);
-    _searchSpring.spring = ChatbotMotion.appleTvTransition;
+    _searchSpring.motion = ChatbotMotion.appleTvTransition;
     _searchSpring.animateTo(1.0);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _searchOpen) _searchOverlayFocus.requestFocus();
@@ -207,7 +206,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   void _closeSearch({double velocity = 0.0}) {
     _searchOverlayFocus.unfocus();
     setState(() => _searchOpen = false);
-    _searchSpring.spring = ChatbotMotion.appleSmoothQuick;
+    _searchSpring.motion = ChatbotMotion.appleSmoothQuick;
     _searchSpring.animateTo(0.0, withVelocity: velocity);
     _searchDragSpring.animateTo(0.0);
   }
@@ -352,17 +351,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
 
   Future<void> _pickFile() async {
     try {
-      final FilePickerResult? picked = await FilePicker.pickFiles(
-        allowMultiple: false,
-        withData: true,
-      );
-      if (picked == null || picked.files.isEmpty || !mounted) return;
-      final PlatformFile pf = picked.files.first;
-      Uint8List? bytes = pf.bytes;
-      if (bytes == null && pf.path != null) {
-        bytes = await File(pf.path!).readAsBytes();
-      }
-      if (bytes == null || !mounted) return;
+      final PlatformFile? pf = await FilePicker.pickFile();
+      if (pf == null || !mounted) return;
+      final Uint8List bytes = await pf.readAsBytes();
+      if (bytes.isEmpty || !mounted) return;
 
       final String lower = pf.name.toLowerCase();
       if (lower.endsWith('.png') ||
@@ -1045,11 +1037,11 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
                   Positioned(
                     right: 16,
                     top: 8,
-                    child: SpringBuilder(
+                    child: SingleMotionBuilder(
                       from: 0.0,
                       value: 1.0,
-                      spring: ChatbotMotion.appleSnappy,
-                      simulate: !reduceMotion,
+                      motion: ChatbotMotion.appleSnappy,
+                      active: !reduceMotion,
                       builder: (BuildContext ctx, double v, Widget? child) {
                         return Opacity(
                           opacity: v.clamp(0.0, 1.0),
@@ -1094,10 +1086,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
                   Positioned(
                     right: 16,
                     bottom: 10,
-                    child: SpringBuilder(
+                    child: SingleMotionBuilder(
                       value: _showScrollToBottom ? 1.0 : 0.0,
-                      spring: ChatbotMotion.appleSnappy,
-                      simulate: !reduceMotion,
+                      motion: ChatbotMotion.appleSnappy,
+                      active: !reduceMotion,
                       builder: (BuildContext ctx, double v, Widget? child) {
                         final double opacity = v.clamp(0.0, 1.0);
                         return IgnorePointer(

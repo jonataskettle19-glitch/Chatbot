@@ -181,11 +181,11 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('Molas Apple TV (springster): Buscar morph + interrupção + projeção WWDC18',
+    testWidgets('Molas Apple TV (motor 1.1.0 CupertinoMotion): Buscar morph + interrupção + projeção WWDC18',
         (WidgetTester tester) async {
-      // Verifica fórmulas WWDC18 e constantes SwiftUI reais
-      expect(ChatbotMotion.appleDefault.durationSeconds, 0.55);
-      expect(ChatbotMotion.appleInteractive.durationSeconds, 0.15);
+      // Verifica fórmulas WWDC18 e constantes CupertinoMotion reais
+      expect(ChatbotMotion.appleDefault.duration, const Duration(milliseconds: 550));
+      expect(ChatbotMotion.appleInteractive.duration, const Duration(milliseconds: 150));
       expect(ChatbotMotion.projectVelocity(1000.0), greaterThan(400.0));
       expect(ChatbotMotion.rubberBand(-100.0, 44.0).abs(), lessThan(44.0));
 
