@@ -115,7 +115,9 @@ void main() {
       await tester.tap(find.text('Ligar GPU'));
       await tester.pumpAndSettle();
 
-      expect(find.text('GPU Kaggle (2x T4 • Grátis)'), findsOneWidget);
+      expect(find.text('Motor da IA (Pool <1s ou Modal)'), findsOneWidget);
+      expect(find.text('Chutes Heretic'), findsOneWidget);
+      expect(find.text('NVIDIA \$0'), findsOneWidget);
       expect(find.textContaining('localhost'), findsNothing);
       await tester.tap(find.text('Cancelar'));
       await tester.pumpAndSettle();
@@ -228,12 +230,21 @@ void main() {
       );
       await tester.pump();
 
-      // 1. Toca em Configurar Nuvem, preenche URL simulando nuvem + token e conecta
+      // 1. Toca em Configurar Nuvem, expande ajustes avançados, preenche URL + token e conecta
       await tester.tap(find.text('Configurar Nuvem'));
       await tester.pumpAndSettle();
-      final Finder dialogFields = find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField));
-      await tester.enterText(dialogFields.at(0), 'http://127.0.0.1:${server.port}');
-      await tester.enterText(dialogFields.at(1), 'token-robo-99');
+      await tester.tap(find.text('Modal L40S'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Mostrar ajustes avançados (URL / Modelo / Kaggle)'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, 'URL do Servidor Proxy (Render / VPS)'),
+        'http://127.0.0.1:${server.port}',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextField, 'GPU_CONTROL_TOKEN (opcional)'),
+        'token-robo-99',
+      );
       await tester.tap(find.text('Conectar'));
       await tester.pump();
 

@@ -62,6 +62,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
   bool _gpuOnline = false;
   bool _wakingGpu = false;
   bool _isModalProvider = false;
+  bool _isInstantPool = false;
+  String _poolLabel = '';
   double _gpuSavingsPct = 0.0;
   int _gpuSessionSeconds = 0;
   String _gpuSessionState = '';
@@ -198,9 +200,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
         setState(() => _gpuSessionSeconds++);
       }
     });
-    // CRÍTICO ANTI-GASTO: nunca faz polling periódico quando Modal está ativo ou URL direta .modal.run
-    final bool isDirectModal = _isModalProvider || _settings.serverUrl.contains('.modal.run');
-    if (widget.autoWarmOnStart && !isDirectModal) {
+    // CRÍTICO ANTI-GASTO: nunca faz polling periódico quando Modal ou Instant Pool está ativo
+    final bool skipPolling =
+        _isModalProvider || _isInstantPool || _settings.hasInstantPoolKey || _settings.serverUrl.contains('.modal.run');
+    if (widget.autoWarmOnStart && !skipPolling) {
       _passivePollTimer = Timer.periodic(const Duration(seconds: 15), (_) async {
         if (!mounted || !_gpuOnline) return;
         final ChatbotHealthInfo? info =
@@ -325,26 +328,45 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
         });
       }
       final ChatbotGpuStatus? directCheck = ChatbotApiClient.isConfiguredUrl(_settings.serverUrl)
-          ? await ChatbotApiClient.checkGpuStatus(_settings.serverUrl, passive: !force)
+          ? await ChatbotApiClient.checkGpuStatus(
+              _settings.serverUrl,
+              passive: !force,
+              apiProvider: _settings.llmProvider,
+              apiKey: _settings.llmApiKey,
+              apiBase: _settings.llmApiBase,
+              apiModel: _settings.llmModel,
+            )
           : null;
       if (directCheck != null) {
         if (directCheck.active && directCheck.health != null) {
           _healthInfo = directCheck.health;
-          _startSessionTimers(directCheck.health!.uptimeSeconds);
+          final bool isPool = directCheck.isInstantPool;
           final bool isModal = directCheck.isModal;
+          final String pLabel = directCheck.poolShortLabel.isNotEmpty
+              ? directCheck.poolShortLabel
+              : (findInstantPoolPreset(_settings.llmProvider)?.shortLabel ?? 'Pool <1s');
           if (mounted) {
             setState(() {
               _gpuOnline = true;
               _wakingGpu = false;
+              _isInstantPool = isPool;
               _isModalProvider = isModal;
+              _poolLabel = pLabel;
               _gpuSavingsPct = directCheck.savingsPct;
-              _gpuSessionState = isModal ? (directCheck.warm ? 'ACTIVE' : 'STANDBY') : 'ACTIVE';
-              _gpuStatusLabel = isModal
-                  ? (directCheck.warm
-                      ? 'MODAL L40S: ATIVA'
-                      : 'MODAL ECO: STANDBY (${directCheck.savingsPct.round()}% eco)')
-                  : 'GPU KAGGLE: ATIVA';
+              _gpuSessionState = isPool
+                  ? 'ACTIVE'
+                  : (isModal ? (directCheck.warm ? 'ACTIVE' : 'STANDBY') : 'ACTIVE');
+              _gpuStatusLabel = isPool
+                  ? '${pLabel.toUpperCase()} • <1s · \$0 parado'
+                  : (isModal
+                      ? (directCheck.warm
+                          ? 'MODAL L40S: ATIVA'
+                          : 'MODAL ECO: STANDBY (${directCheck.savingsPct.round()}% eco)')
+                      : 'GPU KAGGLE: ATIVA');
             });
+          }
+          if (!isPool) {
+            _startSessionTimers(directCheck.health!.uptimeSeconds);
           }
           return true;
         }
@@ -792,8 +814,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
       _dictationLevel = 0.0;
     });
 
-    // Quando a GPU Kaggle está dormindo/na fila, ativa o reconhecimento nativo PT-BR no celular imediatamente.
-    if (!_gpuOnline && await _tryStartNativeSpeech()) {
+    // No Instant Pool ($0 GPU) ou quando GPU está dormindo, usa o reconhecimento nativo PT-BR do celular imediatamente.
+    if ((_isInstantPool || _settings.hasInstantPoolKey || !_gpuOnline) &&
+        await _tryStartNativeSpeech()) {
       return;
     }
 
@@ -997,9 +1020,11 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
       id: 'a-${DateTime.now().microsecondsSinceEpoch}',
       isUser: false,
       text: '',
-      statusText: _gpuOnline
-          ? (_isModalProvider ? 'Gerando na Modal L40S...' : 'Conectando ao Gemma 4 31B Heretic...')
-          : 'Acordando Gemma 4 31B Heretic na GPU...',
+      statusText: (_isInstantPool || _settings.hasInstantPoolKey)
+          ? 'Respondendo via ${_poolLabel.isNotEmpty ? _poolLabel : 'Pool <1s'}...'
+          : (_gpuOnline
+              ? (_isModalProvider ? 'Gerando na Modal L40S...' : 'Conectando ao Gemma 4 31B Heretic...')
+              : 'Acordando Gemma 4 31B Heretic na GPU...'),
       isStreaming: true,
       kcId: _settings.studyTrack == StudyTrack.general ? null : _activeKcId,
     );
@@ -1063,8 +1088,12 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
       fileText: currentAtt?.fileText,
       track: _settings.studyTrack.apiValue,
       kcId: _activeKcId,
-      useChandraOcr: _settings.useChandraOcr && currentAtt?.imageBytes != null,
+      useChandraOcr: _settings.useChandraOcr && currentAtt?.imageBytes != null && !_isInstantPool && !_settings.hasInstantPoolKey,
       saveToR2: _settings.saveMediaToR2 && currentAtt?.imageBytes != null,
+      apiProvider: _settings.llmProvider,
+      apiKey: _settings.llmApiKey,
+      apiBase: _settings.llmApiBase,
+      apiModel: _settings.llmModel,
       ensureWarm: false,
       onStatus: (String s) {
         if (mounted) {
@@ -1193,6 +1222,11 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
           serverUrl: _settings.serverUrl,
           text: clause,
           voice: _settings.voice,
+          apiProvider: _settings.llmProvider,
+          apiKey: _settings.llmApiKey,
+          apiBase: _settings.llmApiBase,
+          apiModel: _settings.llmModel,
+          preferCpuTts: _isInstantPool || _settings.hasInstantPoolKey,
         ).listen(
           (Uint8List pcm) {
             if (_autoSpeakActive) _ttsPlayer.add(pcm);
@@ -1246,6 +1280,11 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
       serverUrl: _settings.serverUrl,
       text: msg.text,
       voice: _settings.voice,
+      apiProvider: _settings.llmProvider,
+      apiKey: _settings.llmApiKey,
+      apiBase: _settings.llmApiBase,
+      apiModel: _settings.llmModel,
+      preferCpuTts: _isInstantPool || _settings.hasInstantPoolKey,
     ).listen(
       (Uint8List pcm) => _ttsPlayer.add(pcm),
       onError: (Object err) {
@@ -1401,6 +1440,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
         gpuOnline: _gpuOnline,
         wakingGpu: _wakingGpu,
         isModalProvider: _isModalProvider,
+        isInstantPool: _isInstantPool,
+        poolLabel: _poolLabel,
         gpuWarm: _gpuSessionState == 'ACTIVE',
         savingsPct: _gpuSavingsPct,
         sessionClock: _formatSessionClock(_gpuSessionSeconds),
@@ -1409,6 +1450,17 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
           _gpuOnline = false;
           _healthInfo = null;
           _updateSettings(updated);
+          if (updated.llmProvider.isNotEmpty) {
+            unawaited(
+              ChatbotApiClient.syncPoolConfig(
+                serverUrl: updated.serverUrl,
+                llmProvider: updated.llmProvider,
+                llmApiKey: updated.llmApiKey,
+                llmApiBase: updated.llmApiBase,
+                llmModel: updated.llmModel,
+              ),
+            );
+          }
           unawaited(_ensureServerAwake(force: true));
         },
       ),
@@ -1445,11 +1497,13 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
                           label: hasMessages
                               ? _activeChat.title
                               : (_gpuOnline
-                                  ? (_isModalProvider
-                                      ? (_gpuSessionState == 'ACTIVE'
-                                          ? 'MODAL L40S: ATIVA • ${_formatSessionClock(_gpuSessionSeconds)}'
-                                          : 'MODAL ECO: STANDBY (${_gpuSavingsPct.round()}% eco)')
-                                      : 'GPU KAGGLE: ATIVA • ${_formatSessionClock(_gpuSessionSeconds)}')
+                                  ? (_isInstantPool
+                                      ? '${_poolLabel.isNotEmpty ? _poolLabel.toUpperCase() : 'POOL <1s'} • \$0 parado'
+                                      : (_isModalProvider
+                                          ? (_gpuSessionState == 'ACTIVE'
+                                              ? 'MODAL L40S: ATIVA • ${_formatSessionClock(_gpuSessionSeconds)}'
+                                              : 'MODAL ECO: STANDBY (${_gpuSavingsPct.round()}% eco)')
+                                          : 'GPU KAGGLE: ATIVA • ${_formatSessionClock(_gpuSessionSeconds)}'))
                                   : _gpuStatusLabel),
                           online: _gpuOnline,
                           waking: _wakingGpu || _gpuSessionState == 'RUNNING',
@@ -2525,6 +2579,8 @@ class _CloudSettingsDialog extends StatefulWidget {
     required this.sessionClock,
     required this.onConnect,
     this.isModalProvider = false,
+    this.isInstantPool = false,
+    this.poolLabel = '',
     this.gpuWarm = false,
     this.savingsPct = 99.0,
   });
@@ -2535,6 +2591,8 @@ class _CloudSettingsDialog extends StatefulWidget {
   final String sessionClock;
   final ValueChanged<ChatbotSettings> onConnect;
   final bool isModalProvider;
+  final bool isInstantPool;
+  final String poolLabel;
   final bool gpuWarm;
   final double savingsPct;
 
@@ -2544,33 +2602,55 @@ class _CloudSettingsDialog extends StatefulWidget {
 
 class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
   late final TextEditingController _urlCtrl;
+  late final TextEditingController _apiKeyCtrl;
+  late final TextEditingController _modelCtrl;
   late final TextEditingController _tokCtrl;
   late final TextEditingController _userCtrl;
   late final TextEditingController _keyCtrl;
   late final TextEditingController _slugCtrl;
+  late String _selectedProvider;
   late bool _autoSpeakVoice;
-  late bool _showLegacyKaggle;
+  late bool _showAdvanced;
 
   @override
   void initState() {
     super.initState();
     _urlCtrl = TextEditingController(text: widget.settings.serverUrl);
+    _apiKeyCtrl = TextEditingController(text: widget.settings.llmApiKey);
+    _selectedProvider = widget.settings.llmProvider.isNotEmpty
+        ? widget.settings.llmProvider
+        : (widget.isInstantPool ? 'chutes' : 'chutes');
+    final InstantPoolPreset? preset = findInstantPoolPreset(_selectedProvider);
+    _modelCtrl = TextEditingController(
+      text: widget.settings.llmModel.isNotEmpty
+          ? widget.settings.llmModel
+          : (preset?.model ?? ''),
+    );
     _tokCtrl = TextEditingController(text: widget.settings.controlToken);
     _userCtrl = TextEditingController(text: widget.settings.kaggleUsername);
     _keyCtrl = TextEditingController(text: widget.settings.kaggleKey);
     _slugCtrl = TextEditingController(text: widget.settings.kaggleKernelSlug);
     _autoSpeakVoice = widget.settings.autoSpeakVoiceReplies;
-    _showLegacyKaggle = !widget.isModalProvider;
+    _showAdvanced = false;
   }
 
   @override
   void dispose() {
     _urlCtrl.dispose();
+    _apiKeyCtrl.dispose();
+    _modelCtrl.dispose();
     _tokCtrl.dispose();
     _userCtrl.dispose();
     _keyCtrl.dispose();
     _slugCtrl.dispose();
     super.dispose();
+  }
+
+  void _selectPreset(InstantPoolPreset preset) {
+    setState(() {
+      _selectedProvider = preset.id;
+      _modelCtrl.text = preset.model;
+    });
   }
 
   InputDecoration _iosFieldDecoration({
@@ -2605,6 +2685,10 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final InstantPoolPreset activePreset =
+        findInstantPoolPreset(_selectedProvider) ?? kInstantPoolPresets.first;
+    final bool needsApiKey = _selectedProvider != 'modal';
+
     return AlertDialog(
       backgroundColor: ChatbotColors.surfaceElevated,
       surfaceTintColor: Colors.transparent,
@@ -2613,7 +2697,9 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
         side: const BorderSide(color: ChatbotColors.specular, width: 0.6),
       ),
       title: Text(
-        widget.isModalProvider ? 'Modal Serverless Eco (L40S)' : 'GPU Kaggle (2x T4 • Grátis)',
+        widget.isInstantPool
+            ? 'Pool Instantâneo (<1s · \$0 parado)'
+            : 'Motor da IA (Pool <1s ou Modal)',
         style: ChatbotType.title,
       ),
       content: SingleChildScrollView(
@@ -2632,106 +2718,154 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
                 borderRadius: BorderRadius.circular(10),
               ),
               child: Text(
-                widget.isModalProvider
-                    ? (widget.gpuWarm
-                        ? 'MODAL L40S: ATIVA (${widget.sessionClock})'
-                        : 'MODAL ECO: STANDBY (${widget.savingsPct.round()}% eco)')
-                    : (widget.gpuOnline
-                        ? 'GPU KAGGLE: ATIVA (${widget.sessionClock})'
-                        : (widget.wakingGpu ? 'GPU KAGGLE: CONECTANDO...' : 'GPU KAGGLE: DESLIGADA')),
+                widget.isInstantPool
+                    ? '${widget.poolLabel.isNotEmpty ? widget.poolLabel.toUpperCase() : 'POOL <1s'} ATIVO (\$0,00 parado)'
+                    : (widget.isModalProvider
+                        ? (widget.gpuWarm
+                            ? 'MODAL L40S: ATIVA (${widget.sessionClock})'
+                            : 'MODAL ECO: STANDBY (${widget.savingsPct.round()}% eco)')
+                        : (widget.gpuOnline
+                            ? 'CONECTADO (${widget.sessionClock})'
+                            : (widget.wakingGpu ? 'CONECTANDO...' : 'DESLIGADO'))),
                 style: ChatbotType.caption.copyWith(
                   color: widget.gpuOnline ? ChatbotColors.activeGreen : ChatbotColors.thinkingAccent,
                   fontWeight: FontWeight.w600,
                 ),
               ),
             ),
+            const SizedBox(height: 10),
+            Text(
+              'Escolha o motor (zero espera de 36s):',
+              style: ChatbotType.caption.copyWith(color: ChatbotColors.label, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: kInstantPoolPresets.map((InstantPoolPreset p) {
+                final bool sel = p.id == _selectedProvider;
+                return ChoiceChip(
+                  label: Text(
+                    p.shortLabel,
+                    style: ChatbotType.caption.copyWith(
+                      color: sel ? ChatbotColors.pillInk : ChatbotColors.label,
+                      fontWeight: sel ? FontWeight.w600 : FontWeight.w500,
+                    ),
+                  ),
+                  selected: sel,
+                  selectedColor: ChatbotColors.pillWhite,
+                  backgroundColor: ChatbotColors.surfaceTertiary,
+                  side: BorderSide(
+                    color: sel ? ChatbotColors.pillWhite : ChatbotColors.hairline,
+                    width: 0.6,
+                  ),
+                  onSelected: (_) => _selectPreset(p),
+                );
+              }).toList(),
+            ),
             const SizedBox(height: 8),
             Text(
-              widget.isModalProvider
-                  ? 'Chat: Gemma 4 31B QAT MTP · Live: Gemma 4 26B-A4B · Ouvido: Parakeet PT-BR · Boca: Chatterbox PT-BR · VAD: Silero.'
-                  : 'Conecte o servidor na nuvem para ativar respostas e voz.',
+              '${activePreset.costHint}${activePreset.signupUrl.isNotEmpty ? ' · Chave em ${activePreset.signupUrl}' : ''}',
               style: ChatbotType.caption,
             ),
-            const SizedBox(height: 10),
+            if (needsApiKey) ...<Widget>[
+              const SizedBox(height: 10),
+              TextField(
+                controller: _apiKeyCtrl,
+                obscureText: true,
+                style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
+                decoration: _iosFieldDecoration(
+                  label: 'API Key (${activePreset.shortLabel})',
+                  hint: 'Cole sua chave de ${activePreset.signupUrl}',
+                  suffixIcon: IconButton(
+                    tooltip: 'Colar chave copiada',
+                    icon: const Icon(Icons.content_paste_rounded, size: 18, color: ChatbotColors.secondary),
+                    onPressed: () async {
+                      final ClipboardData? clip = await Clipboard.getData('text/plain');
+                      if (clip?.text != null && clip!.text!.trim().isNotEmpty) {
+                        _apiKeyCtrl.text = clip.text!.trim();
+                      }
+                    },
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 8),
             SwitchListTile.adaptive(
               contentPadding: EdgeInsets.zero,
               dense: true,
               title: Text(
-                'Falar resposta após ditado (estilo Gemini)',
+                'Falar resposta após ditado (voz \$0 GPU)',
                 style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
               ),
               subtitle: const Text(
-                'Reproduz áudio automaticamente quando você fala pelo microfone.',
+                'Voz neural PT-BR em CPU, sem acordar GPU.',
                 style: ChatbotType.caption,
               ),
               value: _autoSpeakVoice,
               onChanged: (bool v) => setState(() => _autoSpeakVoice = v),
             ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _urlCtrl,
-              style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
-              decoration: _iosFieldDecoration(
-                label: 'URL na Nuvem (Render, Contabo VPS ou Modal)',
-                hint: 'https://chatbot-008g.onrender.com',
-                suffixIcon: IconButton(
-                  tooltip: 'Colar URL copiada',
-                  icon: const Icon(Icons.content_paste_rounded, size: 18, color: ChatbotColors.secondary),
-                  onPressed: () async {
-                    final ClipboardData? clip = await Clipboard.getData('text/plain');
-                    if (clip?.text != null && clip!.text!.trim().isNotEmpty) {
-                      _urlCtrl.text = clip.text!.trim();
-                    }
-                  },
-                ),
+            TextButton(
+              style: TextButton.styleFrom(
+                padding: EdgeInsets.zero,
+                foregroundColor: ChatbotColors.secondary,
+              ),
+              onPressed: () => setState(() => _showAdvanced = !_showAdvanced),
+              child: Text(
+                _showAdvanced ? 'Ocultar ajustes avançados' : 'Mostrar ajustes avançados (URL / Modelo / Kaggle)',
+                style: ChatbotType.caption,
               ),
             ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _tokCtrl,
-              style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
-              decoration: _iosFieldDecoration(
-                label: 'GPU_CONTROL_TOKEN (opcional)',
-              ),
-            ),
-            if (widget.isModalProvider) ...<Widget>[
+            if (_showAdvanced) ...<Widget>[
               const SizedBox(height: 6),
-              TextButton(
-                style: TextButton.styleFrom(
-                  padding: EdgeInsets.zero,
-                  foregroundColor: ChatbotColors.secondary,
-                ),
-                onPressed: () => setState(() => _showLegacyKaggle = !_showLegacyKaggle),
-                child: Text(
-                  _showLegacyKaggle ? 'Ocultar opções legadas (Kaggle)' : 'Mostrar opções legadas (Kaggle)',
-                  style: ChatbotType.caption,
+              TextField(
+                controller: _urlCtrl,
+                style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
+                decoration: _iosFieldDecoration(
+                  label: 'URL do Servidor Proxy (Render / VPS)',
+                  hint: 'https://chatbot-008g.onrender.com',
                 ),
               ),
-            ],
-            if (_showLegacyKaggle) ...<Widget>[
+              const SizedBox(height: 8),
+              TextField(
+                controller: _modelCtrl,
+                style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
+                decoration: _iosFieldDecoration(
+                  label: 'Model ID',
+                  hint: activePreset.model,
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _tokCtrl,
+                style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
+                decoration: _iosFieldDecoration(
+                  label: 'GPU_CONTROL_TOKEN (opcional)',
+                ),
+              ),
               const SizedBox(height: 8),
               TextField(
                 controller: _userCtrl,
                 style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
                 decoration: _iosFieldDecoration(
-                  label: 'KAGGLE_USERNAME (opcional para Ligar remoto)',
+                  label: 'KAGGLE_USERNAME (legado)',
                 ),
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               TextField(
                 controller: _keyCtrl,
                 obscureText: true,
                 style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
                 decoration: _iosFieldDecoration(
-                  label: 'KAGGLE_KEY (opcional para Ligar remoto)',
+                  label: 'KAGGLE_KEY (legado)',
                 ),
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               TextField(
                 controller: _slugCtrl,
                 style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
                 decoration: _iosFieldDecoration(
-                  label: 'Notebook slug (ex: usuario/chatbot-heretic-kaggle)',
+                  label: 'Notebook slug (legado)',
                 ),
               ),
             ],
@@ -2758,6 +2892,8 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
           ),
           onPressed: () {
             final String nextUrl = _urlCtrl.text.trim();
+            final String apiKey = _selectedProvider == 'modal' ? '' : _apiKeyCtrl.text.trim();
+            final InstantPoolPreset? preset = findInstantPoolPreset(_selectedProvider);
             final ChatbotSettings updated = widget.settings.copyWith(
               serverUrl: nextUrl.isNotEmpty ? nextUrl : widget.settings.serverUrl,
               controlToken: _tokCtrl.text.trim(),
@@ -2765,6 +2901,12 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
               kaggleKey: _keyCtrl.text.trim(),
               kaggleKernelSlug: _slugCtrl.text.trim(),
               autoSpeakVoiceReplies: _autoSpeakVoice,
+              llmProvider: _selectedProvider,
+              llmApiKey: apiKey,
+              llmApiBase: preset?.apiBase ?? '',
+              llmModel: _modelCtrl.text.trim().isNotEmpty
+                  ? _modelCtrl.text.trim()
+                  : (preset?.model ?? ''),
             );
             Navigator.pop(context);
             widget.onConnect(updated);

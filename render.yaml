@@ -7,6 +7,16 @@ services:
     startCommand: uvicorn backend.render_proxy:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
+      - key: LLM_PROVIDER
+        sync: false
+      - key: CHUTES_API_KEY
+        sync: false
+      - key: NVIDIA_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
       - key: MODAL_WEB_URL
         sync: false
       - key: MODAL_LIVE_URL

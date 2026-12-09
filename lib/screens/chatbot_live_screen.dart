@@ -7,6 +7,7 @@ import 'package:flutter/cupertino.dart' show CupertinoActivityIndicator, Cuperti
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:record/record.dart';
+import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../audio/hifi_pcm_player.dart';
@@ -427,14 +428,20 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
       _statusText = 'Conectando ao modo ao vivo (26B-A4B)...';
     });
 
-    // Checagem 100% passiva: no Modal NÃO chama wakeServer() (que acordaria a GPU do 31B à toa!)
-    // O WebSocket /ws/live acorda exclusivamente a LiveRealtimeService (26B-A4B MoE).
-    final ChatbotGpuStatus? passiveSt =
-        await ChatbotApiClient.checkGpuStatus(_settings.serverUrl, passive: true);
+    // Checagem 100% passiva: no Instant Pool ou Modal NÃO chama wakeServer()!
+    final ChatbotGpuStatus? passiveSt = await ChatbotApiClient.checkGpuStatus(
+      _settings.serverUrl,
+      passive: true,
+      apiProvider: _settings.llmProvider,
+      apiKey: _settings.llmApiKey,
+      apiBase: _settings.llmApiBase,
+      apiModel: _settings.llmModel,
+    );
     if (_disposed || !mounted) return;
+    final bool isInstantPool = (passiveSt?.isInstantPool ?? false) || _settings.hasInstantPoolKey;
     final bool isModalServer =
         (passiveSt?.isModal ?? false) || _settings.serverUrl.contains('.modal.run');
-    if (!isModalServer) {
+    if (!isInstantPool && !isModalServer) {
       final bool awake = await ChatbotApiClient.wakeServer(
         _settings.serverUrl,
         shouldContinue: () => !_disposed && mounted,
@@ -458,8 +465,16 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
     }
 
     final Uri wsUri = ChatbotApiClient.buildEndpointUri(_settings.serverUrl, websocket: true);
+    final Map<String, String> poolHeaders = ChatbotApiClient.buildPoolHeaders(
+      apiProvider: _settings.llmProvider,
+      apiKey: _settings.llmApiKey,
+      apiBase: _settings.llmApiBase,
+      apiModel: _settings.llmModel,
+    );
     try {
-      final WebSocketChannel ch = WebSocketChannel.connect(wsUri);
+      final WebSocketChannel ch = poolHeaders.isNotEmpty
+          ? IOWebSocketChannel.connect(wsUri, headers: poolHeaders)
+          : WebSocketChannel.connect(wsUri);
       _channel = ch;
       _wsSub = ch.stream.listen(
         _onServerMessage,

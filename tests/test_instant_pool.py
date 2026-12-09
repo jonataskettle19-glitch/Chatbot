@@ -1,0 +1,103 @@
+"""Testes unitários do motor Instant Pool (< 1s · $0 parado) + Edge-TTS CPU."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import Any, AsyncIterator, Dict
+
+import pytest
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[1]
+BACKEND = ROOT / "backend"
+for p in (str(ROOT), str(BACKEND)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import instant_pool  # noqa: E402
+import render_proxy  # noqa: E402
+
+
+def test_presets_and_secret_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    for k in ("LLM_PROVIDER", "LLM_API_KEY", "LLM_API_BASE", "LLM_MODEL", "CHUTES_API_KEY", "NVIDIA_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "NANOGPT_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+
+    mgr = instant_pool.InstantPoolManager()
+    assert not mgr.resolve().active
+
+    monkeypatch.setenv("CHUTES_API_KEY", "sk-chutes-secret-123")
+    cfg = mgr.resolve()
+    assert cfg.active
+    assert cfg.provider == "chutes"
+    assert cfg.api_base == "https://llm.chutes.ai/v1"
+    assert cfg.model == "coder3101/gemma-4-31B-it-heretic-TEE"
+    pub = cfg.public_dict()
+    assert pub["api_key_configured"] is True
+    assert "sk-chutes-secret-123" not in str(pub)
+
+    # Override per-request para NVIDIA NIM grátis ($0)
+    cfg_nv = mgr.resolve(req_provider="nvidia", req_key="nvapi-free-xyz")
+    assert cfg_nv.active
+    assert cfg_nv.provider == "nvidia"
+    assert cfg_nv.api_base == "https://integrate.api.nvidia.com/v1"
+    assert cfg_nv.model == "google/gemma-4-31b"
+
+    # Override explícito para Modal desliga o pool naquela requisição
+    cfg_modal = mgr.resolve(req_provider="modal")
+    assert not cfg_modal.active
+
+
+def test_render_proxy_instant_pool_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    for k in ("LLM_PROVIDER", "LLM_API_KEY", "CHUTES_API_KEY", "NVIDIA_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "NANOGPT_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("MODAL_WEB_URL", "https://fake-modal.modal.run")
+
+    async def _fake_stream(cfg: instant_pool.PoolConfig, body: Dict[str, Any], *, voice_mode: bool = False) -> AsyncIterator[Dict[str, Any]]:
+        yield {"type": "thinking", "delta": "Verificando..."}
+        yield {"type": "content", "delta": f"Oi instantâneo via {cfg.provider}!"}
+        yield {"type": "done"}
+
+    async def _fake_tts(text: str, voice: str = "fem") -> bytes:
+        assert text.strip()
+        return b"\x01\x00" * 480
+
+    monkeypatch.setattr(render_proxy, "stream_instant_pool_chat", _fake_stream)
+    monkeypatch.setattr(render_proxy, "synthesize_cpu_edge_tts_pcm24k", _fake_tts)
+
+    app = render_proxy.create_render_app()
+    client = TestClient(app)
+
+    # 1. Presets públicos disponíveis
+    rp = client.get("/pool/presets")
+    assert rp.status_code == 200
+    ids = {p["id"] for p in rp.json()["presets"]}
+    assert {"chutes", "nvidia", "gemini", "openrouter", "nanogpt"}.issubset(ids)
+
+    # 2. Configura via headers per-request (sobrevive a restart do Render!)
+    hdrs = {"X-LLM-Provider": "chutes", "X-LLM-Api-Key": "sk-test-secret"}
+    st = client.get("/gpu/status?passive=1", headers=hdrs)
+    assert st.status_code == 200
+    data = st.json()
+    assert data["provider"] == "instant-pool-chutes"
+    assert data["active"] is True
+    assert data["warm"] is True
+    assert data["economy"]["savings_pct"] == 100.0
+    assert data["economy"]["estimated_cost_usd"] == 0.0
+    assert "sk-test-secret" not in st.text
+
+    # 3. Chat SSE direto pelo Instant Pool sem tocar na Modal
+    resp = client.post(
+        "/chat/stream",
+        headers=hdrs,
+        json={"messages": [{"role": "user", "content": "oi"}], "thinking": True},
+    )
+    assert resp.status_code == 200
+    assert "Oi instantâneo via chutes!" in resp.text
+    assert "Verificando..." in resp.text
+
+    # 4. Síntese de voz 100% CPU ($0 GPU)
+    syn = client.post("/synthesize", headers=hdrs, json={"text": "Olá Brasil!", "voice": "fem"})
+    assert syn.status_code == 200
+    assert len(syn.content) == 960

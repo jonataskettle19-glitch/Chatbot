@@ -51,6 +51,13 @@ from enem_tri_engine import (  # noqa: E402
     validate_inep_item_quality,
 )
 from fsrs7_engine import PedagogicalEngine  # noqa: E402
+from instant_pool import (  # noqa: E402
+    INSTANT_POOL_PRESETS,
+    InstantPoolManager,
+    PoolConfig,
+    stream_instant_pool_chat,
+    synthesize_cpu_edge_tts_pcm24k,
+)
 from kaggle_controller import KaggleGpuController, normalize_kaggle_base_url  # noqa: E402
 from r2_storage import CloudflareR2Storage  # noqa: E402
 from supabase_store import SupabaseStore  # noqa: E402
@@ -84,6 +91,10 @@ class ConfigGpuRequest(BaseModel):
     kaggle_username: Optional[str] = None
     kaggle_key: Optional[str] = None
     kernel_slug: Optional[str] = None
+    llm_provider: Optional[str] = None
+    llm_api_base: Optional[str] = None
+    llm_api_key: Optional[str] = None
+    llm_model: Optional[str] = None
 
 
 class FsrsReviewRequest(BaseModel):
@@ -244,13 +255,39 @@ def create_render_app(
     pedagogy: Optional[PedagogicalEngine] = None,
     r2: Optional[CloudflareR2Storage] = None,
 ) -> FastAPI:
-    app = FastAPI(title="Chatbot Cloud Proxy + FSRS-7 + Modal Eco", version="4.0.0")
+    app = FastAPI(title="Chatbot Cloud Proxy + Instant Pool + FSRS-7", version="4.2.0")
     ctrl = controller or KaggleGpuController(project_root=_ROOT)
     db = store or SupabaseStore()
     engine = pedagogy or PedagogicalEngine()
     storage = r2 or CloudflareR2Storage()
     eco = _GpuEconomyTracker()
+    pool = InstantPoolManager()
     hydrated_users: set[str] = set()
+
+    def _resolve_pool(
+        request: Optional[Request] = None,
+        body: Optional[Dict[str, Any]] = None,
+    ) -> PoolConfig:
+        req_prov = ""
+        req_base = ""
+        req_key = ""
+        req_model = ""
+        if request is not None:
+            req_prov = (request.headers.get("x-llm-provider") or "").strip()
+            req_base = (request.headers.get("x-llm-api-base") or "").strip()
+            req_key = (request.headers.get("x-llm-api-key") or "").strip()
+            req_model = (request.headers.get("x-llm-model") or "").strip()
+        if isinstance(body, dict):
+            req_prov = str(body.get("api_provider") or req_prov).strip()
+            req_base = str(body.get("api_base") or req_base).strip()
+            req_key = str(body.get("api_key") or req_key).strip()
+            req_model = str(body.get("api_model") or req_model).strip()
+        return pool.resolve(
+            req_provider=req_prov or None,
+            req_base=req_base or None,
+            req_key=req_key or None,
+            req_model=req_model or None,
+        )
 
     def _modal_web_url() -> str:
         return normalize_kaggle_base_url(os.environ.get("MODAL_WEB_URL", ""))
@@ -347,8 +384,39 @@ def create_render_app(
 
     # ---------------- Saúde & Controle GPU (ZERO wake-up passivo!) ----------------
 
+    @app.get("/pool/presets")
+    async def pool_presets() -> JSONResponse:
+        return JSONResponse({
+            "presets": list(INSTANT_POOL_PRESETS.values()),
+            "active": pool.resolve().public_dict(),
+        })
+
     @app.get("/health")
-    async def health() -> JSONResponse:
+    async def health(request: Request) -> JSONResponse:
+        pool_cfg = _resolve_pool(request)
+        if pool_cfg.active:
+            return JSONResponse({
+                "status": "ok",
+                "role": "render-lightweight-proxy",
+                "cloud_only": True,
+                "provider": f"instant-pool-{pool_cfg.provider}",
+                "gpu_active": True,
+                "gpu_warm": True,
+                "instant_pool": pool_cfg.public_dict(),
+                "modal_configured": bool(_modal_web_url()),
+                "modal_live_configured": bool(_modal_live_url()),
+                "ocr_specialist_configured": bool(_modal_ocr_url()),
+                "brain": pool_cfg.model,
+                "brain_live": pool_cfg.model,
+                "ear": "native-device-asr ($0)",
+                "mouth": "edge-tts-pt-br-neural (CPU · $0 GPU)",
+                "fsrs_version": "FSRS-7 (34 params)",
+                "enem_tri_engine": "ML3/3PL-EAP (D=1.0)",
+                "r2_configured": storage.configured,
+                "kaggle_session_state": "ACTIVE",
+                "kaggle_url": pool_cfg.api_base,
+                "supabase_configured": db.configured,
+            })
         modal_mode = _is_modal_mode()
         warm = eco.is_probably_warm() if modal_mode else bool(ctrl.last_status.get("active"))
         return JSONResponse({
@@ -395,7 +463,39 @@ def create_render_app(
         )
 
     @app.get("/gpu/status")
-    async def gpu_status(passive: int = 1) -> JSONResponse:
+    async def gpu_status(request: Request, passive: int = 1) -> JSONResponse:
+        pool_cfg = _resolve_pool(request)
+        if pool_cfg.active:
+            return JSONResponse({
+                "active": True,
+                "warm": True,
+                "state": "active",
+                "provider": f"instant-pool-{pool_cfg.provider}",
+                "instant_pool": pool_cfg.public_dict(),
+                "kaggle_session_state": "ACTIVE",
+                "kaggle_llm_url": pool_cfg.api_base,
+                "gpu": f"{pool_cfg.short_label} (< 1s · $0 parado)",
+                "brain": pool_cfg.model,
+                "brain_live": pool_cfg.model,
+                "ear": "native-device-asr ($0)",
+                "mouth": "edge-tts-pt-br-neural (CPU · $0 GPU)",
+                "uptime_seconds": 0,
+                "idle_seconds": 0,
+                "idle_timeout_seconds": 0,
+                "economy": {
+                    "wall_seconds": round(max(60.0, time.monotonic() - eco.started_at), 1),
+                    "l40s_active_seconds": 0.0,
+                    "l4_ocr_active_seconds": 0.0,
+                    "turns_served": pool.turns_served,
+                    "ocr_calls": 0,
+                    "scaledown_window_seconds": 0,
+                    "estimated_cost_usd": 0.0,
+                    "always_on_baseline_usd": round(max(60.0, time.monotonic() - eco.started_at) * MODAL_L40S_USD_PER_SEC, 4),
+                    "savings_pct": 100.0,
+                },
+                "r2_configured": storage.configured,
+                "reason": f"{pool_cfg.label} ativo (< 1s · $0,00 parado · zero cold start).",
+            })
         if _is_modal_mode():
             m_url = _modal_web_url()
             warm = eco.is_probably_warm()
@@ -453,6 +553,18 @@ def create_render_app(
 
     @app.post("/gpu/config")
     async def gpu_config(body: ConfigGpuRequest) -> JSONResponse:
+        if (
+            body.llm_provider is not None
+            or body.llm_api_base is not None
+            or body.llm_api_key is not None
+            or body.llm_model is not None
+        ):
+            pool.update_runtime(
+                provider=body.llm_provider,
+                api_base=body.llm_api_base,
+                api_key=body.llm_api_key,
+                model=body.llm_model,
+            )
         if body.modal_web_url is not None:
             clean_m = normalize_kaggle_base_url(body.modal_web_url)
             if clean_m:
@@ -470,10 +582,19 @@ def create_render_app(
         )
         res["modal_web_url"] = _modal_web_url()
         res["modal_ocr_url"] = _modal_ocr_url()
+        res["instant_pool"] = pool.resolve().public_dict()
         return JSONResponse(res)
 
     @app.post("/gpu/start")
     async def gpu_start(request: Request) -> JSONResponse:
+        pool_cfg = _resolve_pool(request)
+        if pool_cfg.active:
+            return JSONResponse({
+                "ok": True,
+                "state": "active",
+                "provider": f"instant-pool-{pool_cfg.provider}",
+                "detail": f"{pool_cfg.label} já está instantâneo (< 1s · $0,00 parado).",
+            })
         if _is_modal_mode():
             m_url = _modal_web_url()
             t0 = time.monotonic()
@@ -521,6 +642,14 @@ def create_render_app(
     @app.post("/gpu/stop")
     @app.post("/shutdown")
     async def gpu_stop(request: Request) -> JSONResponse:
+        pool_cfg = _resolve_pool(request)
+        if pool_cfg.active:
+            return JSONResponse({
+                "ok": True,
+                "state": "active",
+                "provider": f"instant-pool-{pool_cfg.provider}",
+                "detail": f"{pool_cfg.short_label} cobra $0,00 parado — nada queimando em segundo plano.",
+            })
         if _is_modal_mode():
             eco.mark_standby()
             return JSONResponse({
@@ -747,8 +876,8 @@ def create_render_app(
         return JSONResponse({"ok": True, "simulado_id": simulado_id, "tri_results": tri_res})
 
     @app.post("/enem/items/generate")
-    async def enem_items_generate(body: EnemItemGenerateRequest) -> JSONResponse:
-        """Gera 1 item INÉDITO por engenharia reversa de questões reais do INEP via Modal Gemma 4 31B."""
+    async def enem_items_generate(request: Request, body: EnemItemGenerateRequest) -> JSONResponse:
+        """Gera 1 item INÉDITO por engenharia reversa de questões reais do INEP via Instant Pool ou Modal Gemma 4 31B."""
         ar = body.area.strip().upper()
         if ar not in ENEM_AREAS:
             return JSONResponse({"ok": False, "detail": "Área inválida. Use LC, CH, CN ou MT."}, status_code=400)
@@ -775,8 +904,9 @@ def create_render_app(
             anchor_items=anchors,
             topic_hint=body.topic_hint,
         )
-        target = await _resolve_upstream_url()
-        if not target:
+        pool_cfg = _resolve_pool(request)
+        target = "" if pool_cfg.active else await _resolve_upstream_url()
+        if not pool_cfg.active and not target:
             return JSONResponse(
                 {
                     "ok": False,
@@ -790,25 +920,39 @@ def create_render_app(
 
         t0 = time.monotonic()
         raw_reply_parts: List[str] = []
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=45.0)) as client:
-                async with client.stream(
-                    "POST",
-                    f"{target}/chat/stream",
-                    json={"messages": messages, "thinking": body.thinking, "track": "general"},
-                ) as up:
-                    if up.status_code != 200:
-                        txt = (await up.aread()).decode("utf-8", errors="replace")[:300]
-                        return JSONResponse({"ok": False, "detail": f"Upstream HTTP {up.status_code}: {txt}"}, status_code=502)
-                    async for line in up.aiter_lines():
-                        if not line.startswith("data: "):
-                            continue
-                        with suppress(Exception):
-                            ev = json.loads(line[6:])
-                            if ev.get("type") == "content":
-                                raw_reply_parts.append(str(ev.get("delta") or ""))
-        finally:
-            eco.record_l40s(time.monotonic() - t0)
+        if pool_cfg.active:
+            try:
+                async for ev in stream_instant_pool_chat(
+                    pool_cfg,
+                    {"messages": messages, "thinking": body.thinking, "track": "general"},
+                    voice_mode=False,
+                ):
+                    if ev.get("type") == "content":
+                        raw_reply_parts.append(str(ev.get("delta") or ""))
+            except Exception as exc:
+                return JSONResponse({"ok": False, "detail": f"Instant Pool erro: {exc}"}, status_code=502)
+            finally:
+                pool.turns_served += 1
+        else:
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=45.0)) as client:
+                    async with client.stream(
+                        "POST",
+                        f"{target}/chat/stream",
+                        json={"messages": messages, "thinking": body.thinking, "track": "general"},
+                    ) as up:
+                        if up.status_code != 200:
+                            txt = (await up.aread()).decode("utf-8", errors="replace")[:300]
+                            return JSONResponse({"ok": False, "detail": f"Upstream HTTP {up.status_code}: {txt}"}, status_code=502)
+                        async for line in up.aiter_lines():
+                            if not line.startswith("data: "):
+                                continue
+                            with suppress(Exception):
+                                ev = json.loads(line[6:])
+                                if ev.get("type") == "content":
+                                    raw_reply_parts.append(str(ev.get("delta") or ""))
+            finally:
+                eco.record_l40s(time.monotonic() - t0)
 
         raw_reply = "".join(raw_reply_parts).strip()
         parsed = parse_generated_item_json(raw_reply)
@@ -1073,7 +1217,13 @@ def create_render_app(
     # ---------------- Proxy de inferência (Modal L40S / túnel manual) ----------------
 
     @app.get("/v1/models")
-    async def proxy_models() -> Any:
+    async def proxy_models(request: Request) -> Any:
+        pool_cfg = _resolve_pool(request)
+        if pool_cfg.active:
+            return JSONResponse({
+                "object": "list",
+                "data": [{"id": pool_cfg.model, "object": "model", "owned_by": pool_cfg.provider}],
+            })
         target_base = await _resolve_upstream_url()
         if not target_base:
             return JSONResponse({"error": "GPU desligada ou sem URL configurada."}, status_code=503)
@@ -1083,10 +1233,38 @@ def create_render_app(
 
     @app.post("/v1/chat/completions")
     async def proxy_openai_chat(request: Request) -> Any:
+        body = await request.json()
+        pool_cfg = _resolve_pool(request, body)
+        if pool_cfg.active:
+            payload = {k: v for k, v in body.items() if k not in ("api_provider", "api_key", "api_base", "api_model")}
+            payload.setdefault("model", pool_cfg.model)
+            headers = {
+                "Authorization": f"Bearer {pool_cfg.api_key}",
+                "Content-Type": "application/json",
+            }
+            if payload.get("stream", False):
+                async def _relay_pool() -> AsyncIterator[bytes]:
+                    try:
+                        async with httpx.AsyncClient(timeout=120.0) as client:
+                            async with client.stream(
+                                "POST", f"{pool_cfg.api_base}/chat/completions", headers=headers, json=payload
+                            ) as resp:
+                                resp.raise_for_status()
+                                async for chunk in resp.aiter_bytes():
+                                    if chunk:
+                                        yield chunk
+                    finally:
+                        pool.turns_served += 1
+
+                return StreamingResponse(_relay_pool(), media_type="text/event-stream")
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                resp = await client.post(f"{pool_cfg.api_base}/chat/completions", headers=headers, json=payload)
+                pool.turns_served += 1
+                return JSONResponse(resp.json(), status_code=resp.status_code)
+
         target_base = await _resolve_upstream_url()
         if not target_base:
             return JSONResponse({"error": "GPU desligada ou sem URL configurada."}, status_code=503)
-        body = await request.json()
         t0 = time.monotonic()
         if body.get("stream", False):
             async def _relay() -> AsyncIterator[bytes]:
@@ -1120,10 +1298,26 @@ def create_render_app(
 
     @app.post("/synthesize")
     async def proxy_synthesize(request: Request) -> Any:
+        body = await request.json()
+        pool_cfg = _resolve_pool(request, body)
+        force_cpu_tts = (
+            pool_cfg.active
+            or str(body.get("tts_mode") or "").strip().lower() == "cpu"
+            or (request.headers.get("x-tts-mode") or "").strip().lower() == "cpu"
+        )
+        if force_cpu_tts:
+            try:
+                pcm = await synthesize_cpu_edge_tts_pcm24k(
+                    str(body.get("text") or ""),
+                    voice=str(body.get("voice") or "fem"),
+                )
+                return StreamingResponse(iter([pcm]), media_type="application/octet-stream")
+            except Exception as exc:
+                return JSONResponse({"detail": f"Falha no Edge-TTS CPU: {exc}"}, status_code=502)
+
         target_base = await _resolve_upstream_url()
         if not target_base:
             return JSONResponse({"detail": "GPU desligada."}, status_code=503)
-        body = await request.json()
         t0 = time.monotonic()
 
         async def _pcm_stream() -> AsyncIterator[bytes]:
@@ -1141,19 +1335,20 @@ def create_render_app(
 
     @app.post("/chat/stream")
     async def proxy_chat_stream(request: Request, background_tasks: BackgroundTasks) -> Any:
-        target_base = await _resolve_upstream_url()
-        if not target_base:
+        body = await request.json()
+        pool_cfg = _resolve_pool(request, body)
+        target_base = "" if pool_cfg.active else await _resolve_upstream_url()
+        if not pool_cfg.active and not target_base:
             status_info = await ctrl.check_status()
             return JSONResponse(
                 {"detail": status_info.get("reason") or "GPU desligada ou aguardando URL na nuvem. Toque em 'Ligar GPU'."},
                 status_code=503,
             )
-        body = await request.json()
         conv_id = str(body.get("conversation_id") or "default")
         user_id = str(body.get("user_id") or "default")
         track = str(body.get("track") or "general").strip().lower()
         kc_id = body.get("kc_id")
-        use_chandra = bool(body.get("use_chandra_ocr", False))
+        use_chandra = bool(body.get("use_chandra_ocr", False)) and not pool_cfg.active
         remove_shadow = bool(body.get("remove_shadow", True))
         save_to_r2 = bool(body.get("save_to_r2", False))
 
@@ -1214,6 +1409,21 @@ def create_render_app(
         t0 = time.monotonic()
 
         async def _relay_sse() -> AsyncIterator[bytes]:
+            if pool_cfg.active:
+                try:
+                    async for ev in stream_instant_pool_chat(pool_cfg, body, voice_mode=False):
+                        et = ev.get("type")
+                        if et == "thinking":
+                            think_acc.append(str(ev.get("delta") or ""))
+                        elif et == "content":
+                            reply_acc.append(str(ev.get("delta") or ""))
+                        yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                except Exception as exc:
+                    yield f"data: {json.dumps({'type': 'error', 'delta': str(exc)}, ensure_ascii=False)}\n\n".encode("utf-8")
+                finally:
+                    pool.turns_served += 1
+                return
+
             try:
                 if ocr_text:
                     yield f"data: {json.dumps({'type': 'ocr', 'engine': ocr_engine, 'text': ocr_text}, ensure_ascii=False)}\n\n".encode("utf-8")
@@ -1255,10 +1465,108 @@ def create_render_app(
         background_tasks.add_task(_persist)
         return StreamingResponse(_relay_sse(), media_type="text/event-stream")
 
+    async def _run_instant_pool_live_ws(ws_client: WebSocket, pool_cfg: PoolConfig, conv_id: str, user_id: str) -> None:
+        """Sessão Live (texto/câmera + voz Edge-TTS 24 kHz) 100% no Instant Pool ($0 Modal)."""
+        voice = "fem"
+        track = "general"
+        memory_context = ""
+        latest_image_b64 = ""
+        history: List[Dict[str, str]] = []
+        await ws_client.send_text(json.dumps({
+            "type": "ready",
+            "mode": "instant-pool",
+            "provider": f"instant-pool-{pool_cfg.provider}",
+            "brain": pool_cfg.model,
+            "mouth": "edge-tts-pt-br-neural",
+        }, ensure_ascii=False))
+        try:
+            while True:
+                raw = await asyncio.wait_for(ws_client.receive_text(), timeout=25.0)
+                with suppress(Exception):
+                    msg = json.loads(raw)
+                    mt = str(msg.get("type") or "")
+                    if mt in ("start", "start_live", "config_update"):
+                        voice = str(msg.get("voice") or voice)
+                        track = str(msg.get("track") or track)
+                        if track in ("enem", "concurso"):
+                            await _ensure_hydrated(user_id)
+                            memory_context = engine.build_jit_memory_context(
+                                track=track,
+                                user_id=user_id,
+                                active_kc_id=msg.get("kc_id"),
+                            )
+                        await ws_client.send_text(json.dumps({"type": "listening"}))
+                    elif mt == "image_frame" and msg.get("data"):
+                        latest_image_b64 = str(msg["data"])
+                    elif mt == "stop":
+                        await ws_client.send_text(json.dumps({"type": "live_stopped", "reason": "stopped_by_client"}))
+                        break
+                    elif mt in ("text_turn", "user_text", "chat"):
+                        user_text = str(msg.get("text") or "").strip()
+                        if not user_text:
+                            continue
+                        history.append({"role": "user", "content": user_text})
+                        req_body: Dict[str, Any] = {
+                            "messages": list(history[-12:]),
+                            "thinking": False,
+                            "track": track,
+                            "memory_context": memory_context,
+                            "image_b64": str(msg.get("image_b64") or latest_image_b64),
+                        }
+                        reply_parts: List[str] = []
+                        async for ev in stream_instant_pool_chat(pool_cfg, req_body, voice_mode=True):
+                            et = ev.get("type")
+                            if et == "content":
+                                delta = str(ev.get("delta") or "")
+                                reply_parts.append(delta)
+                                await ws_client.send_text(json.dumps({"type": "llm_delta", "delta": delta}, ensure_ascii=False))
+                            elif et == "highlights":
+                                await ws_client.send_text(json.dumps({"type": "highlights", "items": ev.get("items") or []}, ensure_ascii=False))
+                        full_reply = "".join(reply_parts).strip()
+                        history.append({"role": "assistant", "content": full_reply})
+                        pool.turns_served += 1
+                        if full_reply:
+                            with suppress(Exception):
+                                pcm = await synthesize_cpu_edge_tts_pcm24k(full_reply, voice=voice)
+                                if pcm:
+                                    await ws_client.send_bytes(pcm)
+                        await ws_client.send_text(json.dumps({
+                            "type": "turn_complete",
+                            "user_text": user_text,
+                            "reply": full_reply,
+                            "thinking": "",
+                        }, ensure_ascii=False))
+                        if db.configured:
+                            with suppress(Exception):
+                                await db.persist_turn(
+                                    conversation_id=conv_id,
+                                    user_text=user_text,
+                                    assistant_reply=full_reply,
+                                    thinking_text="",
+                                    source="voice",
+                                )
+        except asyncio.TimeoutError:
+            with suppress(Exception):
+                await ws_client.send_text(json.dumps({"type": "live_stopped", "reason": "idle_timeout_25s"}))
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            with suppress(Exception):
+                await ws_client.close()
+
     async def _relay_voice_ws(ws_client: WebSocket, upstream_path: str) -> None:
         await ws_client.accept()
         conv_id = ws_client.query_params.get("conversation_id") or "voice-default"
         user_id = ws_client.query_params.get("user_id") or "default"
+        ws_pool_cfg = pool.resolve(
+            req_provider=(ws_client.headers.get("x-llm-provider") or ws_client.query_params.get("provider") or None),
+            req_base=(ws_client.headers.get("x-llm-api-base") or None),
+            req_key=(ws_client.headers.get("x-llm-api-key") or None),
+            req_model=(ws_client.headers.get("x-llm-model") or ws_client.query_params.get("model") or None),
+        )
+        if ws_pool_cfg.active and upstream_ws_factory is None:
+            await _run_instant_pool_live_ws(ws_client, ws_pool_cfg, conv_id, user_id)
+            return
         target_base = await _resolve_live_upstream_url()
         upstream_url = _to_ws_url(target_base, upstream_path)
         if not upstream_url:

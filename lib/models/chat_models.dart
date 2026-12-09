@@ -344,6 +344,91 @@ class ChatConversation {
   }
 }
 
+class InstantPoolPreset {
+  const InstantPoolPreset({
+    required this.id,
+    required this.shortLabel,
+    required this.label,
+    required this.apiBase,
+    required this.model,
+    required this.signupUrl,
+    required this.costHint,
+    this.isFree = false,
+    this.isUncensored = false,
+  });
+
+  final String id;
+  final String shortLabel;
+  final String label;
+  final String apiBase;
+  final String model;
+  final String signupUrl;
+  final String costHint;
+  final bool isFree;
+  final bool isUncensored;
+}
+
+const List<InstantPoolPreset> kInstantPoolPresets = <InstantPoolPreset>[
+  InstantPoolPreset(
+    id: 'chutes',
+    shortLabel: 'Chutes Heretic',
+    label: 'Chutes.ai · Sem Censura',
+    apiBase: 'https://llm.chutes.ai/v1',
+    model: 'coder3101/gemma-4-31B-it-heretic-TEE',
+    signupUrl: 'chutes.ai',
+    costHint: 'Bittensor SN64 · Sem censura · \$0 parado · <1s',
+    isUncensored: true,
+  ),
+  InstantPoolPreset(
+    id: 'nvidia',
+    shortLabel: 'NVIDIA \$0',
+    label: 'NVIDIA NIM Grátis (\$0 · 40 RPM)',
+    apiBase: 'https://integrate.api.nvidia.com/v1',
+    model: 'google/gemma-4-31b',
+    signupUrl: 'build.nvidia.com',
+    costHint: '100% Grátis (\$0) · Sem cartão · 40 req/min · <1s',
+    isFree: true,
+  ),
+  InstantPoolPreset(
+    id: 'gemini',
+    shortLabel: 'Google \$0',
+    label: 'Google AI Studio Grátis (\$0)',
+    apiBase: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    model: 'gemma-4-31b-it',
+    signupUrl: 'aistudio.google.com/apikey',
+    costHint: '100% Grátis (\$0) · Sem cartão · 256K ctx · <1s',
+    isFree: true,
+  ),
+  InstantPoolPreset(
+    id: 'openrouter',
+    shortLabel: 'OpenRouter \$0',
+    label: 'OpenRouter Grátis (\$0)',
+    apiBase: 'https://openrouter.ai/api/v1',
+    model: 'google/gemma-4-31b-it:free',
+    signupUrl: 'openrouter.ai/keys',
+    costHint: '100% Grátis (\$0) · 262K ctx · <1s',
+    isFree: true,
+  ),
+  InstantPoolPreset(
+    id: 'modal',
+    shortLabel: 'Modal L40S',
+    label: 'Modal Serverless GPU (Privada)',
+    apiBase: '',
+    model: 'HauhauCS/Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-MTP',
+    signupUrl: 'modal.com',
+    costHint: 'GPU dedicada L40S · cold start ~36s · desliga em 8s',
+    isUncensored: true,
+  ),
+];
+
+InstantPoolPreset? findInstantPoolPreset(String id) {
+  final String clean = id.trim().toLowerCase();
+  for (final InstantPoolPreset p in kInstantPoolPresets) {
+    if (p.id == clean) return p;
+  }
+  return null;
+}
+
 class ChatbotSettings {
   const ChatbotSettings({
     required this.serverUrl,
@@ -358,6 +443,10 @@ class ChatbotSettings {
     this.tripodAutoCapture = false,
     this.saveMediaToR2 = false,
     this.autoSpeakVoiceReplies = true,
+    this.llmProvider = '',
+    this.llmApiKey = '',
+    this.llmApiBase = '',
+    this.llmModel = '',
   });
 
   static const ChatbotSettings defaults = ChatbotSettings(
@@ -378,6 +467,15 @@ class ChatbotSettings {
   final bool tripodAutoCapture;
   final bool saveMediaToR2;
   final bool autoSpeakVoiceReplies;
+  final String llmProvider; // '' (auto) | 'chutes' | 'nvidia' | 'gemini' | 'openrouter' | 'nanogpt' | 'custom' | 'modal'
+  final String llmApiKey;
+  final String llmApiBase;
+  final String llmModel;
+
+  bool get hasInstantPoolKey =>
+      llmApiKey.trim().isNotEmpty &&
+      llmProvider.trim().toLowerCase() != 'modal' &&
+      llmProvider.trim().toLowerCase() != 'kaggle';
 
   ChatbotSettings copyWith({
     String? serverUrl,
@@ -392,6 +490,10 @@ class ChatbotSettings {
     bool? tripodAutoCapture,
     bool? saveMediaToR2,
     bool? autoSpeakVoiceReplies,
+    String? llmProvider,
+    String? llmApiKey,
+    String? llmApiBase,
+    String? llmModel,
   }) =>
       ChatbotSettings(
         serverUrl: serverUrl ?? this.serverUrl,
@@ -406,6 +508,10 @@ class ChatbotSettings {
         tripodAutoCapture: tripodAutoCapture ?? this.tripodAutoCapture,
         saveMediaToR2: saveMediaToR2 ?? this.saveMediaToR2,
         autoSpeakVoiceReplies: autoSpeakVoiceReplies ?? this.autoSpeakVoiceReplies,
+        llmProvider: llmProvider ?? this.llmProvider,
+        llmApiKey: llmApiKey ?? this.llmApiKey,
+        llmApiBase: llmApiBase ?? this.llmApiBase,
+        llmModel: llmModel ?? this.llmModel,
       );
 
   static Future<ChatbotSettings> load() async {
@@ -431,6 +537,10 @@ class ChatbotSettings {
       tripodAutoCapture: prefs.getBool('chatbot_tripod_auto') ?? false,
       saveMediaToR2: prefs.getBool('chatbot_save_r2') ?? false,
       autoSpeakVoiceReplies: prefs.getBool('chatbot_auto_speak_voice') ?? true,
+      llmProvider: (prefs.getString('chatbot_llm_provider') ?? '').trim(),
+      llmApiKey: (prefs.getString('chatbot_llm_api_key') ?? '').trim(),
+      llmApiBase: (prefs.getString('chatbot_llm_api_base') ?? '').trim(),
+      llmModel: (prefs.getString('chatbot_llm_model') ?? '').trim(),
     );
   }
 
@@ -448,6 +558,10 @@ class ChatbotSettings {
     await prefs.setBool('chatbot_tripod_auto', tripodAutoCapture);
     await prefs.setBool('chatbot_save_r2', saveMediaToR2);
     await prefs.setBool('chatbot_auto_speak_voice', autoSpeakVoiceReplies);
+    await prefs.setString('chatbot_llm_provider', llmProvider.trim());
+    await prefs.setString('chatbot_llm_api_key', llmApiKey.trim());
+    await prefs.setString('chatbot_llm_api_base', llmApiBase.trim());
+    await prefs.setString('chatbot_llm_model', llmModel.trim());
   }
 
   static Future<List<ChatConversation>> loadHistory() async {

@@ -73,6 +73,7 @@ class ChatbotGpuStatus {
     this.savingsPct = 0.0,
     this.ocrConfigured = false,
     this.r2Configured = false,
+    this.poolShortLabel = '',
   });
 
   final bool active;
@@ -87,11 +88,71 @@ class ChatbotGpuStatus {
   final double savingsPct;
   final bool ocrConfigured;
   final bool r2Configured;
+  final String poolShortLabel;
 
   bool get isModal => provider.toLowerCase().contains('modal');
+  bool get isInstantPool => provider.toLowerCase().contains('instant-pool');
 }
 
 class ChatbotApiClient {
+  static Map<String, String> buildPoolHeaders({
+    String apiProvider = '',
+    String apiKey = '',
+    String apiBase = '',
+    String apiModel = '',
+  }) {
+    final Map<String, String> out = <String, String>{};
+    if (apiProvider.trim().isNotEmpty) out['X-LLM-Provider'] = apiProvider.trim();
+    if (apiKey.trim().isNotEmpty) out['X-LLM-Api-Key'] = apiKey.trim();
+    if (apiBase.trim().isNotEmpty) out['X-LLM-Api-Base'] = apiBase.trim();
+    if (apiModel.trim().isNotEmpty) out['X-LLM-Model'] = apiModel.trim();
+    return out;
+  }
+
+  static void _applyPoolHeaders(
+    HttpClientRequest req, {
+    String apiProvider = '',
+    String apiKey = '',
+    String apiBase = '',
+    String apiModel = '',
+  }) {
+    buildPoolHeaders(
+      apiProvider: apiProvider,
+      apiKey: apiKey,
+      apiBase: apiBase,
+      apiModel: apiModel,
+    ).forEach((String k, String v) => req.headers.set(k, v));
+  }
+
+  static Future<bool> syncPoolConfig({
+    required String serverUrl,
+    required String llmProvider,
+    required String llmApiKey,
+    String llmApiBase = '',
+    String llmModel = '',
+  }) async {
+    if (!isConfiguredUrl(serverUrl)) return false;
+    final Uri uri = buildEndpointUri(serverUrl, websocket: false, httpPath: '/gpu/config');
+    final HttpClient client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final HttpClientRequest req = await client.postUrl(uri);
+      req.headers.set(HttpHeaders.connectionHeader, 'close');
+      _writeJson(req, <String, Object?>{
+        'llm_provider': llmProvider.trim(),
+        'llm_api_key': llmApiKey.trim(),
+        'llm_api_base': llmApiBase.trim(),
+        'llm_model': llmModel.trim(),
+      });
+      await req.flush();
+      final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 12));
+      await res.drain<void>();
+      return res.statusCode == 200;
+    } catch (_) {
+      return false;
+    } finally {
+      client.close(force: true);
+    }
+  }
   static bool isConfiguredUrl(String rawUrl) {
     return rawUrl.trim().isNotEmpty;
   }
@@ -201,6 +262,10 @@ class ChatbotApiClient {
     String serverUrl, {
     Duration timeout = const Duration(seconds: 8),
     bool passive = true,
+    String apiProvider = '',
+    String apiKey = '',
+    String apiBase = '',
+    String apiModel = '',
   }) async {
     if (!isConfiguredUrl(serverUrl)) return null;
     final Uri baseHealth = buildEndpointUri(serverUrl, websocket: false, httpPath: '/health');
@@ -213,6 +278,13 @@ class ChatbotApiClient {
     try {
       final HttpClientRequest req = await client.getUrl(healthUri);
       req.headers.set(HttpHeaders.connectionHeader, 'close');
+      _applyPoolHeaders(
+        req,
+        apiProvider: apiProvider,
+        apiKey: apiKey,
+        apiBase: apiBase,
+        apiModel: apiModel,
+      );
       final HttpClientResponse res = await req.close().timeout(timeout);
       final String body = await utf8.decodeStream(res).timeout(const Duration(seconds: 6));
       if (res.statusCode == 200) {
@@ -224,6 +296,13 @@ class ChatbotApiClient {
             final Uri statusUri = buildEndpointUri(serverUrl, websocket: false, httpPath: '/gpu/status');
             final HttpClientRequest sReq = await client.getUrl(statusUri);
             sReq.headers.set(HttpHeaders.connectionHeader, 'close');
+            _applyPoolHeaders(
+              sReq,
+              apiProvider: apiProvider,
+              apiKey: apiKey,
+              apiBase: apiBase,
+              apiModel: apiModel,
+            );
             final HttpClientResponse sRes = await sReq.close().timeout(timeout);
             final String sBody = await utf8.decodeStream(sRes).timeout(const Duration(seconds: 6));
             if (sRes.statusCode == 200) {
@@ -233,11 +312,15 @@ class ChatbotApiClient {
                 final bool active = sm['active'] == true;
                 final String provider = '${sm['provider'] ?? 'kaggle-2x-t4'}'.trim();
                 final bool isModal = provider.toLowerCase().contains('modal');
-                final bool warm = sm['warm'] == true || (!isModal && active);
+                final bool isPool = provider.toLowerCase().contains('instant-pool');
+                final bool warm = sm['warm'] == true || isPool || (!isModal && active);
                 final Map<String, Object?> ecoMap = (sm['economy'] is Map)
                     ? (sm['economy'] as Map).cast<String, Object?>()
                     : const <String, Object?>{};
-                final double savingsPct = (ecoMap['savings_pct'] as num?)?.toDouble() ?? 0.0;
+                final Map<String, Object?> poolMap = (sm['instant_pool'] is Map)
+                    ? (sm['instant_pool'] as Map).cast<String, Object?>()
+                    : const <String, Object?>{};
+                final double savingsPct = (ecoMap['savings_pct'] as num?)?.toDouble() ?? (isPool ? 100.0 : 0.0);
                 final String sess = '${sm['kaggle_session_state'] ?? ''}'.trim().toUpperCase();
                 final String reason = '${sm['reason'] ?? ''}'.trim();
                 final String kUrl = '${sm['kaggle_llm_url'] ?? ''}'.trim();
@@ -255,7 +338,9 @@ class ChatbotApiClient {
                     : null;
                 return ChatbotGpuStatus(
                   active: active,
-                  sessionState: isModal ? (warm ? 'ACTIVE' : 'STANDBY') : (active ? 'ACTIVE' : sess),
+                  sessionState: isPool
+                      ? 'ACTIVE'
+                      : (isModal ? (warm ? 'ACTIVE' : 'STANDBY') : (active ? 'ACTIVE' : sess)),
                   reason: reason,
                   kaggleLlmUrl: kUrl,
                   uptimeSeconds: upSec,
@@ -266,6 +351,7 @@ class ChatbotApiClient {
                   savingsPct: savingsPct,
                   ocrConfigured: '${sm['modal_ocr_url'] ?? ''}'.trim().isNotEmpty,
                   r2Configured: sm['r2_configured'] == true,
+                  poolShortLabel: '${poolMap['short_label'] ?? ''}'.trim(),
                 );
               }
             }
@@ -474,6 +560,10 @@ class ChatbotApiClient {
     String? kcId,
     bool useChandraOcr = false,
     bool saveToR2 = false,
+    String apiProvider = '',
+    String apiKey = '',
+    String apiBase = '',
+    String apiModel = '',
     void Function(String status)? onStatus,
     bool ensureWarm = true,
   }) async* {
@@ -508,6 +598,13 @@ class ChatbotApiClient {
       );
       final HttpClientRequest req = await client.postUrl(chatUri);
       req.headers.set(HttpHeaders.connectionHeader, 'close');
+      _applyPoolHeaders(
+        req,
+        apiProvider: apiProvider,
+        apiKey: apiKey,
+        apiBase: apiBase,
+        apiModel: apiModel,
+      );
       _writeJson(req, <String, Object?>{
         'messages': messages,
         'thinking': thinking,
@@ -901,6 +998,11 @@ class ChatbotApiClient {
     required String serverUrl,
     required String text,
     String voice = 'fem',
+    String apiProvider = '',
+    String apiKey = '',
+    String apiBase = '',
+    String apiModel = '',
+    bool preferCpuTts = false,
   }) async* {
     if (!isConfiguredUrl(serverUrl)) {
       throw const HttpException('URL na nuvem ainda não configurada.');
@@ -912,7 +1014,21 @@ class ChatbotApiClient {
     try {
       final HttpClientRequest req = await client.postUrl(uri);
       req.headers.set(HttpHeaders.connectionHeader, 'close');
-      _writeJson(req, <String, Object?>{'text': text, 'voice': voice});
+      _applyPoolHeaders(
+        req,
+        apiProvider: apiProvider,
+        apiKey: apiKey,
+        apiBase: apiBase,
+        apiModel: apiModel,
+      );
+      if (preferCpuTts) {
+        req.headers.set('X-TTS-Mode', 'cpu');
+      }
+      _writeJson(req, <String, Object?>{
+        'text': text,
+        'voice': voice,
+        if (preferCpuTts) 'tts_mode': 'cpu',
+      });
       await req.flush();
       final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 90));
       if (res.statusCode != 200) {
