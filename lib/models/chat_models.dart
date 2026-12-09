@@ -357,6 +357,7 @@ class ChatbotSettings {
     this.useChandraOcr = true,
     this.tripodAutoCapture = false,
     this.saveMediaToR2 = false,
+    this.autoSpeakVoiceReplies = true,
   });
 
   static const ChatbotSettings defaults = ChatbotSettings(
@@ -376,6 +377,7 @@ class ChatbotSettings {
   final bool useChandraOcr;
   final bool tripodAutoCapture;
   final bool saveMediaToR2;
+  final bool autoSpeakVoiceReplies;
 
   ChatbotSettings copyWith({
     String? serverUrl,
@@ -389,6 +391,7 @@ class ChatbotSettings {
     bool? useChandraOcr,
     bool? tripodAutoCapture,
     bool? saveMediaToR2,
+    bool? autoSpeakVoiceReplies,
   }) =>
       ChatbotSettings(
         serverUrl: serverUrl ?? this.serverUrl,
@@ -402,6 +405,7 @@ class ChatbotSettings {
         useChandraOcr: useChandraOcr ?? this.useChandraOcr,
         tripodAutoCapture: tripodAutoCapture ?? this.tripodAutoCapture,
         saveMediaToR2: saveMediaToR2 ?? this.saveMediaToR2,
+        autoSpeakVoiceReplies: autoSpeakVoiceReplies ?? this.autoSpeakVoiceReplies,
       );
 
   static Future<ChatbotSettings> load() async {
@@ -426,6 +430,7 @@ class ChatbotSettings {
       useChandraOcr: prefs.getBool('chatbot_use_chandra_ocr') ?? true,
       tripodAutoCapture: prefs.getBool('chatbot_tripod_auto') ?? false,
       saveMediaToR2: prefs.getBool('chatbot_save_r2') ?? false,
+      autoSpeakVoiceReplies: prefs.getBool('chatbot_auto_speak_voice') ?? true,
     );
   }
 
@@ -442,6 +447,7 @@ class ChatbotSettings {
     await prefs.setBool('chatbot_use_chandra_ocr', useChandraOcr);
     await prefs.setBool('chatbot_tripod_auto', tripodAutoCapture);
     await prefs.setBool('chatbot_save_r2', saveMediaToR2);
+    await prefs.setBool('chatbot_auto_speak_voice', autoSpeakVoiceReplies);
   }
 
   static Future<List<ChatConversation>> loadHistory() async {

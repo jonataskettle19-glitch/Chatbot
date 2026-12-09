@@ -72,7 +72,7 @@ def test_http_sse_chat_with_thinking_and_transcribe():
     h = client.get("/health").json()
     assert h["app"] == "Chatbot"
     assert h["provider"] == "kaggle-2x-t4"
-    assert h["repos"]["brain"] == "https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-v2-GGUF"
+    assert h["repos"]["brain"] == "https://huggingface.co/HauhauCS/Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-MTP"
 
     # Roteamento dinâmico da URL do túnel Cloudflare no Kaggle sem reiniciar
     assert normalize_kaggle_base_url("https://demo-123.trycloudflare.com/v1") == "https://demo-123.trycloudflare.com"

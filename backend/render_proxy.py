@@ -255,6 +255,9 @@ def create_render_app(
     def _modal_web_url() -> str:
         return normalize_kaggle_base_url(os.environ.get("MODAL_WEB_URL", ""))
 
+    def _modal_live_url() -> str:
+        return normalize_kaggle_base_url(os.environ.get("MODAL_LIVE_URL", ""))
+
     def _modal_ocr_url() -> str:
         return normalize_kaggle_base_url(os.environ.get("MODAL_OCR_URL", ""))
 
@@ -266,6 +269,18 @@ def create_render_app(
         manual = ctrl.llm_base_url
         if manual:
             return manual
+        m_url = _modal_web_url()
+        if m_url:
+            return m_url
+        return await ctrl.ensure_tunnel_url()
+
+    async def _resolve_live_upstream_url() -> str:
+        manual = ctrl.llm_base_url
+        if manual:
+            return manual
+        m_live = _modal_live_url()
+        if m_live:
+            return m_live
         m_url = _modal_web_url()
         if m_url:
             return m_url
@@ -344,9 +359,16 @@ def create_render_app(
             "gpu_active": warm or modal_mode,
             "gpu_warm": warm,
             "modal_configured": bool(_modal_web_url()),
+            "modal_live_configured": bool(_modal_live_url()),
             "ocr_specialist_configured": bool(_modal_ocr_url()),
             "ocr_model": "datalab-to/chandra-ocr-2",
+            "brain": "HauhauCS/Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+            "brain_live": "HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced",
+            "vad": "crash-sv/scribe-silero-vad",
+            "ear": "alefiury/parakeet-tdt-0.6b-v3-ptBR-TAGARELA-onnx",
+            "mouth": "ResembleAI/Chatterbox-Multilingual-pt-br",
             "fsrs_version": "FSRS-7 (34 params)",
+            "enem_tri_engine": "ML3/3PL-EAP (D=1.0)",
             "r2_configured": storage.configured,
             "kaggle_session_state": ("ACTIVE" if warm else "STANDBY") if modal_mode else str(ctrl.last_status.get("kaggle_session_state") or ""),
             "kaggle_url": ctrl.llm_base_url or _modal_web_url(),
@@ -407,12 +429,15 @@ def create_render_app(
                 "kaggle_session_state": "ACTIVE" if warm else "STANDBY",
                 "kaggle_llm_url": m_url,
                 "modal_web_url": m_url,
+                "modal_live_url": _modal_live_url() or m_url,
                 "modal_ocr_url": _modal_ocr_url(),
                 "gpu": "NVIDIA L40S (48 GB • Scale-to-Zero)",
                 "ocr_gpu": "NVIDIA L4 (24 GB • Chandra OCR 2)" if _modal_ocr_url() else "Gemma 4 mmproj-BF16",
-                "brain": "gemma-4-31B-it-uncensored-heretic-v2",
-                "ear": "Qwen/Qwen3-ASR-1.7B",
-                "mouth": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+                "brain": "HauhauCS/Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+                "brain_live": "HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced",
+                "vad": "crash-sv/scribe-silero-vad",
+                "ear": "alefiury/parakeet-tdt-0.6b-v3-ptBR-TAGARELA-onnx",
+                "mouth": "ResembleAI/Chatterbox-Multilingual-pt-br",
                 "uptime_seconds": int(summary["l40s_active_seconds"]),
                 "idle_seconds": 0 if warm else MODAL_SCALEDOWN_SECONDS,
                 "idle_timeout_seconds": MODAL_SCALEDOWN_SECONDS,
@@ -1234,7 +1259,7 @@ def create_render_app(
         await ws_client.accept()
         conv_id = ws_client.query_params.get("conversation_id") or "voice-default"
         user_id = ws_client.query_params.get("user_id") or "default"
-        target_base = await _resolve_upstream_url()
+        target_base = await _resolve_live_upstream_url()
         upstream_url = _to_ws_url(target_base, upstream_path)
         if not upstream_url:
             await ws_client.send_text(

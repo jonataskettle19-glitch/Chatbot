@@ -1,32 +1,40 @@
-"""Sidecar de síntese vocal em streaming natural (`FasterQwen3TTS` + `Qwen/Qwen3-TTS-12Hz-1.7B-Base`).
+"""Sidecar de síntese vocal PT-BR em baixa latência (`ResembleAI/Chatterbox-Multilingual-pt-br` V3).
 
-Configuração estrita do repositório oficial:
-- Sem parâmetro `instruct` (não suportado pelo modelo Base).
-- `non_streaming_mode=True` com pré-preenchimento completo da cláusula antes do decode
-  em streaming (`chunk_size=6`, ~170 ms até o 1º pacote), garantindo prosódia correta de
-  português brasileiro (acentos, perguntas `?` e ênfase `!`) e zero sotaque estrangeiro.
-- Duas vozes fixas travadas em memória via `voice_clone_prompt` (`fem` padrão e `male`
-  opcional), impedindo alternância aleatória entre voz masculina e feminina.
+Características de produção:
+- Usa o fine-tune dedicado brasileiro `ResembleAI/Chatterbox-Multilingual-pt-br`
+  (`t3_pt_br.safetensors` + `s3gen_v3.pt` + `grapheme_mtl_merged_expanded_v1.json` +
+  `ve.pt` / `conds.pt` de `ResembleAI/chatterbox`).
+- Pré-computa os condicionadores (`Conditionals`) das duas vozes brasileiras fixas
+  (`fem` Clara padrão e `male` Lucas opcional) UMA única vez no boot, eliminando o
+  custo repetido de librosa/VoiceEncoder/S3Gen a cada frase!
+- Entrega PCM16 mono em 24 kHz pronto para reprodução instantânea com crossfade de 8 ms
+  sem estalos e fallback automático para `faster-qwen3-tts` (se `TTS_ENGINE=qwen`).
 """
 
 from __future__ import annotations
 
+import copy
 import os
 import shutil
 import subprocess
 import sys
 import threading
-from typing import Dict, Iterator, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 import numpy as np
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-TTS_MODEL_ID = os.environ.get("TRIO_TTS_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-Base")
+TTS_ENGINE = os.environ.get("TTS_ENGINE", "chatterbox").strip().lower()
+TTS_MODEL_ID = os.environ.get("TRIO_TTS_MODEL", "ResembleAI/Chatterbox-Multilingual-pt-br")
+CHATTERBOX_DIR = os.environ.get("CHATTERBOX_CKPT_DIR", "/models/chatterbox_ptbr")
+CHATTERBOX_CODE_DIR = os.environ.get("CHATTERBOX_CODE_DIR", "/opt/chatterbox_src/chatterbox/src")
 REF_FEM_PATH = os.environ.get("CHATBOT_REF_FEM", "/root/ref_ptbr_fem.wav")
 REF_MALE_PATH = os.environ.get("CHATBOT_REF_MALE", "/root/ref_ptbr_male.mp3")
 CROSSFADE_SAMPLES = 192  # 8 ms em 24 kHz para costura livre de estalos
+TARGET_SR = 24_000
 
 VOICE_REFS: Dict[str, Tuple[str, str]] = {
     "fem": (
@@ -39,8 +47,9 @@ VOICE_REFS: Dict[str, Tuple[str, str]] = {
     ),
 }
 
-_tts_model = None
-_voice_prompts: Dict[str, object] = {}
+_tts_model: Any = None
+_active_engine: str = ""
+_voice_conds: Dict[str, Any] = {}
 _prepared_wavs: Dict[str, str] = {}
 _gpu_lock = threading.Lock()
 
@@ -49,10 +58,13 @@ class TtsRequest(BaseModel):
     text: str
     voice: str = "fem"
     chunk_size: int = 6
+    exaggeration: float = 0.48
+    cfg_weight: float = 0.45
+    temperature: float = 0.75
 
 
 def _prepare_clean_wav(raw_path: str, tag: str) -> str:
-    """Garante clipe limpo em 24 kHz mono PCM16 para clonagem ICL estável."""
+    """Garante clipe limpo em 24 kHz mono PCM16 para condicionamento vocal estável."""
     out_wav = f"/tmp/chatbot_ref_{tag}.wav"
     if os.path.exists(out_wav) and os.path.getsize(out_wav) > 16_000:
         return out_wav
@@ -80,7 +92,6 @@ def _prepare_clean_wav(raw_path: str, tag: str) -> str:
         )
         return out_wav
 
-    # Fallback só se os arquivos embarcados não estiverem presentes fora da Modal
     tmp_mp3 = f"/tmp/chatbot_ref_{tag}.mp3"
     edge_bin = os.path.join(os.path.dirname(sys.executable), "edge-tts")
     edge_voice = "pt-BR-FranciscaNeural" if tag == "fem" else "pt-BR-AntonioNeural"
@@ -112,8 +123,8 @@ def _to_mono_24k_float(audio: np.ndarray, src_sr: int) -> np.ndarray:
         return np.zeros(0, dtype=np.float32)
     if arr.ndim > 1:
         arr = arr.mean(axis=0)
-    if src_sr != 24000 and src_sr > 0 and arr.size > 1:
-        target_len = max(1, int(round(arr.shape[0] * 24000 / float(src_sr))))
+    if src_sr != TARGET_SR and src_sr > 0 and arr.size > 1:
+        target_len = max(1, int(round(arr.shape[0] * TARGET_SR / float(src_sr))))
         x_old = np.linspace(0.0, 1.0, num=arr.shape[0], endpoint=False)
         x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
         arr = np.interp(x_new, x_old, arr).astype(np.float32)
@@ -126,27 +137,61 @@ def _float_to_pcm16(arr: np.ndarray) -> bytes:
     return (np.clip(arr, -0.98, 0.98) * 32767.0).astype("<i2").tobytes()
 
 
-def warmup_sidecar() -> None:
-    """Carrega Qwen3-TTS-12Hz-1.7B-Base com CUDA Graphs e fixa prompts ICL PT-BR."""
-    global _tts_model
-    if _tts_model is not None:
-        return
+def _warmup_chatterbox() -> None:
+    global _tts_model, _active_engine
     import torch
-    from faster_qwen3_tts import FasterQwen3TTS
+
+    if os.path.isdir(CHATTERBOX_CODE_DIR) and CHATTERBOX_CODE_DIR not in sys.path:
+        sys.path.insert(0, CHATTERBOX_CODE_DIR)
+
+    from chatterbox.tts import ChatterboxTTS  # type: ignore
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    ckpt = Path(CHATTERBOX_DIR)
+    if (ckpt / "t3_pt_br.safetensors").is_file() and (ckpt / "s3gen_v3.pt").is_file() and (ckpt / "ve.pt").is_file():
+        _tts_model = ChatterboxTTS.from_local(
+            ckpt,
+            device=device,
+            t3_filename="t3_pt_br.safetensors",
+            s3gen_filename="s3gen_v3.pt",
+        )
+    else:
+        _tts_model = ChatterboxTTS.from_pretrained(device=device)
+
+    _active_engine = "chatterbox-pt-br"
+    default_conds = _tts_model.conds
+
+    for tag, (raw_path, _) in VOICE_REFS.items():
+        try:
+            clean_wav = _prepare_clean_wav(raw_path, tag)
+            _prepared_wavs[tag] = clean_wav
+            _tts_model.prepare_conditionals(clean_wav, exaggeration=0.48)
+            _voice_conds[tag] = copy.copy(_tts_model.conds)
+        except Exception as exc:
+            print(f"[tts_sidecar] prepare_conditionals({tag}) aviso: {exc}", file=sys.stderr, flush=True)
+            if default_conds is not None:
+                _voice_conds[tag] = default_conds
+
+    # Warmup de 1 frase curta em PT-BR para compilar kernels CUDA
+    if "fem" in _voice_conds:
+        _tts_model.conds = _voice_conds["fem"]
+    with torch.inference_mode():
+        _ = _tts_model.generate(
+            "Pronto para conversar.",
+            exaggeration=0.48,
+            cfg_weight=0.45,
+            temperature=0.75,
+            language_id="pt",
+        )
+
+
+def _warmup_qwen_fallback() -> None:
+    global _tts_model, _active_engine
+    import torch
+    from faster_qwen3_tts import FasterQwen3TTS  # type: ignore
 
     use_cuda = torch.cuda.is_available()
-    env_dtype = os.environ.get("TTS_DTYPE", "").strip().lower()
-    if env_dtype == "float16":
-        torch_dtype = torch.float16
-    elif env_dtype == "bfloat16":
-        torch_dtype = torch.bfloat16
-    elif use_cuda:
-        # Turing (T4 sm_75) usa float16 nativo; Ampere/Ada/Hopper (sm >= 80) usam bfloat16.
-        major, _ = torch.cuda.get_device_capability(0)
-        torch_dtype = torch.bfloat16 if major >= 8 else torch.float16
-    else:
-        torch_dtype = torch.float32
-
+    torch_dtype = torch.bfloat16 if use_cuda else torch.float32
     _tts_model = FasterQwen3TTS.from_pretrained(
         TTS_MODEL_ID,
         device="cuda" if use_cuda else "cpu",
@@ -154,12 +199,12 @@ def warmup_sidecar() -> None:
         attn_implementation="sdpa",
         local_files_only=os.path.isdir(TTS_MODEL_ID),
     )
-
+    _active_engine = "faster-qwen3-tts"
     for tag, (raw_path, ref_text) in VOICE_REFS.items():
         clean_wav = _prepare_clean_wav(raw_path, tag)
         _prepared_wavs[tag] = clean_wav
         try:
-            _voice_prompts[tag] = _tts_model.model.create_voice_clone_prompt(
+            _voice_conds[tag] = _tts_model.model.create_voice_clone_prompt(
                 ref_audio=clean_wav,
                 ref_text=ref_text,
                 x_vector_only_mode=False,
@@ -167,127 +212,133 @@ def warmup_sidecar() -> None:
         except Exception as exc:
             print(f"[tts_sidecar] create_voice_clone_prompt ({tag}) aviso: {exc}", file=sys.stderr, flush=True)
 
-    # Captura os CUDA Graphs com a voz padrão ("fem") e `non_streaming_mode=True`
-    default_tag = "fem"
-    for chunk, sr, _ in _tts_model.generate_voice_clone_streaming(
-        text="Pronto para conversar.",
-        language="Portuguese",
-        ref_audio=None if default_tag in _voice_prompts else _prepared_wavs.get(default_tag),
-        ref_text=VOICE_REFS[default_tag][1],
-        voice_clone_prompt=_voice_prompts.get(default_tag),
-        instruct=None,
-        chunk_size=6,
-        xvec_only=False,
-        non_streaming_mode=True,
-        append_silence=True,
-        temperature=0.72,
-        top_p=0.88,
-        top_k=30,
-        repetition_penalty=1.08,
-    ):
-        _ = (chunk.shape, sr)
+
+def warmup_sidecar() -> None:
+    if _tts_model is not None:
+        return
+    if TTS_ENGINE == "qwen":
+        _warmup_qwen_fallback()
+        return
+    _warmup_chatterbox()
 
 
-app = FastAPI(title="Chatbot FasterQwen3TTS Sidecar", version="3.0.0")
+def _iter_pcm_chunks_from_array(arr: np.ndarray, chunk_samples: int = 2400) -> Iterator[bytes]:
+    """Fatia áudio 24 kHz em pacotes de 100 ms com fade-in/fade-out suave contra estalos."""
+    n = arr.shape[0]
+    if n == 0:
+        return
+    fade = min(CROSSFADE_SAMPLES, n // 4)
+    if fade > 0:
+        ramp = np.linspace(0.0, 1.0, num=fade, dtype=np.float32)
+        arr = arr.copy()
+        arr[:fade] *= ramp
+        arr[-fade:] *= (1.0 - ramp)
+    for start in range(0, n, chunk_samples):
+        piece = _float_to_pcm16(arr[start : start + chunk_samples])
+        if piece:
+            yield piece
 
 
-@app.get("/health")
-def health() -> JSONResponse:
-    return JSONResponse({
-        "status": "ok",
-        "model": TTS_MODEL_ID,
-        "repo": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
-        "voices": list(VOICE_REFS.keys()),
-        "ready": _tts_model is not None,
-    })
+def _stream_chatterbox(req: TtsRequest, tag: str) -> Iterator[bytes]:
+    import torch
+
+    text = req.text.strip()[:420]
+    if not text:
+        return
+    with _gpu_lock:
+        if tag in _voice_conds:
+            _tts_model.conds = _voice_conds[tag]
+        elif "fem" in _voice_conds:
+            _tts_model.conds = _voice_conds["fem"]
+        with torch.inference_mode():
+            wav_tensor = _tts_model.generate(
+                text,
+                exaggeration=max(0.25, min(1.5, float(req.exaggeration))),
+                cfg_weight=max(0.1, min(1.0, float(req.cfg_weight))),
+                temperature=max(0.2, min(1.2, float(req.temperature))),
+                language_id="pt",
+            )
+        wav_np = wav_tensor.squeeze(0).detach().cpu().numpy()
+        arr_24k = _to_mono_24k_float(wav_np, int(getattr(_tts_model, "sr", TARGET_SR)))
+    yield from _iter_pcm_chunks_from_array(arr_24k, chunk_samples=2400)
 
 
-@app.post("/tts_stream")
-def tts_stream(req: TtsRequest) -> StreamingResponse:
-    warmup_sidecar()
+def _stream_qwen(req: TtsRequest, tag: str) -> Iterator[bytes]:
     text = req.text.strip()
     if not text:
-        return StreamingResponse(iter(()), media_type="application/octet-stream")
-
-    voice_tag = "male" if req.voice == "male" else "fem"
-    ref_text = VOICE_REFS[voice_tag][1]
-    prompt = _voice_prompts.get(voice_tag)
-    fallback_wav = _prepared_wavs.get(voice_tag)
-
-    def _generate() -> Iterator[bytes]:
-        assert _tts_model is not None
-        import torch
-
-        chunk_steps = max(4, min(req.chunk_size, 12))
-        overlap_tail = np.zeros(0, dtype=np.float32)
-        first_chunk = True
-
-        with _gpu_lock, torch.inference_mode():
-            stream = _tts_model.generate_voice_clone_streaming(
-                text=text,
-                language="Portuguese",
-                ref_audio=None if prompt is not None else fallback_wav,
-                ref_text=ref_text,
-                voice_clone_prompt=prompt,
-                instruct=None,
-                chunk_size=chunk_steps,
-                xvec_only=False,
-                non_streaming_mode=True,
-                append_silence=True,
-                temperature=0.72,
-                top_p=0.88,
-                top_k=30,
-                repetition_penalty=1.08,
-            )
-            for chunk, sr, _ in stream:
-                arr = _to_mono_24k_float(chunk, sr)
-                if arr.size == 0:
-                    continue
-                if first_chunk:
-                    first_chunk = False
-                    active = np.where(np.abs(arr) > 0.008)[0]
-                    if active.size > 0 and active[0] > 1920:
-                        arr = arr[active[0] - 480 :]
-                    ramp = min(96, arr.size)
-                    if ramp > 0:
-                        arr[:ramp] *= np.linspace(0.0, 1.0, ramp, dtype=np.float32)
-
-                if overlap_tail.size > 0:
-                    n = min(overlap_tail.size, arr.size, CROSSFADE_SAMPLES)
-                    if n > 0:
-                        w = np.linspace(0.0, 1.0, n, dtype=np.float32)
-                        blended = overlap_tail[-n:] * (1.0 - w) + arr[:n] * w
-                        emit = (
-                            np.concatenate([overlap_tail[:-n], blended, arr[n:]])
-                            if overlap_tail.size > n
-                            else np.concatenate([blended, arr[n:]])
-                        )
-                    else:
-                        emit = np.concatenate([overlap_tail, arr])
-                else:
-                    emit = arr
-
-                if emit.size > CROSSFADE_SAMPLES:
-                    out_arr = emit[:-CROSSFADE_SAMPLES]
-                    overlap_tail = emit[-CROSSFADE_SAMPLES:].copy()
-                    pcm = _float_to_pcm16(out_arr)
-                    if pcm:
-                        yield pcm
-                else:
-                    overlap_tail = emit
-
-        if overlap_tail.size > 0:
-            ramp = min(96, overlap_tail.size)
-            overlap_tail[-ramp:] *= np.linspace(1.0, 0.0, ramp, dtype=np.float32)
-            pcm = _float_to_pcm16(overlap_tail)
+        return
+    tail_overlap: Optional[np.ndarray] = None
+    with _gpu_lock:
+        for chunk, sr, _ in _tts_model.generate_voice_clone_streaming(
+            text=text,
+            language="Portuguese",
+            ref_audio=None if tag in _voice_conds else _prepared_wavs.get(tag),
+            ref_text=VOICE_REFS[tag][1],
+            voice_clone_prompt=_voice_conds.get(tag),
+            instruct=None,
+            chunk_size=max(4, min(12, int(req.chunk_size))),
+            xvec_only=False,
+            non_streaming_mode=True,
+            max_new_tokens=900,
+            temperature=0.65,
+            top_k=50,
+            top_p=0.92,
+            repetition_penalty=1.08,
+        ):
+            arr = _to_mono_24k_float(chunk, int(sr))
+            if arr.size == 0:
+                continue
+            if tail_overlap is not None and arr.size > CROSSFADE_SAMPLES:
+                fade_in = np.linspace(0.0, 1.0, num=CROSSFADE_SAMPLES, dtype=np.float32)
+                arr[:CROSSFADE_SAMPLES] = tail_overlap * (1.0 - fade_in) + arr[:CROSSFADE_SAMPLES] * fade_in
+            if arr.size > CROSSFADE_SAMPLES:
+                tail_overlap = arr[-CROSSFADE_SAMPLES:].copy()
+                emit = arr[:-CROSSFADE_SAMPLES]
+            else:
+                tail_overlap = None
+                emit = arr
+            pcm = _float_to_pcm16(emit)
             if pcm:
                 yield pcm
+    if tail_overlap is not None and tail_overlap.size > 0:
+        pcm = _float_to_pcm16(tail_overlap)
+        if pcm:
+            yield pcm
 
-    return StreamingResponse(_generate(), media_type="application/octet-stream")
+
+def _stream_pcm(req: TtsRequest) -> Iterator[bytes]:
+    warmup_sidecar()
+    tag = "male" if req.voice == "male" else "fem"
+    if _active_engine == "faster-qwen3-tts":
+        yield from _stream_qwen(req, tag)
+    else:
+        yield from _stream_chatterbox(req, tag)
+
+
+def create_sidecar_app() -> FastAPI:
+    app = FastAPI(title="Chatbot Chatterbox PT-BR TTS Sidecar", version="4.0.0")
+
+    @app.get("/health")
+    def health() -> JSONResponse:
+        return JSONResponse({
+            "status": "ok",
+            "ready": _tts_model is not None,
+            "engine": _active_engine or TTS_ENGINE,
+            "model": TTS_MODEL_ID,
+            "sample_rate": TARGET_SR,
+            "voices": sorted(_voice_conds.keys()) or ["fem", "male"],
+        })
+
+    @app.post("/tts_stream")
+    def tts_stream(body: TtsRequest) -> StreamingResponse:
+        return StreamingResponse(_stream_pcm(body), media_type="application/octet-stream")
+
+    return app
 
 
 if __name__ == "__main__":
     import uvicorn
 
     warmup_sidecar()
-    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("TTS_SIDECAR_PORT", "8001")), log_level="warning")
+    port = int(os.environ.get("TTS_SIDECAR_PORT", "8001"))
+    uvicorn.run(create_sidecar_app(), host="127.0.0.1", port=port, log_level="warning")

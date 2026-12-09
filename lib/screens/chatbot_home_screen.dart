@@ -73,6 +73,12 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
   String _dictationPreview = '';
   double _dictationLevel = 0.0;
   String? _speakingMessageId;
+  bool _nextPromptFromVoice = false;
+  bool _autoSpeakActive = false;
+  bool _autoSpeakDraining = false;
+  bool _autoSpeakStreamEnded = false;
+  String _autoSpeakBuf = '';
+  final List<String> _autoSpeakQueue = <String>[];
   String _drawerQuery = '';
   bool _showScrollToBottom = false;
 
@@ -926,6 +932,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     final String existing = _controller.text.trimRight();
     _controller.text = existing.isEmpty ? text : '$existing $text';
     _controller.selection = TextSelection.collapsed(offset: _controller.text.length);
+    if (text.trim().isNotEmpty && _settings.autoSpeakVoiceReplies) {
+      _nextPromptFromVoice = true;
+    }
   }
 
   Future<void> _sendMessage([String? presetPrompt]) async {
@@ -936,6 +945,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
 
     final String effectivePrompt =
         rawText.isNotEmpty ? rawText : 'Analise este conteúdo e explique de forma direta.';
+    final bool autoSpeakTurn =
+        presetPrompt == null && _nextPromptFromVoice && _settings.autoSpeakVoiceReplies;
+    _nextPromptFromVoice = false;
 
     _stopSpeaking();
     final List<Map<String, String>> historyPayload = _activeChat.messages
@@ -1018,6 +1030,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
         _settings.mode == ChatMode.thinking || currentAtt?.imageBytes != null;
     final Stopwatch watch = Stopwatch()..start();
     bool lockedThinkingTime = false;
+    if (autoSpeakTurn) {
+      _startAutoSpeakFor(assistantMsg.id);
+    }
 
     final Stream<ChatStreamEvent> stream = ChatbotApiClient.streamChat(
       serverUrl: _settings.serverUrl,
@@ -1063,12 +1078,16 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
               lockedThinkingTime = true;
             }
             assistantMsg.text += evt.delta;
+            if (autoSpeakTurn && _autoSpeakActive) {
+              _enqueueAutoSpeakDelta(evt.delta);
+            }
           }
         });
         _scrollToBottom();
       },
       onError: (Object err) {
         if (!mounted) return;
+        if (autoSpeakTurn) _stopSpeaking();
         setState(() {
           _gpuOnline = false;
           assistantMsg.isStreaming = false;
@@ -1082,6 +1101,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
       },
       onDone: () {
         if (!mounted) return;
+        if (autoSpeakTurn && _autoSpeakActive) {
+          _finishAutoSpeakStream();
+        }
         setState(() {
           assistantMsg.isStreaming = false;
           assistantMsg.statusText = '';
@@ -1092,7 +1114,98 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
     );
   }
 
+  void _startAutoSpeakFor(String messageId) {
+    _autoSpeakActive = true;
+    _autoSpeakDraining = false;
+    _autoSpeakStreamEnded = false;
+    _autoSpeakBuf = '';
+    _autoSpeakQueue.clear();
+    _ttsPlayer.warmUp();
+    if (mounted) {
+      setState(() => _speakingMessageId = messageId);
+    }
+  }
+
+  void _enqueueAutoSpeakDelta(String delta) {
+    if (!_autoSpeakActive || delta.isEmpty) return;
+    _autoSpeakBuf += delta;
+    final RegExp splitter = RegExp(r'([.!?;:\n]+)\s*');
+    while (true) {
+      int chosenCut = -1;
+      for (final RegExpMatch m in splitter.allMatches(_autoSpeakBuf)) {
+        final String candidate = _autoSpeakBuf.substring(0, m.end).trim();
+        if (candidate.length >= 24 || m.group(1)!.contains('\n')) {
+          chosenCut = m.end;
+          break;
+        }
+      }
+      if (chosenCut < 0) break;
+      final String candidate = _autoSpeakBuf.substring(0, chosenCut).trim();
+      if (candidate.isNotEmpty) {
+        _autoSpeakQueue.add(candidate);
+      }
+      _autoSpeakBuf = _autoSpeakBuf.substring(chosenCut);
+    }
+    if (_autoSpeakQueue.isNotEmpty && !_autoSpeakDraining) {
+      unawaited(_drainAutoSpeakQueue());
+    }
+  }
+
+  void _finishAutoSpeakStream() {
+    _autoSpeakStreamEnded = true;
+    final String tail = _autoSpeakBuf.trim();
+    _autoSpeakBuf = '';
+    if (tail.isNotEmpty) {
+      _autoSpeakQueue.add(tail);
+    }
+    if (!_autoSpeakDraining) {
+      unawaited(_drainAutoSpeakQueue());
+    }
+  }
+
+  Future<void> _drainAutoSpeakQueue() async {
+    if (_autoSpeakDraining) return;
+    _autoSpeakDraining = true;
+    try {
+      while (_autoSpeakActive && _autoSpeakQueue.isNotEmpty && mounted) {
+        final String clause = _autoSpeakQueue.removeAt(0);
+        final Completer<void> done = Completer<void>();
+        _ttsSub = ChatbotApiClient.streamSpeech(
+          serverUrl: _settings.serverUrl,
+          text: clause,
+          voice: _settings.voice,
+        ).listen(
+          (Uint8List pcm) {
+            if (_autoSpeakActive) _ttsPlayer.add(pcm);
+          },
+          onError: (_) {
+            if (!done.isCompleted) done.complete();
+          },
+          onDone: () {
+            if (!done.isCompleted) done.complete();
+          },
+          cancelOnError: true,
+        );
+        await done.future;
+        _ttsSub = null;
+      }
+      if (_autoSpeakActive && _autoSpeakStreamEnded && _autoSpeakQueue.isEmpty) {
+        _ttsPlayer.endTurn();
+        _autoSpeakActive = false;
+        if (mounted) {
+          setState(() => _speakingMessageId = null);
+        }
+      }
+    } finally {
+      _autoSpeakDraining = false;
+    }
+  }
+
   void _stopSpeaking() {
+    _autoSpeakActive = false;
+    _autoSpeakStreamEnded = true;
+    _autoSpeakBuf = '';
+    _autoSpeakQueue.clear();
     _ttsSub?.cancel();
     _ttsSub = null;
     _ttsPlayer.flushImmediate();
@@ -1268,6 +1381,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
         settings: _settings,
         gpuOnline: _gpuOnline,
         wakingGpu: _wakingGpu,
+        isModalProvider: _isModalProvider,
+        gpuWarm: _gpuSessionState == 'ACTIVE',
+        savingsPct: _gpuSavingsPct,
         sessionClock: _formatSessionClock(_gpuSessionSeconds),
         onConnect: (ChatbotSettings updated) {
           _stopSessionTimers();
@@ -1310,7 +1426,11 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> {
                           label: hasMessages
                               ? _activeChat.title
                               : (_gpuOnline
-                                  ? 'GPU KAGGLE: ATIVA • ${_formatSessionClock(_gpuSessionSeconds)}'
+                                  ? (_isModalProvider
+                                      ? (_gpuSessionState == 'ACTIVE'
+                                          ? 'MODAL L40S: ATIVA • ${_formatSessionClock(_gpuSessionSeconds)}'
+                                          : 'MODAL ECO: STANDBY (${_gpuSavingsPct.round()}% eco)')
+                                      : 'GPU KAGGLE: ATIVA • ${_formatSessionClock(_gpuSessionSeconds)}')
                                   : _gpuStatusLabel),
                           online: _gpuOnline,
                           waking: _wakingGpu || _gpuSessionState == 'RUNNING',
@@ -2385,6 +2505,9 @@ class _CloudSettingsDialog extends StatefulWidget {
     required this.wakingGpu,
     required this.sessionClock,
     required this.onConnect,
+    this.isModalProvider = false,
+    this.gpuWarm = false,
+    this.savingsPct = 99.0,
   });
 
   final ChatbotSettings settings;
@@ -2392,6 +2515,9 @@ class _CloudSettingsDialog extends StatefulWidget {
   final bool wakingGpu;
   final String sessionClock;
   final ValueChanged<ChatbotSettings> onConnect;
+  final bool isModalProvider;
+  final bool gpuWarm;
+  final double savingsPct;
 
   @override
   State<_CloudSettingsDialog> createState() => _CloudSettingsDialogState();
@@ -2403,6 +2529,8 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
   late final TextEditingController _userCtrl;
   late final TextEditingController _keyCtrl;
   late final TextEditingController _slugCtrl;
+  late bool _autoSpeakVoice;
+  late bool _showLegacyKaggle;
 
   @override
   void initState() {
@@ -2412,6 +2540,8 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
     _userCtrl = TextEditingController(text: widget.settings.kaggleUsername);
     _keyCtrl = TextEditingController(text: widget.settings.kaggleKey);
     _slugCtrl = TextEditingController(text: widget.settings.kaggleKernelSlug);
+    _autoSpeakVoice = widget.settings.autoSpeakVoiceReplies;
+    _showLegacyKaggle = !widget.isModalProvider;
   }
 
   @override
@@ -2463,7 +2593,10 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
         24,
         side: const BorderSide(color: ChatbotColors.specular, width: 0.6),
       ),
-      title: const Text('GPU Kaggle (2x T4 • Grátis)', style: ChatbotType.title),
+      title: Text(
+        widget.isModalProvider ? 'Modal Serverless Eco (L40S)' : 'GPU Kaggle (2x T4 • Grátis)',
+        style: ChatbotType.title,
+      ),
       content: SingleChildScrollView(
         physics: ChatbotMotion.scrollPhysics,
         child: Column(
@@ -2480,9 +2613,13 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
                 borderRadius: BorderRadius.circular(10),
               ),
               child: Text(
-                widget.gpuOnline
-                    ? 'GPU KAGGLE: ATIVA (${widget.sessionClock})'
-                    : (widget.wakingGpu ? 'GPU KAGGLE: CONECTANDO...' : 'GPU KAGGLE: DESLIGADA'),
+                widget.isModalProvider
+                    ? (widget.gpuWarm
+                        ? 'MODAL L40S: ATIVA (${widget.sessionClock})'
+                        : 'MODAL ECO: STANDBY (${widget.savingsPct.round()}% eco)')
+                    : (widget.gpuOnline
+                        ? 'GPU KAGGLE: ATIVA (${widget.sessionClock})'
+                        : (widget.wakingGpu ? 'GPU KAGGLE: CONECTANDO...' : 'GPU KAGGLE: DESLIGADA')),
                 style: ChatbotType.caption.copyWith(
                   color: widget.gpuOnline ? ChatbotColors.activeGreen : ChatbotColors.thinkingAccent,
                   fontWeight: FontWeight.w600,
@@ -2490,17 +2627,34 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
               ),
             ),
             const SizedBox(height: 8),
-            const Text(
-              'Conecte o servidor na nuvem para ativar respostas e voz.',
+            Text(
+              widget.isModalProvider
+                  ? 'Chat: Gemma 4 31B QAT MTP · Live: Gemma 4 26B-A4B · Ouvido: Parakeet PT-BR · Boca: Chatterbox PT-BR · VAD: Silero.'
+                  : 'Conecte o servidor na nuvem para ativar respostas e voz.',
               style: ChatbotType.caption,
             ),
-            const SizedBox(height: 14),
+            const SizedBox(height: 10),
+            SwitchListTile.adaptive(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: Text(
+                'Falar resposta após ditado (estilo Gemini)',
+                style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
+              ),
+              subtitle: const Text(
+                'Reproduz áudio automaticamente quando você fala pelo microfone.',
+                style: ChatbotType.caption,
+              ),
+              value: _autoSpeakVoice,
+              onChanged: (bool v) => setState(() => _autoSpeakVoice = v),
+            ),
+            const SizedBox(height: 10),
             TextField(
               controller: _urlCtrl,
               style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
               decoration: _iosFieldDecoration(
-                label: 'URL na Nuvem (Render, VPS ou trycloudflare)',
-                hint: 'https://seu-app.onrender.com',
+                label: 'URL na Nuvem (Render, Contabo VPS ou Modal)',
+                hint: 'https://chatbot-008g.onrender.com',
                 suffixIcon: IconButton(
                   tooltip: 'Colar URL copiada',
                   icon: const Icon(Icons.content_paste_rounded, size: 18, color: ChatbotColors.secondary),
@@ -2518,34 +2672,50 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
               controller: _tokCtrl,
               style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
               decoration: _iosFieldDecoration(
-                label: 'GPU_CONTROL_TOKEN (para desligar)',
+                label: 'GPU_CONTROL_TOKEN (opcional)',
               ),
             ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _userCtrl,
-              style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
-              decoration: _iosFieldDecoration(
-                label: 'KAGGLE_USERNAME (opcional para Ligar remoto)',
+            if (widget.isModalProvider) ...<Widget>[
+              const SizedBox(height: 6),
+              TextButton(
+                style: TextButton.styleFrom(
+                  padding: EdgeInsets.zero,
+                  foregroundColor: ChatbotColors.secondary,
+                ),
+                onPressed: () => setState(() => _showLegacyKaggle = !_showLegacyKaggle),
+                child: Text(
+                  _showLegacyKaggle ? 'Ocultar opções legadas (Kaggle)' : 'Mostrar opções legadas (Kaggle)',
+                  style: ChatbotType.caption,
+                ),
               ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _keyCtrl,
-              obscureText: true,
-              style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
-              decoration: _iosFieldDecoration(
-                label: 'KAGGLE_KEY (opcional para Ligar remoto)',
+            ],
+            if (_showLegacyKaggle) ...<Widget>[
+              const SizedBox(height: 8),
+              TextField(
+                controller: _userCtrl,
+                style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
+                decoration: _iosFieldDecoration(
+                  label: 'KAGGLE_USERNAME (opcional para Ligar remoto)',
+                ),
               ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _slugCtrl,
-              style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
-              decoration: _iosFieldDecoration(
-                label: 'Notebook slug (ex: usuario/chatbot-heretic-kaggle)',
+              const SizedBox(height: 10),
+              TextField(
+                controller: _keyCtrl,
+                obscureText: true,
+                style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
+                decoration: _iosFieldDecoration(
+                  label: 'KAGGLE_KEY (opcional para Ligar remoto)',
+                ),
               ),
-            ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _slugCtrl,
+                style: ChatbotType.footnote.copyWith(color: ChatbotColors.label),
+                decoration: _iosFieldDecoration(
+                  label: 'Notebook slug (ex: usuario/chatbot-heretic-kaggle)',
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -2575,6 +2745,7 @@ class _CloudSettingsDialogState extends State<_CloudSettingsDialog> {
               kaggleUsername: _userCtrl.text.trim(),
               kaggleKey: _keyCtrl.text.trim(),
               kaggleKernelSlug: _slugCtrl.text.trim(),
+              autoSpeakVoiceReplies: _autoSpeakVoice,
             );
             Navigator.pop(context);
             widget.onConnect(updated);

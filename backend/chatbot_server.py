@@ -82,6 +82,7 @@ from kaggle_controller import (  # noqa: E402
     normalize_kaggle_base_url,
     normalize_llm_completions_url,
 )
+from silero_vad_onnx import SileroVadTurnDetector  # noqa: E402
 from vision_preprocess import (  # noqa: E402
     compute_frame_signature,
     decode_image_b64,
@@ -92,9 +93,10 @@ from vision_preprocess import (  # noqa: E402
 
 DEFAULT_KAGGLE_LLM_URL = os.environ.get("KAGGLE_LLM_URL", os.environ.get("TRIO_VLLM_URL", "http://localhost:8080/v1"))
 DEFAULT_VLLM_URL = normalize_llm_completions_url(DEFAULT_KAGGLE_LLM_URL)
-DEFAULT_LLM_MODEL = os.environ.get("TRIO_LLM_MODEL", "gemma-4-31B-it-uncensored-heretic-v2")
-DEFAULT_ASR_MODEL = os.environ.get("TRIO_ASR_MODEL", "Qwen/Qwen3-ASR-1.7B")
-DEFAULT_TTS_MODEL = os.environ.get("TRIO_TTS_MODEL", "pt-br-neural-voice")
+DEFAULT_LLM_MODEL = os.environ.get("TRIO_LLM_MODEL", "HauhauCS/Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-MTP")
+DEFAULT_ASR_MODEL = os.environ.get("TRIO_ASR_MODEL", "alefiury/parakeet-tdt-0.6b-v3-ptBR-TAGARELA-onnx")
+DEFAULT_ASR_ENGINE = os.environ.get("TRIO_ASR_ENGINE", "parakeet").strip().lower()
+DEFAULT_TTS_MODEL = os.environ.get("TRIO_TTS_MODEL", "ResembleAI/Chatterbox-Multilingual-pt-br")
 DEFAULT_TTS_SIDECAR_URL = os.environ.get("VOICE_SERVER_URL", os.environ.get("TRIO_TTS_SIDECAR_URL", ""))
 DEFAULT_DTYPE = os.environ.get("TRIO_AUDIO_DTYPE", "float16")
 
@@ -103,6 +105,7 @@ MAX_IMAGE_B64_CHARS = 5_000_000
 MAX_MSG_CHARS = 32_000
 INPUT_SAMPLE_RATE = 16_000
 OUTPUT_SAMPLE_RATE = 24_000
+LIVE_IDLE_SLEEP_SECONDS = float(os.environ.get("LIVE_IDLE_SLEEP_SECONDS", "45"))
 
 _FIRST_SPLIT_RE = re.compile(r"([.!?;,:\n]+)\s*")
 _SENTENCE_SPLIT_RE = re.compile(r"([.!?;\n]+)\s*")
@@ -246,9 +249,9 @@ def split_text_for_mapreduce(text: str, max_chunks: int = 4, target_chunk_chars:
 
 
 class StreamingSentenceChunker:
-    """Agrupa tokens em frases naturais completas antes de enviar ao TTS."""
+    """Agrupa tokens em frases naturais curtas para mínima latência até a 1ª palavra no TTS."""
 
-    def __init__(self, min_chars: int = 46, first_min_chars: int = 34, split_first_on_comma: bool = True) -> None:
+    def __init__(self, min_chars: int = 38, first_min_chars: int = 24, split_first_on_comma: bool = True) -> None:
         self.min_chars = min_chars
         self.first_min_chars = first_min_chars
         self.split_first_on_comma = split_first_on_comma
@@ -261,21 +264,23 @@ class StreamingSentenceChunker:
         self._buf += token
         emitted: List[str] = []
         while True:
-            use_comma = (not self._first_emitted and self.split_first_on_comma) or len(self._buf) >= 92
+            use_comma = (not self._first_emitted and self.split_first_on_comma) or len(self._buf) >= 84
             pattern = _FIRST_SPLIT_RE if use_comma else _SENTENCE_SPLIT_RE
             threshold = self.min_chars if self._first_emitted else self.first_min_chars
-            match = pattern.search(self._buf)
-            if not match:
+            chosen_cut = -1
+            for match in pattern.finditer(self._buf):
+                cut_idx = match.end()
+                candidate = self._buf[:cut_idx].strip()
+                if len(candidate) >= threshold or "\n" in match.group(1):
+                    chosen_cut = cut_idx
+                    break
+            if chosen_cut < 0:
                 break
-            cut_idx = match.end()
-            candidate = self._buf[:cut_idx].strip()
-            if len(candidate) >= threshold or "\n" in match.group(1):
-                if candidate:
-                    emitted.append(candidate)
-                    self._first_emitted = True
-                self._buf = self._buf[cut_idx:]
-            else:
-                break
+            candidate = self._buf[:chosen_cut].strip()
+            if candidate:
+                emitted.append(candidate)
+                self._first_emitted = True
+            self._buf = self._buf[chosen_cut:]
         return emitted
 
     def flush(self) -> Optional[str]:
@@ -284,55 +289,30 @@ class StreamingSentenceChunker:
         return tail if tail else None
 
 
-@dataclass
-class VADTurnDetector:
-    sample_rate: int = INPUT_SAMPLE_RATE
-    speech_threshold: float = 0.025
-    silence_hangover_s: float = 0.36
-    min_utterance_s: float = 0.24
-    min_active_speech_s: float = 0.18
-    _buffer: bytearray = field(default_factory=bytearray)
-    _speaking: bool = False
-    _silence_accum_s: float = 0.0
-    _active_speech_s: float = 0.0
+class VADTurnDetector(SileroVadTurnDetector):
+    """Compatível com `crash-sv/scribe-silero-vad` (Silero VAD v6 ONNX) + fallback RMS em testes offline."""
 
-    @property
-    def is_strong_speech(self) -> bool:
-        return self._speaking and self._active_speech_s >= self.min_active_speech_s
-
-    def feed(self, pcm16: bytes) -> Optional[bytes]:
-        if not pcm16:
-            return None
-        duration_s = (len(pcm16) // 2) / float(self.sample_rate)
-        level = pcm16_rms(pcm16)
-        if level >= self.speech_threshold:
-            self._speaking = True
-            self._silence_accum_s = 0.0
-            self._active_speech_s += duration_s
-            self._buffer.extend(pcm16)
-            return None
-        if self._speaking:
-            self._buffer.extend(pcm16)
-            self._silence_accum_s += duration_s
-            if self._silence_accum_s >= self.silence_hangover_s:
-                utterance = bytes(self._buffer)
-                active_s = self._active_speech_s
-                self.reset()
-                min_bytes = int(self.min_utterance_s * self.sample_rate * 2)
-                if len(utterance) >= min_bytes and active_s >= self.min_active_speech_s:
-                    if pcm16_rms(utterance) >= 0.018:
-                        return utterance
-        return None
-
-    def reset(self) -> None:
-        self._buffer.clear()
-        self._speaking = False
-        self._silence_accum_s = 0.0
-        self._active_speech_s = 0.0
+    def __init__(
+        self,
+        sample_rate: int = INPUT_SAMPLE_RATE,
+        speech_threshold: float = 0.025,
+        silence_hangover_s: float = 0.32,
+        min_utterance_s: float = 0.22,
+        min_active_speech_s: float = 0.14,
+        model_path: Optional[str] = None,
+    ) -> None:
+        super().__init__(
+            model_path=model_path,
+            sample_rate=sample_rate,
+            silence_hangover_s=silence_hangover_s,
+            min_utterance_s=min_utterance_s,
+            min_active_speech_s=min_active_speech_s,
+            rms_fallback_threshold=speech_threshold,
+        )
 
 
 class ChatbotBackend:
-    """Conector local de baixa latência para Gemma 4 31B Heretic, Qwen3-ASR e Qwen3-TTS Base."""
+    """Conector unificado de ultra-baixa latência: Gemma 4 (31B MTP / 26B-A4B) + Parakeet PT-BR + Chatterbox PT-BR."""
 
     def __init__(
         self,
@@ -342,6 +322,7 @@ class ChatbotBackend:
         tts_model: str = DEFAULT_TTS_MODEL,
         tts_sidecar_url: str = DEFAULT_TTS_SIDECAR_URL,
         dtype: str = DEFAULT_DTYPE,
+        asr_engine: str = DEFAULT_ASR_ENGINE,
     ) -> None:
         self.vllm_url = vllm_url
         self.llm_model = llm_model
@@ -349,18 +330,40 @@ class ChatbotBackend:
         self.tts_model = tts_model
         self.tts_sidecar_url = tts_sidecar_url
         self.dtype = dtype
+        self.asr_engine = asr_engine
         self._asr_model_obj: Any = None
+        self._asr_kind: str = ""
         self._loaded = False
 
     def ensure_audio_models_loaded(self) -> None:
         if self._loaded:
             return
+        use_parakeet = self.asr_engine != "qwen" and (
+            "parakeet" in self.asr_model.lower() or self.asr_engine == "parakeet" or os.path.isdir(self.asr_model)
+        )
+        if use_parakeet:
+            import onnx_asr  # type: ignore  # pragma: no cover
+
+            quant = os.environ.get("PARAKEET_QUANT", "int8").strip() or None
+            try:
+                self._asr_model_obj = onnx_asr.load_model(
+                    "nemo-conformer-tdt",
+                    self.asr_model,
+                    quantization=quant,
+                )
+            except TypeError:
+                self._asr_model_obj = onnx_asr.load_model("nemo-conformer-tdt", self.asr_model)
+            self._asr_kind = "parakeet-onnx"
+            self._loaded = True
+            return
+
         import torch  # pragma: no cover
         from qwen_asr import Qwen3ASRModel  # pragma: no cover
 
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         torch_dtype = torch.bfloat16 if (self.dtype == "bfloat16" and torch.cuda.is_available()) else torch.float32
         self._asr_model_obj = Qwen3ASRModel.from_pretrained(self.asr_model, dtype=torch_dtype, device_map=device)
+        self._asr_kind = "qwen-asr"
         self._loaded = True
 
     def warmup(self) -> None:
@@ -370,18 +373,35 @@ class ChatbotBackend:
         with suppress(Exception):
             silence = np.zeros(INPUT_SAMPLE_RATE // 2, dtype=np.float32)
             if self._asr_model_obj is not None:
-                self._asr_model_obj.transcribe(audio=(silence, INPUT_SAMPLE_RATE), language="Portuguese")
+                if self._asr_kind == "parakeet-onnx":
+                    self._recognize_parakeet_np(silence)
+                else:
+                    self._asr_model_obj.transcribe(audio=(silence, INPUT_SAMPLE_RATE), language="Portuguese")
+
+    def _recognize_parakeet_np(self, audio_np: Any) -> str:
+        try:
+            res = self._asr_model_obj.recognize(audio_np, sample_rate=INPUT_SAMPLE_RATE, language="pt")
+        except TypeError:
+            res = self._asr_model_obj.recognize(audio_np, sample_rate=INPUT_SAMPLE_RATE)
+        if isinstance(res, str):
+            return res.strip()
+        if isinstance(res, (list, tuple)):
+            return " ".join(str(x).strip() for x in res if str(x).strip())
+        return str(getattr(res, "text", res) or "").strip()
 
     async def transcribe_pcm16(self, pcm_bytes: bytes) -> str:
         if not pcm_bytes:
             return ""
         self.ensure_audio_models_loaded()
         import numpy as np  # pragma: no cover
-        import torch  # pragma: no cover
 
         audio_np = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
 
         def _run() -> str:
+            if self._asr_kind == "parakeet-onnx":
+                return self._recognize_parakeet_np(audio_np)
+            import torch  # pragma: no cover
+
             with torch.inference_mode():
                 results = self._asr_model_obj.transcribe(audio=(audio_np, INPUT_SAMPLE_RATE), language="Portuguese")
                 return " ".join(
@@ -396,19 +416,20 @@ class ChatbotBackend:
         self,
         messages: List[Dict[str, Any]],
         thinking: bool = False,
-        temperature: float = 0.85,
+        temperature: float = 0.6,
         max_tokens: Optional[int] = None,
     ) -> AsyncIterator[Tuple[str, str]]:
-        """Emite pares `('thinking'|'content', delta)` diretamente do servidor Kaggle Gemma 4 Heretic."""
+        """Emite pares `('thinking'|'content', delta)` do llama-server com sampling calibrado HauhauCS."""
         if httpx is None:
-            raise RuntimeError("httpx é necessário para streaming do servidor LLM no Kaggle.")
+            raise RuntimeError("httpx é necessário para streaming do servidor LLM.")
         payload: Dict[str, Any] = {
             "model": self.llm_model,
             "messages": messages,
-            "temperature": temperature if not thinking else 0.78,
-            "top_p": 0.95,
+            "temperature": temperature,
+            "top_p": 0.9,
             "top_k": 64,
-            "repeat_penalty": 1.0,
+            "min_p": 0.05,
+            "repeat_penalty": 1.1,
             "cache_prompt": True,
             "stream": True,
             "chat_template_kwargs": {"enable_thinking": bool(thinking)},
@@ -565,6 +586,24 @@ class ChatbotLiveSession:
         self._turn_seq = 0
         self._active_turn_id = 0
         self._barge_sent_for_turn = False
+        self._last_activity_at = asyncio.get_event_loop().time() if False else 0.0
+
+    def _touch_activity(self) -> None:
+        import time as _t
+
+        self._last_activity_at = _t.monotonic()
+
+    @property
+    def idle_seconds(self) -> float:
+        import time as _t
+
+        if self._last_activity_at <= 0.0:
+            return 0.0
+        return max(0.0, _t.monotonic() - self._last_activity_at)
+
+    @property
+    def has_active_turn(self) -> bool:
+        return self._active_turn is not None and not self._active_turn.done()
 
     def _cancel_active_turn(self) -> None:
         if self._active_turn is not None and not self._active_turn.done():
@@ -596,6 +635,7 @@ class ChatbotLiveSession:
             return
 
         if msg_type == "start_live":
+            self._touch_activity()
             self.live = True
             self.voice = "male" if msg.get("voice") == "male" else "fem"
             self.thinking = bool(msg.get("thinking", False))
@@ -694,6 +734,8 @@ class ChatbotLiveSession:
                 except ValueError:
                     return
                 utterance = self.vad.feed(pcm)
+                if self.vad.is_strong_speech or utterance:
+                    self._touch_activity()
                 if (
                     self._active_turn is not None
                     and not self._active_turn.done()
@@ -714,6 +756,7 @@ class ChatbotLiveSession:
             return
 
         if msg_type == "user_transcript":
+            self._touch_activity()
             text = str(msg.get("text", "")).strip()[:MAX_MSG_CHARS]
             inline_img = msg.get("image_b64")
             inline_mime = str(msg.get("image_mime", "image/jpeg"))
@@ -799,9 +842,15 @@ class ChatbotLiveSession:
                 thinking_acc = ""
                 raw_reply = ""
                 emitted_len = 0
-                use_thinking = bool(self.thinking or img_b64)
+                # No modo ao vivo, respeita `self.thinking` (não força cadeia lenta em cada frame de câmera!)
+                use_thinking = bool(self.thinking)
+                live_max_tokens = 1536 if use_thinking else 420
 
-                async for kind, token in self.backend.stream_llm_events(request_messages, thinking=use_thinking):
+                async for kind, token in self.backend.stream_llm_events(
+                    request_messages,
+                    thinking=use_thinking,
+                    max_tokens=live_max_tokens,
+                ):
                     if not self.live:
                         break
                     if kind == "thinking":
@@ -866,19 +915,27 @@ def create_app(
     @app.get("/health")
     async def health() -> JSONResponse:
         provider = os.environ.get("CHATBOT_PROVIDER", "kaggle-2x-t4").strip() or "kaggle-2x-t4"
+        brain_repo = os.environ.get(
+            "CHATBOT_BRAIN_REPO",
+            "https://huggingface.co/HauhauCS/Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+        )
         return JSONResponse({
             "status": "ok",
             "app": "Chatbot",
             "provider": provider,
+            "role": os.environ.get("CHATBOT_SERVICE_ROLE", "chat-main"),
             "gpu": "NVIDIA L40S (48 GB VRAM)" if "modal" in provider else "2x NVIDIA T4 (32 GB VRAM)",
             "kaggle_llm_url": normalize_kaggle_base_url(srv.vllm_url),
             "brain": srv.llm_model,
             "ear": srv.asr_model,
             "mouth": srv.tts_model,
+            "vad": "crash-sv/scribe-silero-vad",
             "repos": {
-                "brain": "https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-v2-GGUF",
-                "ear": srv.asr_model if "modal" in provider else "separado-da-modal",
-                "mouth": srv.tts_model,
+                "brain": brain_repo,
+                "live_brain": "https://huggingface.co/HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced",
+                "vad": "https://huggingface.co/crash-sv/scribe-silero-vad",
+                "ear": "https://huggingface.co/alefiury/parakeet-tdt-0.6b-v3-ptBR-TAGARELA-onnx",
+                "mouth": "https://huggingface.co/ResembleAI/Chatterbox-Multilingual-pt-br",
                 "ocr_specialist": "https://huggingface.co/datalab-to/chandra-ocr-2",
             },
             "thinking_supported": True,
@@ -1001,6 +1058,27 @@ def create_app(
         pending_img: Optional[str] = None
         turn_seq = 0
         active_task: Optional[asyncio.Task[None]] = None
+        import time as _t
+        last_activity = _t.monotonic()
+
+        async def _pwa_idle_watchdog() -> None:
+            while True:
+                await asyncio.sleep(5.0)
+                if LIVE_IDLE_SLEEP_SECONDS <= 0:
+                    continue
+                busy = active_task is not None and not active_task.done()
+                if not busy and (_t.monotonic() - last_activity) >= LIVE_IDLE_SLEEP_SECONDS:
+                    with suppress(Exception):
+                        await _send({
+                            "type": "live_stopped",
+                            "reason": "idle_sleep",
+                            "message": f"Voz pausada após {int(LIVE_IDLE_SLEEP_SECONDS)}s de silêncio ($0,00 GPU).",
+                        })
+                    with suppress(Exception):
+                        await ws.close(code=1000, reason="idle_sleep")
+                    return
+
+        pwa_watchdog = asyncio.create_task(_pwa_idle_watchdog())
 
         async def _send(payload: Dict[str, Any]) -> None:
             await ws.send_text(json.dumps(payload, ensure_ascii=False))
@@ -1092,6 +1170,7 @@ def create_app(
                     await _send({"type": "live_stopped"})
                     break
                 elif mt == "audio_utterance":
+                    last_activity = _t.monotonic()
                     if "voice" in msg:
                         voice = "male" if msg.get("voice") == "male" else "fem"
                     if "mode" in msg:
@@ -1113,6 +1192,7 @@ def create_app(
         except WebSocketDisconnect:
             pass
         finally:
+            pwa_watchdog.cancel()
             if active_task and not active_task.done():
                 active_task.cancel()
             with suppress(Exception):
@@ -1126,6 +1206,27 @@ def create_app(
             await ws.send_text(json.dumps(payload, ensure_ascii=False))
 
         session = ChatbotLiveSession(_send, srv, concurrent_turns=True)
+        session._touch_activity()
+
+        async def _idle_watchdog() -> None:
+            while True:
+                await asyncio.sleep(5.0)
+                if LIVE_IDLE_SLEEP_SECONDS <= 0:
+                    continue
+                if session.live and not session.has_active_turn and session.idle_seconds >= LIVE_IDLE_SLEEP_SECONDS:
+                    session.live = False
+                    session._cancel_active_turn()
+                    with suppress(Exception):
+                        await _send({
+                            "type": "live_stopped",
+                            "reason": "idle_sleep",
+                            "message": f"Modo ao vivo pausado após {int(LIVE_IDLE_SLEEP_SECONDS)}s de silêncio para zerar custo de GPU ($0,00).",
+                        })
+                    with suppress(Exception):
+                        await ws.close(code=1000, reason="idle_sleep")
+                    return
+
+        watchdog_task = asyncio.create_task(_idle_watchdog())
         try:
             while True:
                 raw = await ws.receive_text()
@@ -1136,6 +1237,7 @@ def create_app(
             with suppress(Exception):
                 await _send({"type": "error", "code": "server_error", "message": str(exc)})
         finally:
+            watchdog_task.cancel()
             session.live = False
             session._cancel_active_turn()
             with suppress(Exception):
