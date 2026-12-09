@@ -105,17 +105,11 @@ class _GrokComposerState extends State<GrokComposer> {
     return '$m:${s.toString().padLeft(2, '0')}';
   }
 
-  /// Apple HIG Modal Sheet simétrico de 3 ações (Câmera, Galeria, Arquivos) — zero PopupMenu torto.
+  /// Apple TV / iOS Modal Sheet com física real `springster` + arraste elástico (zero PopupMenu torto).
   void _showAttachmentSheet() {
     HapticFeedback.selectionClick();
-    showModalBottomSheet<void>(
+    showAppleSpringSheet<void>(
       context: context,
-      backgroundColor: ChatbotColors.surfaceElevated,
-      barrierColor: Colors.black.withAlpha(150),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-        side: BorderSide(color: ChatbotColors.hairline, width: 0.5),
-      ),
       builder: (BuildContext ctx) => SafeArea(
         top: false,
         child: Padding(

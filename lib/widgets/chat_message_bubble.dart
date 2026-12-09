@@ -36,7 +36,14 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
 
   @override
   Widget build(BuildContext context) {
-    return widget.message.isUser ? _buildUserBubble() : _buildAssistantBlock();
+    return RepaintBoundary(
+      child: AppleSpringEntrance(
+        offsetY: 12.0,
+        beginScale: 0.975,
+        spring: ChatbotMotion.appleTvTransition,
+        child: widget.message.isUser ? _buildUserBubble() : _buildAssistantBlock(),
+      ),
+    );
   }
 
   Widget _buildUserBubble() {

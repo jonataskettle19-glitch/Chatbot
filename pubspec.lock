@@ -557,6 +557,14 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.10.1"
+  springster:
+    dependency: "direct main"
+    description:
+      name: springster
+      sha256: "32b374f6d3c8827e862c0e8622254e7bd2817eefc1b009add98121e6c8f8dad9"
+      url: "https://pub.dev"
+    source: hosted
+    version: "0.4.0+1"
   stack_trace:
     dependency: transitive
     description:

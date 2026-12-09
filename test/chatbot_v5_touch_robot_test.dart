@@ -12,6 +12,7 @@ import 'package:chatbot/audio/hifi_pcm_player.dart';
 import 'package:chatbot/models/chat_models.dart';
 import 'package:chatbot/screens/chatbot_home_screen.dart';
 import 'package:chatbot/services/chatbot_api.dart';
+import 'package:chatbot/theme/chatbot_motion.dart';
 import 'package:chatbot/theme/chatbot_tokens.dart';
 
 class _FakePcmSink implements PcmSink {
@@ -177,6 +178,61 @@ void main() {
       expect(find.text('Câmera'), findsOneWidget);
       expect(find.text('Galeria'), findsOneWidget);
       expect(find.text('Arquivos'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Molas Apple TV (springster): Buscar morph + interrupção + projeção WWDC18',
+        (WidgetTester tester) async {
+      // Verifica fórmulas WWDC18 e constantes SwiftUI reais
+      expect(ChatbotMotion.appleDefault.durationSeconds, 0.55);
+      expect(ChatbotMotion.appleInteractive.durationSeconds, 0.15);
+      expect(ChatbotMotion.projectVelocity(1000.0), greaterThan(400.0));
+      expect(ChatbotMotion.rubberBand(-100.0, 44.0).abs(), lessThan(44.0));
+
+      final List<ChatConversation> history = <ChatConversation>[
+        ChatConversation(
+          id: 'c-1',
+          title: 'Física quântica sem filtros',
+          messages: <ChatMessage>[ChatMessage(id: 'm1', isUser: true, text: 'Explique qubits')],
+        ),
+        ChatConversation(
+          id: 'c-2',
+          title: 'Treino de corrida 10km',
+          messages: <ChatMessage>[ChatMessage(id: 'm2', isUser: true, text: 'Planilha')],
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: ChatbotHomeScreen(
+            initialSettings: ChatbotSettings.defaults,
+            initialHistory: history,
+            autoCheckCloud: false,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Abre transição Buscar estilo Apple TV
+      await tester.tap(find.byTooltip('Buscar conversas'));
+      await tester.pump(const Duration(milliseconds: 90)); // no meio da mola!
+      await tester.pumpAndSettle();
+
+      expect(find.text('AÇÕES RÁPIDAS'), findsOneWidget);
+      expect(find.text('Física quântica sem filtros'), findsOneWidget);
+      expect(find.text('Treino de corrida 10km'), findsOneWidget);
+
+      // Filtra em tempo real
+      await tester.enterText(find.byKey(const ValueKey<String>('apple-tv-search-field')), 'quântica');
+      await tester.pump();
+      expect(find.text('Física quântica sem filtros'), findsOneWidget);
+      expect(find.text('Treino de corrida 10km'), findsNothing);
+
+      // Cancela e volta suavemente com mola
+      await tester.tap(find.text('Cancelar'));
+      await tester.pumpAndSettle();
+      expect(find.text('AÇÕES RÁPIDAS'), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });

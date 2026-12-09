@@ -1,7 +1,7 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
+import 'package:springster/springster.dart';
 
 import '../theme/chatbot_motion.dart';
 import '../theme/chatbot_tokens.dart';
@@ -9,12 +9,11 @@ import '../theme/chatbot_tokens.dart';
 /// Níveis de feedback tátil (Apple HIG • Playing Haptics).
 enum HigHaptic { none, selection, light, medium }
 
-/// Controle tátil estritamente compatível com a Apple HIG:
-/// - área mínima de toque de 44×44 pt mesmo quando o elemento visual é mais compacto;
-/// - resposta física imediata no `onPointerDown` (sem atraso de arena), retargeting contínuo
-///   preservando a velocidade atual da mola caso o usuário solte ou interrompa no meio;
-/// - cancelamento natural quando o dedo arrasta além de `kTouchSlop` (rolagem ou desistência);
-/// - feedback sutil de opacidade combinado à escala;
+/// Controle tátil alimentado pelas molas físicas reais do pacote `springster` (Apple TV / SwiftUI):
+/// - área mínima de toque de 44×44 pt (Apple HIG);
+/// - resposta imediata no `onPointerDown` com `ChatbotMotion.appleInteractive` (0.15s);
+/// - retorno elástico com `ChatbotMotion.appleSnappy` preservando 100% da velocidade em interrupções;
+/// - cancelamento natural quando o dedo arrasta além de `kTouchSlop`;
 /// - respeita "Reduzir movimento" (`MediaQuery.disableAnimations`).
 class SpringPressable extends StatefulWidget {
   const SpringPressable({
@@ -47,7 +46,11 @@ class SpringPressable extends StatefulWidget {
 }
 
 class _SpringPressableState extends State<SpringPressable> with SingleTickerProviderStateMixin {
-  late final AnimationController _scale = AnimationController.unbounded(vsync: this, value: 1.0);
+  late final SpringSimulationController _scale = SpringSimulationController.unbounded(
+    spring: ChatbotMotion.appleSnappy,
+    vsync: this,
+    initialValue: 1.0,
+  );
   Offset? _downPosition;
   bool _reduceMotion = false;
   bool _isPressed = false;
@@ -66,13 +69,12 @@ class _SpringPressableState extends State<SpringPressable> with SingleTickerProv
       setState(() => _isPressed = pressing);
     }
     if (_reduceMotion) {
+      _scale.stop(canceled: true);
       _scale.value = 1.0;
       return;
     }
-    final SpringDescription desc = pressing ? ChatbotMotion.settle : ChatbotMotion.press;
-    _scale.animateWith(
-      SpringSimulation(desc, _scale.value, target, _scale.velocity),
-    );
+    _scale.spring = pressing ? ChatbotMotion.appleInteractive : ChatbotMotion.appleSnappy;
+    _scale.animateTo(target);
   }
 
   void _release() {
@@ -109,9 +111,9 @@ class _SpringPressableState extends State<SpringPressable> with SingleTickerProv
 
     final Widget visual = AnimatedOpacity(
       opacity: targetOpacity,
-      duration: _reduceMotion ? Duration.zero : const Duration(milliseconds: 90),
-      child: AnimatedBuilder(
-        animation: _scale,
+      duration: _reduceMotion ? Duration.zero : const Duration(milliseconds: 85),
+      child: ListenableBuilder(
+        listenable: _scale,
         builder: (BuildContext context, Widget? child) =>
             Transform.scale(scale: _scale.value, child: child),
         child: widget.child,
