@@ -1,0 +1,92 @@
+name: CI Robô de Toque + Build APK (Nuvem GitHub)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  python-backend-robot:
+    name: Robô Backend Python (NanoGPT + Render Proxy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          pip install -r requirements.render.txt pytest httpx websockets
+          python -m py_compile backend/instant_pool.py backend/render_proxy.py backend/supabase_store.py
+          python -m pytest -v tests/
+
+  pwa-playwright-touch-robot:
+    name: Robô de Toque Web PWA (Chromium Real)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          pip install -r requirements.render.txt playwright
+          playwright install --with-deps chromium
+          python tests/pwa_touch_robot.py
+
+  flutter-touch-robot:
+    name: Robô de Toque Flutter (Apple HIG + Molas springster)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze --no-fatal-infos
+      - run: flutter test --reporter expanded
+
+  build-and-release-apk:
+    name: Build APK Release Limpo (Nuvem) + Release Automática
+    needs: [python-backend-robot, pwa-playwright-touch-robot, flutter-touch-robot]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter build apk --release
+      - name: Extrair versão do pubspec.yaml
+        id: ver
+        run: |
+          VER=$(grep -E '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f1)
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          cp build/app/outputs/flutter-apk/app-release.apk "Chatbot-v${VER}-cloud.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chatbot-v${{ steps.ver.outputs.version }}-apk
+          path: Chatbot-v${{ steps.ver.outputs.version }}-cloud.apk
+      - name: Publicar na Release v${{ steps.ver.outputs.version }} (em push na main)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.ver.outputs.version }}"
+          APK="Chatbot-v${{ steps.ver.outputs.version }}-cloud.apk"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" \
+              --title "Chatbot $TAG (Build Nuvem GitHub)" \
+              --notes "Build automático na nuvem do GitHub Actions após 100% dos robôs de toque passarem."
+          fi
