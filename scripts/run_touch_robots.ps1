@@ -5,7 +5,7 @@ function Assert-Ok($name) {
   }
 }
 
-python -m py_compile kaggle_heretic_server.py backend\render_proxy.py backend\supabase_store.py backend\voice_loop_helpers.py backend\chatbot_server.py backend\kaggle_controller.py backend\tts_sidecar_server.py
+python -m py_compile backend\instant_pool.py backend\render_proxy.py backend\supabase_store.py
 Assert-Ok "py_compile"
 python -m pytest -v tests\
 Assert-Ok "pytest"

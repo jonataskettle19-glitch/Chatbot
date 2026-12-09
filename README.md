@@ -1,21 +1,11 @@
-# Chatbot — Gemma 4 31B Heretic v2 no Kaggle (GPU T4 x2 • R$ 0,00)
+# Chatbot v5.0 — Sem Censura · 100% Nuvem · Apple HIG
 
-Aplicativo Android OLED estilo Grok conectado diretamente às suas **2x GPUs NVIDIA T4 gratuitas do Kaggle (32 GB VRAM combinada, 30h/semana a R$ 0,00)** — sem cobrança por segundo da Modal e sem cold reload entre mensagens.
+Aplicativo Android + PWA OLED puro estilo Gemini / Grok focado exclusivamente em conversa natural sem censura, visão multimodal, transcrição 100% em nuvem e voz expressiva adaptativa.
 
-## Como ligar em 1 minuto no Kaggle
+## Arquitetura v5.0 (100% Nuvem, zero processamento local no celular)
 
-1. Abra um Notebook no Kaggle -> **Settings**:
-   - **Accelerator:** `GPU T4 x2`
-   - **Internet:** `ON`
-2. Cole e execute na primeira célula:
-   ```python
-   import os, urllib.request
-   os.environ['KAGGLE_IDLE_MINUTES'] = '10'
-   urllib.request.urlretrieve(
-       'https://raw.githubusercontent.com/jonataskettle19-glitch/Chatbot/main/kaggle_heretic_server.py',
-       'kaggle_heretic_server.py'
-   )
-   !python kaggle_heretic_server.py
-   ```
-3. Copie a URL `https://xxxx.trycloudflare.com` e o `GPU_CONTROL_TOKEN` impressos no console e cole em **Colar URL Kaggle** no topo do aplicativo.
-4. Use o botão **Ligar GPU / Desligar GPU** no próprio topo do chat para acompanhar o tempo da sessão e encerrar o kernel remotamente assim que terminar (ou conte com o desligamento automático após 10 min ocioso).
+- **Chat Principal (Texto + Visão):** `Gemma-4-31B-Gembrain-uncensored-heretic` via NanoGPT (pay-per-token, zero custo ocioso).
+- **Modo Ao Vivo (Voz + Câmera em tempo real):** `gemma-4-26b-a4b-it-chimeraxheretic` via WebSocket `/ws/live` com barge-in em 0 ms.
+- **Voz Expressiva Adaptativa (TTS):** `gpt-4o-mini-tts` (24 kHz PCM16 nativo, vozes **Clara** e **Lucas** com adaptação emocional ao contexto).
+- **Microfone 100% Nuvem (STT):** `Whisper-Large-V3` sob controle total do usuário (grava até tocar em ✓).
+- **System Prompt Personalizável:** configurável diretamente no menu lateral (`Meu System Prompt`), substituindo 100% do prompt padrão sem injeções ocultas.

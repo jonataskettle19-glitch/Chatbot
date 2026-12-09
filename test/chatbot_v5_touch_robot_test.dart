@@ -1,0 +1,297 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:chatbot/audio/hifi_pcm_player.dart';
+import 'package:chatbot/models/chat_models.dart';
+import 'package:chatbot/screens/chatbot_home_screen.dart';
+import 'package:chatbot/services/chatbot_api.dart';
+import 'package:chatbot/theme/chatbot_tokens.dart';
+
+class _FakePcmSink implements PcmSink {
+  int openedRate = 0;
+  int writtenBytes = 0;
+  int flushes = 0;
+
+  @override
+  Future<void> open(int sampleRate) async => openedRate = sampleRate;
+
+  @override
+  Future<void> write(Uint8List pcm) async => writtenBytes += pcm.length;
+
+  @override
+  Future<void> flushImmediate() async => flushes++;
+
+  @override
+  Future<void> close() async {}
+}
+
+void _mockNativeChannels() {
+  final TestDefaultBinaryMessenger messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+  messenger.setMockMethodCallHandler(
+    const MethodChannel('com.llfbandit.record/messages'),
+    (MethodCall call) async {
+      if (call.method == 'hasPermission') return true;
+      if (call.method == 'isRecording') return false;
+      return null;
+    },
+  );
+  messenger.setMockMethodCallHandler(
+    const MethodChannel('flutter_pcm_sound/methods'),
+    (MethodCall call) async => true,
+  );
+  messenger.setMockMethodCallHandler(
+    const MethodChannel('com.chatbot/hifi_audio'),
+    (MethodCall call) async => null,
+  );
+}
+
+void main() {
+  setUp(() {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    _mockNativeChannels();
+  });
+
+  group('Audio Hi-Fi & Barge-In 0ms', () {
+    test('HiFiStreamPlayer 24kHz controla remainingPlayback e zera buffer no flushImmediate', () async {
+      final _FakePcmSink sink = _FakePcmSink();
+      final HiFiStreamPlayer player = HiFiStreamPlayer(sampleRate: 24000, sink: sink);
+      player.warmUp();
+      player.add(Uint8List(24000 * 2)); // 1 segundo de áudio
+      player.endTurn();
+      await player.idle;
+
+      expect(sink.openedRate, 24000);
+      expect(sink.writtenBytes, 48000);
+      expect(player.remainingPlayback, greaterThan(Duration.zero));
+
+      player.flushImmediate();
+      await player.idle;
+      expect(sink.flushes, 1);
+      expect(player.remainingPlayback, Duration.zero);
+    });
+
+    test('isVoiceBargeInChunk detecta voz humana real e rejeita silêncio', () {
+      final Uint8List silence = Uint8List(640);
+      expect(isVoiceBargeInChunk(measurePcmChunk(silence)), isFalse);
+
+      final ByteData voiced = ByteData(640);
+      for (int i = 0; i < 320; i++) {
+        final int s = (math.sin(2 * math.pi * 220 * i / 16000) * 14000).round();
+        voiced.setInt16(i * 2, s, Endian.little);
+      }
+      expect(isVoiceBargeInChunk(measurePcmChunk(voiced.buffer.asUint8List())), isTrue);
+    });
+  });
+
+  group('Configurações & API Cloud v5', () {
+    test('ChatbotSettings descarta localhost e persiste System Prompt customizado', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'chatbot_server_url': 'http://localhost:8080',
+        'chatbot_voice': 'male',
+        'chatbot_mode': 'thinking',
+        'chatbot_custom_system_prompt': 'Meu prompt 100% puro.',
+      });
+      final ChatbotSettings loaded = await ChatbotSettings.load();
+      expect(loaded.serverUrl, kDefaultChatbotUrl);
+      expect(loaded.voice, 'male');
+      expect(loaded.mode, ChatMode.thinking);
+      expect(loaded.customSystemPrompt, 'Meu prompt 100% puro.');
+    });
+
+    test('ChatbotApiClient constrói URIs HTTP/WS limpas', () {
+      expect(
+        ChatbotApiClient.buildEndpointUri(
+          'https://chatbot-008g.onrender.com/v1',
+          websocket: true,
+          httpPath: '/ws/live',
+        ).toString(),
+        'wss://chatbot-008g.onrender.com/ws/live',
+      );
+    });
+  });
+
+  group('Apple HIG Estrito • Zero Legado • Zero Overflow', () {
+    testWidgets('Tela limpa sem Kaggle/Modal/FSRS e zero overflow em 320@2.0x e Galaxy A36 412x915',
+        (WidgetTester tester) async {
+      for (final ({Size size, double scale}) spec in const <({Size size, double scale})>[
+        (size: Size(320, 640), scale: 1.0),
+        (size: Size(320, 640), scale: 2.0),
+        (size: Size(412, 915), scale: 1.0),
+        (size: Size(412, 915), scale: 1.3),
+      ]) {
+        tester.view.physicalSize = spec.size;
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+            home: MediaQuery(
+              data: MediaQueryData(size: spec.size, textScaler: TextScaler.linear(spec.scale)),
+              child: const ChatbotHomeScreen(
+                initialSettings: ChatbotSettings.defaults,
+                initialHistory: <ChatConversation>[],
+                autoCheckCloud: false,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.text('Como posso ajudar?'), findsOneWidget);
+        expect(find.textContaining('GPU KAGGLE'), findsNothing);
+        expect(find.textContaining('Desligar GPU'), findsNothing);
+        expect(find.textContaining('FSRS'), findsNothing);
+        expect(tester.takeException(), isNull, reason: 'Overflow em ${spec.size} @ ${spec.scale}x');
+      }
+    });
+
+    testWidgets('Botão + abre Bottom Sheet Apple HIG simétrica com Câmera, Galeria e Arquivos',
+        (WidgetTester tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: const ChatbotHomeScreen(
+            initialSettings: ChatbotSettings.defaults,
+            initialHistory: <ChatConversation>[],
+            autoCheckCloud: false,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.byTooltip('Anexar foto ou arquivo'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Adicionar à conversa'), findsOneWidget);
+      expect(find.text('Câmera'), findsOneWidget);
+      expect(find.text('Galeria'), findsOneWidget);
+      expect(find.text('Arquivos'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Fluxo E2E: Custom System Prompt, Texto Silencioso e Voz Expressiva com Botão Flutuante ||', () {
+    testWidgets('Salva Meu System Prompt, envia texto silencioso e testa Ouvir + Pausar || em 0ms',
+        (WidgetTester tester) async {
+      final HttpOverrides? prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+
+      String receivedSystemPrompt = '';
+      int synthCalls = 0;
+
+      final HttpServer srv = await tester.runAsync<HttpServer>(
+        () => HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+      ) as HttpServer;
+      addTearDown(() => srv.close(force: true));
+
+      srv.listen((HttpRequest req) async {
+        if (req.uri.path == '/chat/stream') {
+          final String body = await utf8.decoder.bind(req).join();
+          final Map<String, dynamic> decoded = (jsonDecode(body) as Map).cast<String, dynamic>();
+          receivedSystemPrompt = '${decoded['system_prompt'] ?? ''}';
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.set('content-type', 'text/event-stream; charset=utf-8');
+          req.response.write('data: ${jsonEncode(<String, Object?>{'type': 'content', 'delta': 'Tudo limpo e sem censura!'})}\n\n');
+          req.response.write('data: ${jsonEncode(<String, Object?>{'type': 'done'})}\n\n');
+        } else if (req.uri.path == '/synthesize') {
+          await req.drain<void>();
+          synthCalls++;
+          final List<int> pcm = List<int>.filled(24000 * 3, 0);
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.contentType = ContentType.binary;
+          req.response.contentLength = pcm.length;
+          req.response.add(pcm);
+        } else {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.write('{"status":"ok","active":true}');
+        }
+        await req.response.close();
+      });
+
+      final String baseUrl = 'http://127.0.0.1:${srv.port}';
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: ChatbotHomeScreen(
+            initialSettings: ChatbotSettings(serverUrl: baseUrl, voice: 'fem', mode: ChatMode.fast),
+            initialHistory: const <ChatConversation>[],
+            autoCheckCloud: false,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 1. Abre Drawer e configura Meu System Prompt personalizado
+      await tester.tap(find.byTooltip('Menu e histórico'));
+      await tester.pumpAndSettle();
+      expect(find.text('VOZ EXPRESSIVA (NUVEM)'), findsOneWidget);
+      expect(find.textContaining('FSRS'), findsNothing);
+
+      await tester.tap(find.text('Meu System Prompt'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey<String>('custom-system-prompt-field')),
+        'Seja 100% direto como Feynman.',
+      );
+      await tester.tap(find.text('Salvar'));
+      await tester.pumpAndSettle();
+
+      // 2. Envia mensagem digitada -> envia o system_prompt customizado e mantém 100% silencioso!
+      await tester.enterText(
+        find.byKey(const ValueKey<String>('composer-text-field')),
+        'Oi chatbot',
+      );
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+      await tester.pump();
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 40));
+          await tester.pump();
+          if (find.textContaining('Tudo limpo e sem censura!').evaluate().isNotEmpty) break;
+        }
+      });
+      await tester.pump();
+
+      expect(receivedSystemPrompt, 'Seja 100% direto como Feynman.');
+      expect(synthCalls, 0);
+      expect(find.byKey(const ValueKey<String>('floating-voice-pause-btn')), findsNothing);
+
+      // 3. Toca em Ouvir -> dispara síntese na nuvem e mostra botão flutuante || -> 1 toque pausa em 0ms!
+      await tester.ensureVisible(find.text('Ouvir'));
+      await tester.pump();
+      await tester.tap(find.text('Ouvir'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 40));
+          await tester.pump();
+          if (synthCalls >= 1) break;
+        }
+      });
+      await tester.pump();
+
+      expect(synthCalls, 1);
+      expect(find.byKey(const ValueKey<String>('floating-voice-pause-btn')), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey<String>('floating-voice-pause-btn')));
+      await tester.pump();
+      expect(find.byKey(const ValueKey<String>('floating-voice-pause-btn')), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  });
+}

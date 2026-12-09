@@ -1,16 +1,11 @@
-"""Provedor Instant Pool (< 1s TTFT · $0,00 ocioso) + Edge-TTS Neural PT-BR em CPU.
+"""Motor de inferência, voz expressiva e transcrição 100% na nuvem para o Chatbot.
 
-Substitui o cold start de ~36s de GPUs dedicadas (Modal/Kaggle) por redes de
-GPUs ociosas / pools quentes compartilhados compatíveis com OpenAI (`/chat/completions`):
-  1. Chutes.ai (Bittensor Subnet 64 — Gemma 4 31B Heretic sem censura, direto na raiz)
-  2. NVIDIA NIM Grátis ($0,00 · 40 RPM sem cartão · google/gemma-4-31b)
-  3. Google AI Studio Grátis ($0,00 · 256K ctx · gemma-4-31b-it)
-  4. OpenRouter Grátis ($0,00 · 262K ctx · google/gemma-4-31b-it:free)
-  5. NanoGPT Heretic (Gemma 4 31B Heretic TEE sem censura)
-  6. Custom OpenAI-compatible (qualquer URL /v1 + chave + modelo)
-
-E sintetiza voz brasileira natural (24 kHz PCM16) 100% em CPU via Edge-TTS + miniaudio
-($0,00 GPU, zero ffmpeg, zero despertar de GPU Modal).
+Arquitetura limpa e exclusiva de Chatbot (zero legado Kaggle/Modal/FSRS):
+- Chat principal: `Gemma-4-31B-Gembrain-uncensored-heretic` (sem censura + Visão)
+- Modo Ao Vivo: `gemma-4-26b-a4b-it-chimeraxheretic` (MoE rápido sem censura + Visão)
+- Voz expressiva na nuvem: `gpt-4o-mini-tts` (24 kHz PCM16 nativo, adapta tom à conversa)
+- Ouvido 100% na nuvem: `Whisper-Large-V3` (`/audio/transcriptions`)
+- Suporte integral a `system_prompt` personalizado do usuário (sobrescreve 100% o padrão).
 """
 
 from __future__ import annotations
@@ -29,98 +24,43 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 
-from fsrs7_engine import build_stanford_tutor_prompt
-from vision_preprocess import extract_visual_highlights, strip_partial_boxes_tag
-
 INSTANT_POOL_PRESETS: Dict[str, Dict[str, Any]] = {
-    "chutes": {
-        "id": "chutes",
-        "label": "Chutes.ai · Sem Censura TEE (1M + Visão)",
-        "short_label": "Chutes Sem Censura",
-        "api_base": "https://llm.chutes.ai/v1",
-        "model": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE",
-        "env_key": "CHUTES_API_KEY",
-        "free": False,
-        "uncensored": True,
-        "signup_url": "https://chutes.ai",
-        "cost_hint": "US$ 0,25/1M in (cache $0,025) · 1M ctx + Visão · $0 parado",
-    },
-    "chutes_gemma4": {
-        "id": "chutes_gemma4",
-        "label": "Chutes.ai · Gemma 4 31B Turbo TEE",
-        "short_label": "Chutes Gemma 4",
-        "api_base": "https://llm.chutes.ai/v1",
-        "model": "google/gemma-4-31B-turbo-TEE",
-        "env_key": "CHUTES_API_KEY",
-        "free": False,
-        "uncensored": False,
-        "signup_url": "https://chutes.ai",
-        "cost_hint": "US$ 0,12/1M in · US$ 0,37/1M out · Visão · $0 parado",
-    },
-    "nvidia": {
-        "id": "nvidia",
-        "label": "NVIDIA NIM Grátis ($0 · 40 RPM)",
-        "short_label": "NVIDIA Grátis",
-        "api_base": "https://integrate.api.nvidia.com/v1",
-        "model": "google/gemma-4-31b",
-        "env_key": "NVIDIA_API_KEY",
-        "free": True,
-        "uncensored": False,
-        "signup_url": "https://build.nvidia.com",
-        "cost_hint": "$0,00 · 40 req/min · sem cartão de crédito",
-    },
-    "gemini": {
-        "id": "gemini",
-        "label": "Google AI Studio Grátis ($0)",
-        "short_label": "Google Grátis",
-        "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "model": "gemma-4-31b-it",
-        "env_key": "GEMINI_API_KEY",
-        "free": True,
-        "uncensored": False,
-        "signup_url": "https://aistudio.google.com/apikey",
-        "cost_hint": "$0,00 · 256K contexto · sem cartão de crédito",
-    },
-    "openrouter": {
-        "id": "openrouter",
-        "label": "OpenRouter Grátis ($0 · 262K)",
-        "short_label": "OpenRouter Grátis",
-        "api_base": "https://openrouter.ai/api/v1",
-        "model": "google/gemma-4-31b-it:free",
-        "env_key": "OPENROUTER_API_KEY",
-        "free": True,
-        "uncensored": False,
-        "signup_url": "https://openrouter.ai/keys",
-        "cost_hint": "$0,00 · pool gratuito OpenRouter",
-    },
     "nanogpt": {
         "id": "nanogpt",
-        "label": "NanoGPT · Gemma 4 31B Heretic (<1s · $0 parado)",
+        "label": "NanoGPT · Gemma 4 Heretic",
         "short_label": "Gemma 4 Heretic",
         "api_base": "https://nano-gpt.com/api/v1",
         "model": "Gemma-4-31B-Gembrain-uncensored-heretic",
         "live_model": "gemma-4-26b-a4b-it-chimeraxheretic",
         "env_key": "NANOGPT_API_KEY",
-        "free": False,
         "uncensored": True,
         "signup_url": "https://nano-gpt.com",
-        "cost_hint": "US$ 0,306/1M (Live US$ 0,12/1M) · Visão + Heretic · $0 parado",
+    },
+    "chutes": {
+        "id": "chutes",
+        "label": "Chutes.ai · Sem Censura TEE",
+        "short_label": "Chutes TEE",
+        "api_base": "https://llm.chutes.ai/v1",
+        "model": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE",
+        "live_model": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE",
+        "env_key": "CHUTES_API_KEY",
+        "uncensored": True,
+        "signup_url": "https://chutes.ai",
     },
     "custom": {
         "id": "custom",
-        "label": "Pool OpenAI Customizado",
+        "label": "Endpoint OpenAI Customizado",
         "short_label": "Custom /v1",
         "api_base": "",
         "model": "",
+        "live_model": "",
         "env_key": "LLM_API_KEY",
-        "free": False,
-        "uncensored": False,
+        "uncensored": True,
         "signup_url": "",
-        "cost_hint": "Qualquer endpoint /v1 compatível com OpenAI",
     },
 }
 
-_AUTO_DETECT_ORDER: Tuple[str, ...] = ("chutes", "nvidia", "gemini", "openrouter", "nanogpt")
+_AUTO_DETECT_ORDER: Tuple[str, ...] = ("nanogpt", "chutes")
 _MARKDOWN_CLEAN_RE = re.compile(r"[*`#_~]+")
 _THOUGHT_TAG_OPEN = ("<|channel>thought", "<think>")
 _THOUGHT_TAG_CLOSE = ("<channel|>", "</think>")
@@ -160,7 +100,7 @@ class PoolConfig:
     @property
     def label(self) -> str:
         preset = INSTANT_POOL_PRESETS.get(self.provider)
-        return str(preset["label"]) if preset else f"Instant Pool ({self.provider})"
+        return str(preset["label"]) if preset else f"Cloud ({self.provider})"
 
     @property
     def short_label(self) -> str:
@@ -168,8 +108,7 @@ class PoolConfig:
         return str(preset["short_label"]) if preset else self.provider
 
     def public_dict(self) -> Dict[str, Any]:
-        """Retorna metadados públicos sem NUNCA expor a API key."""
-        preset = INSTANT_POOL_PRESETS.get(self.provider, {})
+        """Metadados públicos sem NUNCA expor a chave de API."""
         return {
             "provider": self.provider,
             "label": self.label,
@@ -179,22 +118,18 @@ class PoolConfig:
             "live_api_base": self.effective_live_api_base,
             "live_model": self.effective_live_model,
             "api_key_configured": bool(self.api_key),
-            "free": bool(preset.get("free", False)),
-            "uncensored": bool(preset.get("uncensored", False)),
         }
 
 
 def _normalize_api_base(raw: str) -> str:
     clean = (raw or "").strip().rstrip("/")
-    if not clean:
-        return ""
     if clean.endswith("/chat/completions"):
         clean = clean[: -len("/chat/completions")].rstrip("/")
     return clean
 
 
 class InstantPoolManager:
-    """Resolve configuração de Pool Instantâneo (env vars -> runtime -> per-request)."""
+    """Resolve credenciais do provedor na nuvem (request -> runtime -> env)."""
 
     def __init__(self) -> None:
         self._runtime_provider: str = ""
@@ -212,15 +147,7 @@ class InstantPoolManager:
         model: Optional[str] = None,
     ) -> PoolConfig:
         if provider is not None:
-            p = provider.strip().lower()
-            if p in ("", "modal", "kaggle", "off", "none"):
-                self._runtime_provider = p
-                if p in ("modal", "kaggle", "off", "none"):
-                    self._runtime_base = ""
-                    self._runtime_key = ""
-                    self._runtime_model = ""
-            else:
-                self._runtime_provider = p
+            self._runtime_provider = provider.strip().lower()
         if api_base is not None:
             self._runtime_base = _normalize_api_base(api_base)
         if api_key is not None:
@@ -237,53 +164,38 @@ class InstantPoolManager:
         req_key: Optional[str] = None,
         req_model: Optional[str] = None,
     ) -> PoolConfig:
-        # 1. Se a requisição explicitamente pediu Modal/Kaggle, respeita
         rp = (req_provider or "").strip().lower()
-        if rp in ("modal", "kaggle"):
-            return PoolConfig(provider=rp, api_base="", api_key="", model="")
-
-        # 2. Override per-request (sobrevive a restarts do Render free tier!)
         if (req_key or "").strip():
-            prov = rp if rp in INSTANT_POOL_PRESETS else ("custom" if (req_base or "").strip() else "chutes")
+            prov = rp if rp in INSTANT_POOL_PRESETS else ("custom" if (req_base or "").strip() else "nanogpt")
             preset = INSTANT_POOL_PRESETS.get(prov, {})
-            base = _normalize_api_base(req_base or "") or str(preset.get("api_base") or "")
-            model = (req_model or "").strip() or str(preset.get("model") or "")
             return PoolConfig(
                 provider=prov,
-                api_base=base,
+                api_base=_normalize_api_base(req_base or "") or str(preset.get("api_base") or ""),
                 api_key=(req_key or "").strip(),
-                model=model,
+                model=(req_model or "").strip() or str(preset.get("model") or ""),
                 live_model=str(preset.get("live_model") or ""),
             )
 
-        # 3. Runtime (configurado via POST /gpu/config)
-        if self._runtime_provider in ("modal", "kaggle"):
-            return PoolConfig(provider=self._runtime_provider, api_base="", api_key="", model="")
         if self._runtime_key:
-            prov = self._runtime_provider if self._runtime_provider in INSTANT_POOL_PRESETS else "custom"
+            prov = self._runtime_provider if self._runtime_provider in INSTANT_POOL_PRESETS else "nanogpt"
             preset = INSTANT_POOL_PRESETS.get(prov, {})
-            base = self._runtime_base or str(preset.get("api_base") or "")
-            model = self._runtime_model or str(preset.get("model") or "")
             return PoolConfig(
                 provider=prov,
-                api_base=base,
+                api_base=self._runtime_base or str(preset.get("api_base") or ""),
                 api_key=self._runtime_key,
-                model=model,
+                model=self._runtime_model or str(preset.get("model") or ""),
                 live_model=str(preset.get("live_model") or ""),
             )
 
-        # 4. Variáveis de ambiente explícitas (LLM_PROVIDER + LLM_API_KEY)
         env_prov = os.environ.get("LLM_PROVIDER", "").strip().lower()
-        if env_prov in ("modal", "kaggle"):
-            return PoolConfig(provider=env_prov, api_base="", api_key="", model="")
-
         env_key = os.environ.get("LLM_API_KEY", "").strip()
         env_base = _normalize_api_base(os.environ.get("LLM_API_BASE", ""))
         env_model = os.environ.get("LLM_MODEL", "").strip()
         env_live_base = _normalize_api_base(os.environ.get("LLM_LIVE_API_BASE", ""))
         env_live_model = os.environ.get("LLM_LIVE_MODEL", "").strip()
+
         if env_key:
-            prov = env_prov if env_prov in INSTANT_POOL_PRESETS else ("custom" if env_base else "chutes")
+            prov = env_prov if env_prov in INSTANT_POOL_PRESETS else ("custom" if env_base else "nanogpt")
             preset = INSTANT_POOL_PRESETS.get(prov, {})
             return PoolConfig(
                 provider=prov,
@@ -294,7 +206,6 @@ class InstantPoolManager:
                 live_model=env_live_model or str(preset.get("live_model") or ""),
             )
 
-        # 5. Auto-detecção por chave dedicada no ambiente (CHUTES_API_KEY -> NVIDIA_API_KEY -> ...)
         if env_prov in INSTANT_POOL_PRESETS:
             preset = INSTANT_POOL_PRESETS[env_prov]
             k = os.environ.get(str(preset["env_key"]), "").strip()
@@ -324,26 +235,34 @@ class InstantPoolManager:
         return PoolConfig(provider="", api_base="", api_key="", model="")
 
 
+def build_default_system_prompt(*, voice_mode: bool = False) -> str:
+    """Prompt padrão enxuto e direto, usado apenas quando o usuário não define um customizado."""
+    if voice_mode:
+        return (
+            "Você é um assistente conversacional direto, empático e sem moralismo em português brasileiro. "
+            "Responda como conversa humana falada natural (2 a 3 frases objetivas por turno), "
+            "sem asteriscos, markdown ou listas longas."
+        )
+    return (
+        "Você é um assistente inteligente, honesto, direto e sem sermões ou moralismo em português brasileiro. "
+        "Converse abertamente sobre qualquer tema com clareza, profundidade e naturalidade humana."
+    )
+
+
 def build_openai_messages(body: Dict[str, Any], *, voice_mode: bool = False) -> List[Dict[str, Any]]:
-    """Monta payload OpenAI /chat/completions com prompt Feynman/livre + visão + arquivo."""
-    track = str(body.get("track") or "general").strip().lower()
-    memory_context = str(body.get("memory_context") or "").strip()
-    ocr_text = str(body.get("ocr_text") or "").strip()
-    ocr_engine = str(body.get("ocr_engine") or "").strip()
+    """Monta payload OpenAI /chat/completions com suporte a System Prompt 100% customizado + Visão + Arquivos."""
+    custom_sys = str(body.get("system_prompt") or "").strip()
+    sys_prompt = custom_sys if custom_sys else build_default_system_prompt(voice_mode=voice_mode)
+
     image_b64 = str(body.get("image_b64") or "").strip()
     image_mime = str(body.get("image_mime") or "image/jpeg").strip() or "image/jpeg"
     file_text = str(body.get("file_text") or "").strip()
     file_name = str(body.get("file_name") or "documento").strip()
 
-    sys_prompt = build_stanford_tutor_prompt(
-        track=track,
-        voice_mode=voice_mode,
-        memory_context=memory_context,
-        has_vision=bool(image_b64),
-        ocr_text=ocr_text,
-        ocr_engine=ocr_engine,
-    )
-    out: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+    out: List[Dict[str, Any]] = []
+    if sys_prompt:
+        out.append({"role": "system", "content": sys_prompt})
+
     raw_msgs = body.get("messages") or []
     for idx, m in enumerate(raw_msgs):
         if not isinstance(m, dict):
@@ -380,7 +299,7 @@ async def stream_instant_pool_chat(
     *,
     voice_mode: bool = False,
 ) -> AsyncIterator[Dict[str, Any]]:
-    """Streaming SSE ultra-rápido (< 1s TTFT) de qualquer provedor OpenAI-compatível."""
+    """Streaming SSE do modelo na nuvem (NanoGPT / OpenAI-compatível)."""
     thinking = bool(body.get("thinking", False))
     max_tokens = body.get("max_tokens")
     if not isinstance(max_tokens, int) or max_tokens <= 0:
@@ -392,9 +311,9 @@ async def stream_instant_pool_chat(
         "messages": oai_messages,
         "stream": True,
         "max_tokens": max_tokens,
-        "temperature": 0.7 if not thinking else 0.8,
+        "temperature": 0.75 if not thinking else 0.85,
     }
-    if cfg.provider in ("chutes", "nvidia", "nanogpt"):
+    if cfg.provider in ("nanogpt", "chutes"):
         payload["chat_template_kwargs"] = {"enable_thinking": thinking}
 
     headers: Dict[str, str] = {
@@ -402,34 +321,20 @@ async def stream_instant_pool_chat(
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
     }
-    if cfg.provider == "openrouter":
-        headers["HTTP-Referer"] = "https://chatbot-008g.onrender.com"
-        headers["X-Title"] = "Chatbot Gemma 4"
 
     endpoint = f"{cfg.api_base}/chat/completions"
     in_thought_tag = False
-    raw_content_acc: List[str] = []
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0)) as client:
         async with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
             if resp.status_code != 200:
                 err_txt = (await resp.aread()).decode("utf-8", errors="replace")[:320]
                 if resp.status_code in (401, 403):
-                    raise RuntimeError(
-                        f"Chave da API recusada em {cfg.short_label} (HTTP {resp.status_code}). "
-                        f"Verifique sua API key em Configurar Nuvem. Detalhe: {err_txt}"
-                    )
+                    raise RuntimeError(f"Chave da API recusada ({cfg.short_label}, HTTP {resp.status_code}).")
                 if resp.status_code == 402:
-                    signup = str((INSTANT_POOL_PRESETS.get(cfg.provider) or {}).get("signup_url") or "seu provedor")
-                    raise RuntimeError(
-                        f"Saldo zerado em {cfg.short_label} (HTTP 402). "
-                        f"Adicione saldo mínimo (ex.: US$ 1) em {signup} para liberar respostas instantâneas ($0 parado)."
-                    )
+                    raise RuntimeError(f"Saldo insuficiente em {cfg.short_label} (HTTP 402). Recarregue em nano-gpt.com.")
                 if resp.status_code == 429:
-                    raise RuntimeError(
-                        f"Limite temporário atingido em {cfg.short_label} (HTTP 429). "
-                        f"Aguarde alguns segundos ou troque o provedor em Configurar Nuvem."
-                    )
+                    raise RuntimeError(f"Limite temporário atingido ({cfg.short_label}, HTTP 429). Tente em instantes.")
                 raise RuntimeError(f"{cfg.short_label} retornou HTTP {resp.status_code}: {err_txt}")
 
             async for line in resp.aiter_lines():
@@ -447,26 +352,20 @@ async def stream_instant_pool_chat(
                     continue
                 delta = (choices[0] or {}).get("delta") or {}
 
-                # 1. Reasoning nativo (Chutes/NVIDIA/OpenRouter/DeepSeek/Gemma 4)
                 reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
                 if reasoning:
                     yield {"type": "thinking", "delta": str(reasoning)}
 
-                # 2. Conteúdo (com suporte a tags inline <think> ou <|channel>thought)
                 content = delta.get("content") or ""
                 if not content:
                     continue
                 piece = str(content)
 
-                # Separa tags de pensamento inline se o provedor não separou em reasoning_content
                 for open_tag, close_tag in zip(_THOUGHT_TAG_OPEN, _THOUGHT_TAG_CLOSE):
                     if open_tag in piece:
                         before, after = piece.split(open_tag, 1)
                         if before:
-                            raw_content_acc.append(before)
-                            clean = strip_partial_boxes_tag(before)
-                            if clean:
-                                yield {"type": "content", "delta": clean}
+                            yield {"type": "content", "delta": before}
                         in_thought_tag = True
                         piece = after
                     if in_thought_tag and close_tag in piece:
@@ -481,16 +380,8 @@ async def stream_instant_pool_chat(
                 if in_thought_tag:
                     yield {"type": "thinking", "delta": piece}
                 else:
-                    raw_content_acc.append(piece)
-                    clean = strip_partial_boxes_tag(piece)
-                    if clean:
-                        yield {"type": "content", "delta": clean}
+                    yield {"type": "content", "delta": piece}
 
-    full_raw = "".join(raw_content_acc)
-    if full_raw:
-        _, boxes = extract_visual_highlights(full_raw)
-        if boxes:
-            yield {"type": "highlights", "items": boxes}
     yield {"type": "done"}
 
 
@@ -532,7 +423,7 @@ async def transcribe_instant_pool_pcm16(
     language: str = "pt",
     raise_on_error: bool = False,
 ) -> str:
-    """Transcreve PCM16 via NanoGPT Whisper-Large-V3 (100% na nuvem) sem acordar GPU Modal."""
+    """Transcreve PCM16 100% na nuvem via NanoGPT Whisper-Large-V3."""
     if not pcm_bytes or len(pcm_bytes) < 1600 or not cfg.active:
         return ""
     wav_bytes = pcm16_to_wav_bytes(pcm_bytes, sample_rate=sample_rate)
@@ -585,7 +476,7 @@ async def synthesize_nanogpt_expressive_pcm24k(
     voice: str = "fem",
     instructions: str = "",
 ) -> bytes:
-    """Voz humana expressiva na nuvem via NanoGPT `gpt-4o-mini-tts` (24 kHz PCM16 nativo, adapta tom)."""
+    """Voz humana expressiva 100% na nuvem via NanoGPT `gpt-4o-mini-tts` (24 kHz PCM16 nativo)."""
     cleaned = _MARKDOWN_CLEAN_RE.sub("", (text or "")).strip()
     if not cleaned or not cfg.api_key.strip():
         return b""
@@ -597,8 +488,7 @@ async def synthesize_nanogpt_expressive_pcm24k(
         else os.environ.get("LLM_TTS_VOICE_FEM", "coral").strip()
     )
     tone = instructions.strip() or build_adaptive_voice_instructions(cleaned)
-    base = cfg.api_base.rstrip("/")
-    url = f"{base}/audio/speech"
+    url = f"{cfg.api_base.rstrip('/')}/audio/speech"
     headers = {
         "Authorization": f"Bearer {cfg.api_key}",
         "Content-Type": "application/json",
@@ -620,10 +510,33 @@ async def synthesize_nanogpt_expressive_pcm24k(
         ct = (resp.headers.get("content-type") or "").lower()
         if not raw:
             return b""
-        # OpenAI / NanoGPT pcm já sai em 24 kHz 16-bit mono signed little-endian
-        if "pcm" in ct or ("mpeg" not in ct and "mp3" not in ct and "wav" not in ct and "ogg" not in ct and not raw.startswith((b"ID3", b"\xff\xf3", b"\xff\xfb", b"RIFF"))):
+        if "pcm" in ct or (
+            "mpeg" not in ct
+            and "mp3" not in ct
+            and "wav" not in ct
+            and "ogg" not in ct
+            and not raw.startswith((b"ID3", b"\xff\xf3", b"\xff\xfb", b"RIFF"))
+        ):
             return raw[: len(raw) - (len(raw) % 2)]
         return await asyncio.to_thread(_decode_audio_to_pcm24k, raw)
+
+
+async def synthesize_edge_fallback_pcm24k(text: str, voice: str = "fem") -> bytes:
+    """Fallback de emergência caso não haja chave NanoGPT configurada."""
+    cleaned = _MARKDOWN_CLEAN_RE.sub("", (text or "")).strip()
+    if not cleaned:
+        return b""
+    import edge_tts  # type: ignore
+
+    edge_voice = "pt-BR-AntonioNeural" if (voice or "").strip().lower() == "male" else "pt-BR-FranciscaNeural"
+    comm = edge_tts.Communicate(cleaned, edge_voice, rate="+4%")
+    mp3_buf = bytearray()
+    async for chunk in comm.stream():
+        if chunk.get("type") == "audio":
+            mp3_buf.extend(chunk["data"])
+    if not mp3_buf:
+        return b""
+    return await asyncio.to_thread(_decode_audio_to_pcm24k, bytes(mp3_buf))
 
 
 async def synthesize_instant_pool_pcm24k(
@@ -633,81 +546,15 @@ async def synthesize_instant_pool_pcm24k(
     voice: str = "fem",
     instructions: str = "",
 ) -> bytes:
-    """Seleciona a melhor voz expressiva na nuvem: NanoGPT gpt-4o-mini-tts -> fal.ai Chatterbox -> Edge-TTS fallback."""
+    """Sintetiza voz humana expressiva na nuvem (gpt-4o-mini-tts no NanoGPT -> fallback Edge-TTS)."""
     cleaned = _MARKDOWN_CLEAN_RE.sub("", (text or "")).strip()
     if not cleaned:
         return b""
-    tts_backend = os.environ.get("TTS_BACKEND", "auto").strip().lower()
-    if cfg.active and cfg.provider == "nanogpt" and tts_backend not in ("edge", "chatterbox_fal"):
+    if cfg.active and cfg.provider == "nanogpt":
         with suppress(Exception):
             pcm = await synthesize_nanogpt_expressive_pcm24k(
-                cfg,
-                cleaned,
-                voice=voice,
-                instructions=instructions,
+                cfg, cleaned, voice=voice, instructions=instructions
             )
             if pcm:
                 return pcm
-    return await synthesize_cpu_edge_tts_pcm24k(cleaned, voice=voice)
-
-
-async def synthesize_chatterbox_fal_pcm24k(text: str, *, fal_key: str) -> bytes:
-    """Chatterbox Multilingual PT-BR serverless via fal.ai ($0,025/1k chars · $0 parado)."""
-    cleaned = _MARKDOWN_CLEAN_RE.sub("", (text or "")).strip()
-    if not cleaned or not fal_key.strip():
-        return b""
-    headers = {
-        "Authorization": f"Key {fal_key.strip()}",
-        "Content-Type": "application/json",
-    }
-    payload: Dict[str, Any] = {
-        "text": cleaned[:300],
-        "language": "pt",
-        "cfg_weight": 0.35,
-        "exaggeration": 0.5,
-        "temperature": 0.8,
-    }
-    ref_audio_url = os.environ.get("CHATTERBOX_REF_AUDIO_URL", "").strip()
-    if ref_audio_url:
-        payload["audio_url"] = ref_audio_url
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        resp = await client.post(
-            "https://fal.run/fal-ai/chatterbox/text-to-speech/multilingual",
-            headers=headers,
-            json=payload,
-        )
-        if resp.status_code != 200:
-            raise RuntimeError(f"fal.ai Chatterbox HTTP {resp.status_code}: {resp.text[:200]}")
-        info = resp.json()
-        audio_url = str((info.get("audio") or {}).get("url") or info.get("audio_url") or "")
-        if not audio_url:
-            return b""
-        ares = await client.get(audio_url)
-        ares.raise_for_status()
-        return await asyncio.to_thread(_decode_audio_to_pcm24k, ares.content)
-
-
-async def synthesize_cpu_edge_tts_pcm24k(text: str, voice: str = "fem") -> bytes:
-    """Sintetiza PT-BR neural 24 kHz PCM16: Chatterbox fal.ai (se FAL_KEY) ou Edge-TTS CPU ($0 GPU)."""
-    cleaned = _MARKDOWN_CLEAN_RE.sub("", (text or "")).strip()
-    if not cleaned:
-        return b""
-    tts_backend = os.environ.get("TTS_BACKEND", "auto").strip().lower()
-    fal_key = os.environ.get("FAL_KEY", "").strip()
-    if (tts_backend == "chatterbox_fal" or (tts_backend == "auto" and fal_key)) and fal_key:
-        with suppress(Exception):
-            pcm = await synthesize_chatterbox_fal_pcm24k(cleaned, fal_key=fal_key)
-            if pcm:
-                return pcm
-
-    import edge_tts  # type: ignore
-
-    edge_voice = "pt-BR-AntonioNeural" if (voice or "").strip().lower() == "male" else "pt-BR-FranciscaNeural"
-    comm = edge_tts.Communicate(cleaned, edge_voice, rate="+6%")
-    mp3_buf = bytearray()
-    async for chunk in comm.stream():
-        if chunk.get("type") == "audio":
-            mp3_buf.extend(chunk["data"])
-    if not mp3_buf:
-        return b""
-    return await asyncio.to_thread(_decode_audio_to_pcm24k, bytes(mp3_buf))
+    return await synthesize_edge_fallback_pcm24k(cleaned, voice=voice)

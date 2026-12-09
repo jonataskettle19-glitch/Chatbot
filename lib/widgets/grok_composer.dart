@@ -261,13 +261,14 @@ class _GrokComposerState extends State<GrokComposer> {
             ),
           ],
         ),
-        padding: const EdgeInsets.fromLTRB(16, 12, 10, 10),
+        padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
             if (!widget.attachment.isEmpty) _buildAttachmentPreview(),
             TextField(
+              key: const ValueKey<String>('composer-text-field'),
               controller: widget.controller,
               minLines: 1,
               maxLines: 5,
@@ -282,7 +283,7 @@ class _GrokComposerState extends State<GrokComposer> {
               },
               decoration: InputDecoration(
                 isDense: true,
-                contentPadding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+                contentPadding: const EdgeInsets.symmetric(vertical: 4, horizontal: 6),
                 border: InputBorder.none,
                 hintText: 'Fazer uma pergunta',
                 hintStyle: ChatbotType.body.copyWith(color: ChatbotColors.secondary),
@@ -358,29 +359,32 @@ class _GrokComposerState extends State<GrokComposer> {
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
-                _CircleIconButton(
-                  icon: Icons.mic_none_rounded,
-                  tooltip: 'Ditar pergunta ao vivo',
-                  highlighted: widget.voiceReplyArmed,
-                  onTap: widget.onStartDictation,
-                ),
-                const SizedBox(width: 8),
-                if (showStop)
-                  _StopStreamButton(onTap: widget.onStopGeneration!)
-                else if (canSend)
-                  _SendArrowButton(busy: widget.isBusy, onTap: widget.onSend)
-                else
-                  Flexible(
-                    flex: 2,
-                    child: Align(
-                      alignment: Alignment.centerRight,
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: _SpeakLivePillButton(onTap: widget.onOpenLiveVoice),
-                      ),
+                const SizedBox(width: 6),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 164),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        _CircleIconButton(
+                          icon: Icons.mic_none_rounded,
+                          tooltip: 'Ditar pergunta ao vivo',
+                          highlighted: widget.voiceReplyArmed,
+                          onTap: widget.onStartDictation,
+                        ),
+                        const SizedBox(width: 6),
+                        if (showStop)
+                          _StopStreamButton(onTap: widget.onStopGeneration!)
+                        else if (canSend)
+                          _SendArrowButton(busy: widget.isBusy, onTap: widget.onSend)
+                        else
+                          _SpeakLivePillButton(onTap: widget.onOpenLiveVoice),
+                      ],
                     ),
                   ),
+                ),
               ],
             ),
           ],

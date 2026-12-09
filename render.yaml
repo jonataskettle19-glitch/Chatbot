@@ -8,36 +8,18 @@ services:
     healthCheckPath: /health
     envVars:
       - key: LLM_PROVIDER
+        value: nanogpt
+      - key: NANOGPT_API_KEY
         sync: false
-      - key: CHUTES_API_KEY
-        sync: false
-      - key: NVIDIA_API_KEY
-        sync: false
-      - key: GEMINI_API_KEY
-        sync: false
-      - key: OPENROUTER_API_KEY
-        sync: false
-      - key: MODAL_WEB_URL
-        sync: false
-      - key: MODAL_LIVE_URL
-        sync: false
-      - key: MODAL_OCR_URL
-        sync: false
-      - key: MODAL_SCALEDOWN_SECONDS
-        value: "8"
-      - key: GPU_CONTROL_TOKEN
-        generateValue: true
+      - key: LLM_API_BASE
+        value: https://nano-gpt.com/api/v1
+      - key: LLM_MODEL
+        value: Gemma-4-31B-Gembrain-uncensored-heretic
+      - key: LLM_LIVE_API_BASE
+        value: https://nano-gpt.com/api/v1
+      - key: LLM_LIVE_MODEL
+        value: gemma-4-26b-a4b-it-chimeraxheretic
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
-        sync: false
-      - key: R2_ACCOUNT_ID
-        sync: false
-      - key: R2_ACCESS_KEY_ID
-        sync: false
-      - key: R2_SECRET_ACCESS_KEY
-        sync: false
-      - key: R2_BUCKET
-        value: chatbot-media
-      - key: R2_PUBLIC_URL
         sync: false

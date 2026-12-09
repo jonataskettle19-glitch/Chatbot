@@ -119,9 +119,12 @@ class _SpringPressableState extends State<SpringPressable> with SingleTickerProv
     );
 
     final Widget inner = widget.expandWidth
-        ? ConstrainedBox(
-            constraints: BoxConstraints(minWidth: double.infinity, minHeight: widget.minHitSize),
-            child: Align(alignment: Alignment.center, heightFactor: 1.0, child: visual),
+        ? SizedBox(
+            width: double.infinity,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: widget.minHitSize),
+              child: visual,
+            ),
           )
         : ConstrainedBox(
             constraints: BoxConstraints(minWidth: widget.minHitSize, minHeight: widget.minHitSize),
