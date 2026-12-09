@@ -31,15 +31,27 @@ from vision_preprocess import extract_visual_highlights, strip_partial_boxes_tag
 INSTANT_POOL_PRESETS: Dict[str, Dict[str, Any]] = {
     "chutes": {
         "id": "chutes",
-        "label": "Chutes.ai · Heretic Sem Censura",
-        "short_label": "Chutes Heretic",
+        "label": "Chutes.ai · Sem Censura TEE (1M + Visão)",
+        "short_label": "Chutes Sem Censura",
         "api_base": "https://llm.chutes.ai/v1",
-        "model": "coder3101/gemma-4-31B-it-heretic-TEE",
+        "model": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE",
         "env_key": "CHUTES_API_KEY",
         "free": False,
         "uncensored": True,
         "signup_url": "https://chutes.ai",
-        "cost_hint": "US$ 0,07–0,12/1M input · $0 parado (Bittensor SN64)",
+        "cost_hint": "US$ 0,25/1M in (cache $0,025) · 1M ctx + Visão · $0 parado",
+    },
+    "chutes_gemma4": {
+        "id": "chutes_gemma4",
+        "label": "Chutes.ai · Gemma 4 31B Turbo TEE",
+        "short_label": "Chutes Gemma 4",
+        "api_base": "https://llm.chutes.ai/v1",
+        "model": "google/gemma-4-31B-turbo-TEE",
+        "env_key": "CHUTES_API_KEY",
+        "free": False,
+        "uncensored": False,
+        "signup_url": "https://chutes.ai",
+        "cost_hint": "US$ 0,12/1M in · US$ 0,37/1M out · Visão · $0 parado",
     },
     "nvidia": {
         "id": "nvidia",
@@ -359,6 +371,11 @@ async def stream_instant_pool_chat(
                     raise RuntimeError(
                         f"Chave da API recusada em {cfg.short_label} (HTTP {resp.status_code}). "
                         f"Verifique sua API key em Configurar Nuvem. Detalhe: {err_txt}"
+                    )
+                if resp.status_code == 402:
+                    raise RuntimeError(
+                        f"Saldo zerado no {cfg.short_label} (HTTP 402). "
+                        f"Adicione saldo mínimo ou plano Base em chutes.ai para liberar respostas instantâneas ($0 parado)."
                     )
                 if resp.status_code == 429:
                     raise RuntimeError(

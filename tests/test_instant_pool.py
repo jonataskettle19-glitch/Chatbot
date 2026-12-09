@@ -32,7 +32,7 @@ def test_presets_and_secret_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.active
     assert cfg.provider == "chutes"
     assert cfg.api_base == "https://llm.chutes.ai/v1"
-    assert cfg.model == "coder3101/gemma-4-31B-it-heretic-TEE"
+    assert cfg.model == "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE"
     pub = cfg.public_dict()
     assert pub["api_key_configured"] is True
     assert "sk-chutes-secret-123" not in str(pub)

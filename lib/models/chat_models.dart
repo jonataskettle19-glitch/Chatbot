@@ -372,11 +372,11 @@ const List<InstantPoolPreset> kInstantPoolPresets = <InstantPoolPreset>[
   InstantPoolPreset(
     id: 'chutes',
     shortLabel: 'Chutes Heretic',
-    label: 'Chutes.ai · Sem Censura',
+    label: 'Chutes.ai · Sem Censura TEE (1M + Visão)',
     apiBase: 'https://llm.chutes.ai/v1',
-    model: 'coder3101/gemma-4-31B-it-heretic-TEE',
+    model: 'dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE',
     signupUrl: 'chutes.ai',
-    costHint: 'Bittensor SN64 · Sem censura · \$0 parado · <1s',
+    costHint: 'Bittensor SN64 · Sem censura + Visão + 1M ctx · \$0 parado · <1s',
     isUncensored: true,
   ),
   InstantPoolPreset(
