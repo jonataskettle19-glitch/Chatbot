@@ -127,10 +127,30 @@ class PoolConfig:
     api_base: str
     api_key: str
     model: str
+    live_api_base: str = ""
+    live_model: str = ""
 
     @property
     def active(self) -> bool:
         return bool(self.api_base.strip() and self.api_key.strip() and self.model.strip())
+
+    @property
+    def effective_live_api_base(self) -> str:
+        return _normalize_api_base(self.live_api_base) or self.api_base
+
+    @property
+    def effective_live_model(self) -> str:
+        return self.live_model.strip() or self.model
+
+    def for_live(self) -> "PoolConfig":
+        return PoolConfig(
+            provider=self.provider,
+            api_base=self.effective_live_api_base,
+            api_key=self.api_key,
+            model=self.effective_live_model,
+            live_api_base=self.live_api_base,
+            live_model=self.live_model,
+        )
 
     @property
     def label(self) -> str:
@@ -151,6 +171,8 @@ class PoolConfig:
             "short_label": self.short_label,
             "api_base": self.api_base,
             "model": self.model,
+            "live_api_base": self.effective_live_api_base,
+            "live_model": self.effective_live_model,
             "api_key_configured": bool(self.api_key),
             "free": bool(preset.get("free", False)),
             "uncensored": bool(preset.get("uncensored", False)),
@@ -241,6 +263,8 @@ class InstantPoolManager:
         env_key = os.environ.get("LLM_API_KEY", "").strip()
         env_base = _normalize_api_base(os.environ.get("LLM_API_BASE", ""))
         env_model = os.environ.get("LLM_MODEL", "").strip()
+        env_live_base = _normalize_api_base(os.environ.get("LLM_LIVE_API_BASE", ""))
+        env_live_model = os.environ.get("LLM_LIVE_MODEL", "").strip()
         if env_key:
             prov = env_prov if env_prov in INSTANT_POOL_PRESETS else ("custom" if env_base else "chutes")
             preset = INSTANT_POOL_PRESETS.get(prov, {})
@@ -249,6 +273,8 @@ class InstantPoolManager:
                 api_base=env_base or str(preset.get("api_base") or ""),
                 api_key=env_key,
                 model=env_model or str(preset.get("model") or ""),
+                live_api_base=env_live_base,
+                live_model=env_live_model,
             )
 
         # 5. Auto-detecção por chave dedicada no ambiente (CHUTES_API_KEY -> NVIDIA_API_KEY -> ...)
@@ -261,6 +287,8 @@ class InstantPoolManager:
                     api_base=env_base or str(preset["api_base"]),
                     api_key=k,
                     model=env_model or str(preset["model"]),
+                    live_api_base=env_live_base,
+                    live_model=env_live_model,
                 )
 
         for pid in _AUTO_DETECT_ORDER:
@@ -272,6 +300,8 @@ class InstantPoolManager:
                     api_base=env_base or str(preset["api_base"]),
                     api_key=k,
                     model=env_model or str(preset["model"]),
+                    live_api_base=env_live_base,
+                    live_model=env_live_model,
                 )
 
         return PoolConfig(provider="", api_base="", api_key="", model="")

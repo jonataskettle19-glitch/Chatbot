@@ -48,6 +48,17 @@ def test_presets_and_secret_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg_modal = mgr.resolve(req_provider="modal")
     assert not cfg_modal.active
 
+    # Split Chat 31B MTP + Live 26B-A4B (2 chutes customizados HauhauCS)
+    monkeypatch.setenv("LLM_API_BASE", "https://jonataskettle19-gemma4-31b-uncensored-mtp.chutes.ai/v1")
+    monkeypatch.setenv("LLM_MODEL", "HauhauCS/Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-MTP")
+    monkeypatch.setenv("LLM_LIVE_API_BASE", "https://jonataskettle19-gemma4-26b-a4b-uncensored-live.chutes.ai/v1")
+    monkeypatch.setenv("LLM_LIVE_MODEL", "HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced")
+    cfg_split = mgr.resolve()
+    assert cfg_split.model == "HauhauCS/Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-MTP"
+    live_cfg = cfg_split.for_live()
+    assert live_cfg.api_base == "https://jonataskettle19-gemma4-26b-a4b-uncensored-live.chutes.ai/v1"
+    assert live_cfg.model == "HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced"
+
 
 def test_render_proxy_instant_pool_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     for k in ("LLM_PROVIDER", "LLM_API_KEY", "CHUTES_API_KEY", "NVIDIA_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "NANOGPT_API_KEY"):

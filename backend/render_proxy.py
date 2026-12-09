@@ -407,7 +407,7 @@ def create_render_app(
                 "modal_live_configured": bool(_modal_live_url()),
                 "ocr_specialist_configured": bool(_modal_ocr_url()),
                 "brain": pool_cfg.model,
-                "brain_live": pool_cfg.model,
+                "brain_live": pool_cfg.effective_live_model,
                 "ear": "native-device-asr ($0)",
                 "mouth": "edge-tts-pt-br-neural (CPU · $0 GPU)",
                 "fsrs_version": "FSRS-7 (34 params)",
@@ -476,7 +476,7 @@ def create_render_app(
                 "kaggle_llm_url": pool_cfg.api_base,
                 "gpu": f"{pool_cfg.short_label} (< 1s · $0 parado)",
                 "brain": pool_cfg.model,
-                "brain_live": pool_cfg.model,
+                "brain_live": pool_cfg.effective_live_model,
                 "ear": "native-device-asr ($0)",
                 "mouth": "edge-tts-pt-br-neural (CPU · $0 GPU)",
                 "uptime_seconds": 0,
@@ -1565,7 +1565,7 @@ def create_render_app(
             req_model=(ws_client.headers.get("x-llm-model") or ws_client.query_params.get("model") or None),
         )
         if ws_pool_cfg.active and upstream_ws_factory is None:
-            await _run_instant_pool_live_ws(ws_client, ws_pool_cfg, conv_id, user_id)
+            await _run_instant_pool_live_ws(ws_client, ws_pool_cfg.for_live(), conv_id, user_id)
             return
         target_base = await _resolve_live_upstream_url()
         upstream_url = _to_ws_url(target_base, upstream_path)
