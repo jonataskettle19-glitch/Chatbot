@@ -91,15 +91,16 @@ INSTANT_POOL_PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "nanogpt": {
         "id": "nanogpt",
-        "label": "NanoGPT · Heretic Sem Censura",
-        "short_label": "NanoGPT Heretic",
+        "label": "NanoGPT · Gemma 4 31B Heretic (<1s · $0 parado)",
+        "short_label": "Gemma 4 Heretic",
         "api_base": "https://nano-gpt.com/api/v1",
-        "model": "gemma-4-31b-heretic",
+        "model": "Gemma-4-31B-Gembrain-uncensored-heretic",
+        "live_model": "gemma-4-26b-a4b-it-chimeraxheretic",
         "env_key": "NANOGPT_API_KEY",
         "free": False,
         "uncensored": True,
         "signup_url": "https://nano-gpt.com",
-        "cost_hint": "US$ 0,12/1M input · $0 parado",
+        "cost_hint": "US$ 0,306/1M (Live US$ 0,12/1M) · Visão + Heretic · $0 parado",
     },
     "custom": {
         "id": "custom",
@@ -243,7 +244,13 @@ class InstantPoolManager:
             preset = INSTANT_POOL_PRESETS.get(prov, {})
             base = _normalize_api_base(req_base or "") or str(preset.get("api_base") or "")
             model = (req_model or "").strip() or str(preset.get("model") or "")
-            return PoolConfig(provider=prov, api_base=base, api_key=(req_key or "").strip(), model=model)
+            return PoolConfig(
+                provider=prov,
+                api_base=base,
+                api_key=(req_key or "").strip(),
+                model=model,
+                live_model=str(preset.get("live_model") or ""),
+            )
 
         # 3. Runtime (configurado via POST /gpu/config)
         if self._runtime_provider in ("modal", "kaggle"):
@@ -253,7 +260,13 @@ class InstantPoolManager:
             preset = INSTANT_POOL_PRESETS.get(prov, {})
             base = self._runtime_base or str(preset.get("api_base") or "")
             model = self._runtime_model or str(preset.get("model") or "")
-            return PoolConfig(provider=prov, api_base=base, api_key=self._runtime_key, model=model)
+            return PoolConfig(
+                provider=prov,
+                api_base=base,
+                api_key=self._runtime_key,
+                model=model,
+                live_model=str(preset.get("live_model") or ""),
+            )
 
         # 4. Variáveis de ambiente explícitas (LLM_PROVIDER + LLM_API_KEY)
         env_prov = os.environ.get("LLM_PROVIDER", "").strip().lower()
@@ -274,7 +287,7 @@ class InstantPoolManager:
                 api_key=env_key,
                 model=env_model or str(preset.get("model") or ""),
                 live_api_base=env_live_base,
-                live_model=env_live_model,
+                live_model=env_live_model or str(preset.get("live_model") or ""),
             )
 
         # 5. Auto-detecção por chave dedicada no ambiente (CHUTES_API_KEY -> NVIDIA_API_KEY -> ...)
@@ -288,7 +301,7 @@ class InstantPoolManager:
                     api_key=k,
                     model=env_model or str(preset["model"]),
                     live_api_base=env_live_base,
-                    live_model=env_live_model,
+                    live_model=env_live_model or str(preset.get("live_model") or ""),
                 )
 
         for pid in _AUTO_DETECT_ORDER:
@@ -301,7 +314,7 @@ class InstantPoolManager:
                     api_key=k,
                     model=env_model or str(preset["model"]),
                     live_api_base=env_live_base,
-                    live_model=env_live_model,
+                    live_model=env_live_model or str(preset.get("live_model") or ""),
                 )
 
         return PoolConfig(provider="", api_base="", api_key="", model="")
@@ -403,9 +416,10 @@ async def stream_instant_pool_chat(
                         f"Verifique sua API key em Configurar Nuvem. Detalhe: {err_txt}"
                     )
                 if resp.status_code == 402:
+                    signup = str((INSTANT_POOL_PRESETS.get(cfg.provider) or {}).get("signup_url") or "seu provedor")
                     raise RuntimeError(
-                        f"Saldo zerado no {cfg.short_label} (HTTP 402). "
-                        f"Adicione saldo mínimo ou plano Base em chutes.ai para liberar respostas instantâneas ($0 parado)."
+                        f"Saldo zerado em {cfg.short_label} (HTTP 402). "
+                        f"Adicione saldo mínimo (ex.: US$ 1) em {signup} para liberar respostas instantâneas ($0 parado)."
                     )
                 if resp.status_code == 429:
                     raise RuntimeError(
