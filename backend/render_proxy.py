@@ -55,8 +55,10 @@ from instant_pool import (  # noqa: E402
     INSTANT_POOL_PRESETS,
     InstantPoolManager,
     PoolConfig,
+    pcm16_rms,
     stream_instant_pool_chat,
     synthesize_cpu_edge_tts_pcm24k,
+    transcribe_instant_pool_pcm16,
 )
 from kaggle_controller import KaggleGpuController, normalize_kaggle_base_url  # noqa: E402
 from r2_storage import CloudflareR2Storage  # noqa: E402
@@ -1286,10 +1288,20 @@ def create_render_app(
 
     @app.post("/transcribe")
     async def proxy_transcribe(request: Request) -> JSONResponse:
+        body = await request.json()
+        pool_cfg = _resolve_pool(request, body)
+        if pool_cfg.active:
+            try:
+                raw_b64 = str(body.get("audio_b64") or "").strip()
+                pcm = base64.b64decode(raw_b64) if raw_b64 else b""
+                sr = int(body.get("sample_rate") or 16_000)
+                txt = await transcribe_instant_pool_pcm16(pool_cfg, pcm, sample_rate=sr)
+                return JSONResponse({"text": txt, "engine": f"{pool_cfg.provider}-whisper"})
+            except Exception as exc:
+                return JSONResponse({"text": "", "detail": f"Falha STT Instant Pool: {exc}"}, status_code=502)
         target_base = await _resolve_upstream_url()
         if not target_base:
             return JSONResponse({"text": "", "detail": "GPU desligada."}, status_code=503)
-        body = await request.json()
         t0 = time.monotonic()
         async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(f"{target_base}/transcribe", json=body)
@@ -1466,91 +1478,302 @@ def create_render_app(
         return StreamingResponse(_relay_sse(), media_type="text/event-stream")
 
     async def _run_instant_pool_live_ws(ws_client: WebSocket, pool_cfg: PoolConfig, conv_id: str, user_id: str) -> None:
-        """Sessão Live (texto/câmera + voz Edge-TTS 24 kHz) 100% no Instant Pool ($0 Modal)."""
+        """Sessão Live completa (voz + câmera + barge-in 0ms + TTS streaming) 100% no Instant Pool ($0 Modal)."""
+        import re as _re
+
+        clause_re = _re.compile(r"([.!?;:\n]+)\s*")
         voice = "fem"
+        thinking = False
         track = "general"
         memory_context = ""
         latest_image_b64 = ""
         history: List[Dict[str, str]] = []
-        await ws_client.send_text(json.dumps({
-            "type": "ready",
-            "mode": "instant-pool",
-            "provider": f"instant-pool-{pool_cfg.provider}",
-            "brain": pool_cfg.model,
-            "mouth": "edge-tts-pt-br-neural",
-        }, ensure_ascii=False))
+        turn_seq = 0
+        active_turn_id = 0
+        active_task: Optional[asyncio.Task[Any]] = None
+        last_real_activity = time.monotonic()
+        idle_limit_s = float(os.environ.get("LIVE_IDLE_SLEEP_SECONDS", "25"))
+
+        # VAD leve em CPU (RMS 16 kHz PCM16) para detectar fim de fala sem acordar GPU
+        speech_buf = bytearray()
+        in_speech = False
+        silence_samples = 0
+        speech_samples = 0
+        ws_lock = asyncio.Lock()
+
+        async def _send(payload: Dict[str, Any]) -> None:
+            async with ws_lock:
+                await ws_client.send_text(json.dumps(payload, ensure_ascii=False))
+
+        async def _cancel_active_turn(*, notify_interrupted: bool) -> None:
+            nonlocal active_task, active_turn_id
+            prev_tid = active_turn_id
+            if active_task is not None and not active_task.done():
+                active_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await active_task
+            active_task = None
+            if notify_interrupted and prev_tid > 0:
+                with suppress(Exception):
+                    await _send({"type": "interrupted", "turn_id": prev_tid})
+
+        async def _speak_clause(tid: int, clause: str, v: str) -> None:
+            pcm = await synthesize_cpu_edge_tts_pcm24k(clause, voice=v)
+            if not pcm:
+                return
+            # Envia em fatias de ~0,4s (19200 bytes @ 24kHz PCM16) para barge-in imediato
+            step = 19_200
+            for off in range(0, len(pcm), step):
+                chunk_b64 = base64.b64encode(pcm[off : off + step]).decode("ascii")
+                await _send({"type": "audio_chunk", "turn_id": tid, "data": chunk_b64})
+
+        async def _execute_turn(
+            tid: int,
+            user_text: str,
+            *,
+            image_b64: str,
+            speak: bool,
+            v: str,
+            use_thinking: bool,
+        ) -> None:
+            nonlocal last_real_activity
+            last_real_activity = time.monotonic()
+            await _send({"type": "turn_started", "turn_id": tid})
+            await _send({"type": "user_subtitle", "turn_id": tid, "text": user_text})
+            history.append({"role": "user", "content": user_text})
+            req_body: Dict[str, Any] = {
+                "messages": list(history[-12:]),
+                "thinking": use_thinking,
+                "track": track,
+                "memory_context": memory_context,
+                "image_b64": image_b64,
+            }
+            think_acc = ""
+            reply_acc = ""
+            tts_buf = ""
+            tts_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+
+            async def _tts_worker() -> None:
+                while True:
+                    item = await tts_queue.get()
+                    if item is None:
+                        break
+                    with suppress(Exception):
+                        await _speak_clause(tid, item, v)
+
+            tts_task = asyncio.create_task(_tts_worker()) if speak else None
+            try:
+                async for ev in stream_instant_pool_chat(pool_cfg, req_body, voice_mode=True):
+                    et = ev.get("type")
+                    if et == "thinking":
+                        think_acc += str(ev.get("delta") or "")
+                        await _send({"type": "model_thinking", "turn_id": tid, "text": think_acc})
+                    elif et == "content":
+                        delta = str(ev.get("delta") or "")
+                        reply_acc += delta
+                        await _send({"type": "model_subtitle", "turn_id": tid, "text": reply_acc})
+                        if speak:
+                            tts_buf += delta
+                            while True:
+                                cut = -1
+                                for m in clause_re.finditer(tts_buf):
+                                    cand = tts_buf[: m.end()].strip()
+                                    if len(cand) >= 20 or "\n" in m.group(1):
+                                        cut = m.end()
+                                        break
+                                if cut < 0:
+                                    break
+                                seg = tts_buf[:cut].strip()
+                                if seg:
+                                    await tts_queue.put(seg)
+                                tts_buf = tts_buf[cut:]
+                    elif et == "highlights":
+                        await _send({"type": "visual_highlights", "turn_id": tid, "items": ev.get("items") or []})
+
+                if speak:
+                    tail = tts_buf.strip()
+                    if tail:
+                        await tts_queue.put(tail)
+                    await tts_queue.put(None)
+                    if tts_task is not None:
+                        await tts_task
+                        tts_task = None
+
+                full_reply = reply_acc.strip()
+                history.append({"role": "assistant", "content": full_reply})
+                pool.turns_served += 1
+                last_real_activity = time.monotonic()
+                await _send({
+                    "type": "turn_complete",
+                    "turn_id": tid,
+                    "user_text": user_text,
+                    "reply": full_reply,
+                    "thinking": think_acc.strip(),
+                })
+                if db.configured:
+                    with suppress(Exception):
+                        await db.persist_turn(
+                            conversation_id=conv_id,
+                            user_text=user_text,
+                            assistant_reply=full_reply,
+                            thinking_text=think_acc.strip(),
+                            source="voice",
+                        )
+            except asyncio.CancelledError:
+                if tts_task is not None and not tts_task.done():
+                    tts_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await tts_task
+                raise
+            except Exception as exc:
+                if tts_task is not None and not tts_task.done():
+                    tts_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await tts_task
+                with suppress(Exception):
+                    await _send({"type": "error", "turn_id": tid, "message": str(exc)})
+
+        def _launch_turn(
+            user_text: str,
+            *,
+            image_b64: str = "",
+            speak: bool = True,
+            v: Optional[str] = None,
+            use_thinking: Optional[bool] = None,
+        ) -> None:
+            nonlocal turn_seq, active_turn_id, active_task
+            turn_seq += 1
+            active_turn_id = turn_seq
+            tid = turn_seq
+            active_task = asyncio.create_task(
+                _execute_turn(
+                    tid,
+                    user_text,
+                    image_b64=image_b64 or latest_image_b64,
+                    speak=speak,
+                    v=v or voice,
+                    use_thinking=thinking if use_thinking is None else use_thinking,
+                )
+            )
+
         try:
             while True:
-                raw = await asyncio.wait_for(ws_client.receive_text(), timeout=25.0)
-                with suppress(Exception):
+                remaining = idle_limit_s - (time.monotonic() - last_real_activity)
+                if remaining <= 0 and (active_task is None or active_task.done()):
+                    await _send({
+                        "type": "live_stopped",
+                        "reason": "idle_timeout_25s",
+                        "message": "Modo ao vivo pausado por silêncio ($0,00) — toque em Reconectar.",
+                    })
+                    break
+                wait_s = max(1.0, min(10.0, remaining if remaining > 0 else 5.0))
+                try:
+                    raw = await asyncio.wait_for(ws_client.receive_text(), timeout=wait_s)
+                except asyncio.TimeoutError:
+                    continue
+
+                try:
                     msg = json.loads(raw)
-                    mt = str(msg.get("type") or "")
-                    if mt in ("start", "start_live", "config_update"):
-                        voice = str(msg.get("voice") or voice)
-                        track = str(msg.get("track") or track)
-                        if track in ("enem", "concurso"):
-                            await _ensure_hydrated(user_id)
-                            memory_context = engine.build_jit_memory_context(
-                                track=track,
-                                user_id=user_id,
-                                active_kc_id=msg.get("kc_id"),
-                            )
-                        await ws_client.send_text(json.dumps({"type": "listening"}))
-                    elif mt == "image_frame" and msg.get("data"):
-                        latest_image_b64 = str(msg["data"])
-                    elif mt == "stop":
-                        await ws_client.send_text(json.dumps({"type": "live_stopped", "reason": "stopped_by_client"}))
-                        break
-                    elif mt in ("text_turn", "user_text", "chat"):
-                        user_text = str(msg.get("text") or "").strip()
-                        if not user_text:
-                            continue
-                        history.append({"role": "user", "content": user_text})
-                        req_body: Dict[str, Any] = {
-                            "messages": list(history[-12:]),
-                            "thinking": False,
-                            "track": track,
-                            "memory_context": memory_context,
-                            "image_b64": str(msg.get("image_b64") or latest_image_b64),
-                        }
-                        reply_parts: List[str] = []
-                        async for ev in stream_instant_pool_chat(pool_cfg, req_body, voice_mode=True):
-                            et = ev.get("type")
-                            if et == "content":
-                                delta = str(ev.get("delta") or "")
-                                reply_parts.append(delta)
-                                await ws_client.send_text(json.dumps({"type": "llm_delta", "delta": delta}, ensure_ascii=False))
-                            elif et == "highlights":
-                                await ws_client.send_text(json.dumps({"type": "highlights", "items": ev.get("items") or []}, ensure_ascii=False))
-                        full_reply = "".join(reply_parts).strip()
-                        history.append({"role": "assistant", "content": full_reply})
-                        pool.turns_served += 1
-                        if full_reply:
-                            with suppress(Exception):
-                                pcm = await synthesize_cpu_edge_tts_pcm24k(full_reply, voice=voice)
-                                if pcm:
-                                    await ws_client.send_bytes(pcm)
-                        await ws_client.send_text(json.dumps({
-                            "type": "turn_complete",
-                            "user_text": user_text,
-                            "reply": full_reply,
-                            "thinking": "",
-                        }, ensure_ascii=False))
-                        if db.configured:
-                            with suppress(Exception):
-                                await db.persist_turn(
-                                    conversation_id=conv_id,
-                                    user_text=user_text,
-                                    assistant_reply=full_reply,
-                                    thinking_text="",
-                                    source="voice",
-                                )
-        except asyncio.TimeoutError:
-            with suppress(Exception):
-                await ws_client.send_text(json.dumps({"type": "live_stopped", "reason": "idle_timeout_25s"}))
+                except Exception:
+                    continue
+                mt = str(msg.get("type") or "")
+
+                if mt == "auth":
+                    last_real_activity = time.monotonic()
+                    await _send({
+                        "type": "ready",
+                        "mode": "instant-pool",
+                        "provider": f"instant-pool-{pool_cfg.provider}",
+                        "brain": pool_cfg.model,
+                        "mouth": "edge-tts-pt-br-neural",
+                    })
+                elif mt == "ping":
+                    await _send({"type": "pong"})
+                elif mt in ("start", "start_live"):
+                    last_real_activity = time.monotonic()
+                    voice = str(msg.get("voice") or voice)
+                    thinking = bool(msg.get("thinking", thinking))
+                    track = str(msg.get("track") or track)
+                    if track in ("enem", "concurso"):
+                        await _ensure_hydrated(user_id)
+                        memory_context = engine.build_jit_memory_context(
+                            track=track,
+                            user_id=user_id,
+                            active_kc_id=msg.get("kc_id"),
+                        )
+                    await _send({"type": "live_started"})
+                elif mt == "config_update":
+                    voice = str(msg.get("voice") or voice)
+                    if "thinking" in msg:
+                        thinking = bool(msg.get("thinking"))
+                    if msg.get("track"):
+                        track = str(msg["track"])
+                elif mt == "barge_in":
+                    last_real_activity = time.monotonic()
+                    await _cancel_active_turn(notify_interrupted=True)
+                elif mt == "stop":
+                    await _cancel_active_turn(notify_interrupted=False)
+                    await _send({"type": "live_stopped", "reason": "stopped_by_client"})
+                    break
+                elif mt == "image_frame" and msg.get("data"):
+                    latest_image_b64 = str(msg["data"])
+                    if msg.get("proactive"):
+                        last_real_activity = time.monotonic()
+                        await _cancel_active_turn(notify_interrupted=False)
+                        prompt = str(msg.get("prompt") or "O que você vê aqui?").strip()
+                        _launch_turn(prompt, image_b64=latest_image_b64, speak=True)
+                elif mt in ("user_transcript", "text_turn", "user_text", "chat"):
+                    user_text = str(msg.get("text") or "").strip()
+                    if not user_text:
+                        continue
+                    last_real_activity = time.monotonic()
+                    await _cancel_active_turn(notify_interrupted=False)
+                    _launch_turn(
+                        user_text,
+                        image_b64=str(msg.get("image_b64") or latest_image_b64),
+                        speak=bool(msg.get("speak", True)),
+                        v=str(msg.get("voice") or voice),
+                        use_thinking=bool(msg.get("thinking", thinking)),
+                    )
+                elif mt == "audio_chunk" and msg.get("data"):
+                    try:
+                        chunk = base64.b64decode(str(msg["data"]))
+                    except Exception:
+                        continue
+                    if not chunk:
+                        continue
+                    n_samp = len(chunk) // 2
+                    rms = pcm16_rms(chunk)
+                    if rms >= 0.022:
+                        last_real_activity = time.monotonic()
+                        in_speech = True
+                        silence_samples = 0
+                        speech_samples += n_samp
+                        if len(speech_buf) < 16_000 * 2 * 18:
+                            speech_buf.extend(chunk)
+                    elif in_speech:
+                        speech_buf.extend(chunk)
+                        silence_samples += n_samp
+                        # ~650 ms de silêncio após fala válida (>= 320 ms) -> dispara transcrição e resposta!
+                        if silence_samples >= 10_400:
+                            captured = bytes(speech_buf)
+                            was_valid = speech_samples >= 5_120
+                            speech_buf.clear()
+                            in_speech = False
+                            silence_samples = 0
+                            speech_samples = 0
+                            if was_valid:
+                                await _send({"type": "status", "text": "Transcrevendo..."})
+                                heard = await transcribe_instant_pool_pcm16(pool_cfg, captured, sample_rate=16_000)
+                                if heard:
+                                    await _cancel_active_turn(notify_interrupted=False)
+                                    _launch_turn(heard, image_b64=latest_image_b64, speak=True)
+                                else:
+                                    await _send({"type": "status", "text": "Ouvindo você"})
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
+            await _cancel_active_turn(notify_interrupted=False)
             with suppress(Exception):
                 await ws_client.close()
 

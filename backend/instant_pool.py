@@ -16,9 +16,13 @@ E sintetiza voz brasileira natural (24 kHz PCM16) 100% em CPU via Edge-TTS + min
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import math
 import os
 import re
+import struct
+import wave
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
@@ -490,11 +494,11 @@ async def stream_instant_pool_chat(
     yield {"type": "done"}
 
 
-def _decode_mp3_to_pcm24k(mp3_bytes: bytes) -> bytes:
+def _decode_audio_to_pcm24k(audio_bytes: bytes) -> bytes:
     import miniaudio  # type: ignore
 
     decoded = miniaudio.decode(
-        mp3_bytes,
+        audio_bytes,
         output_format=miniaudio.SampleFormat.SIGNED16,
         nchannels=1,
         sample_rate=24_000,
@@ -502,11 +506,100 @@ def _decode_mp3_to_pcm24k(mp3_bytes: bytes) -> bytes:
     return decoded.samples.tobytes()
 
 
+def pcm16_rms(pcm_bytes: bytes) -> float:
+    n = len(pcm_bytes) // 2
+    if n <= 0:
+        return 0.0
+    samples = struct.unpack(f"<{n}h", pcm_bytes[: n * 2])
+    return math.sqrt(sum((s / 32768.0) ** 2 for s in samples) / n)
+
+
+def pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16_000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+async def transcribe_instant_pool_pcm16(
+    cfg: PoolConfig,
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int = 16_000,
+    language: str = "pt",
+) -> str:
+    """Transcreve PCM16 16 kHz via NanoGPT Whisper-Large-V3 (ou endpoint compatível) sem acordar Modal."""
+    if not pcm_bytes or len(pcm_bytes) < 1600 or not cfg.active:
+        return ""
+    wav_bytes = pcm16_to_wav_bytes(pcm_bytes, sample_rate=sample_rate)
+    stt_url = f"{cfg.api_base}/audio/transcriptions"
+    model_name = os.environ.get("LLM_STT_MODEL", "Whisper-Large-V3" if cfg.provider == "nanogpt" else "whisper-1")
+    headers = {"Authorization": f"Bearer {cfg.api_key}"}
+    files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
+    data = {"model": model_name, "language": language}
+    async with httpx.AsyncClient(timeout=35.0) as client:
+        resp = await client.post(stt_url, headers=headers, files=files, data=data)
+        if resp.status_code != 200:
+            return ""
+        try:
+            payload = resp.json()
+            return str(payload.get("text") or "").strip()
+        except Exception:
+            return resp.text.strip()
+
+
+async def synthesize_chatterbox_fal_pcm24k(text: str, *, fal_key: str) -> bytes:
+    """Chatterbox Multilingual PT-BR serverless via fal.ai ($0,025/1k chars · $0 parado)."""
+    cleaned = _MARKDOWN_CLEAN_RE.sub("", (text or "")).strip()
+    if not cleaned or not fal_key.strip():
+        return b""
+    headers = {
+        "Authorization": f"Key {fal_key.strip()}",
+        "Content-Type": "application/json",
+    }
+    payload: Dict[str, Any] = {
+        "text": cleaned[:300],
+        "language": "pt",
+        "cfg_weight": 0.35,
+        "exaggeration": 0.5,
+        "temperature": 0.8,
+    }
+    ref_audio_url = os.environ.get("CHATTERBOX_REF_AUDIO_URL", "").strip()
+    if ref_audio_url:
+        payload["audio_url"] = ref_audio_url
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        resp = await client.post(
+            "https://fal.run/fal-ai/chatterbox/text-to-speech/multilingual",
+            headers=headers,
+            json=payload,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"fal.ai Chatterbox HTTP {resp.status_code}: {resp.text[:200]}")
+        info = resp.json()
+        audio_url = str((info.get("audio") or {}).get("url") or info.get("audio_url") or "")
+        if not audio_url:
+            return b""
+        ares = await client.get(audio_url)
+        ares.raise_for_status()
+        return await asyncio.to_thread(_decode_audio_to_pcm24k, ares.content)
+
+
 async def synthesize_cpu_edge_tts_pcm24k(text: str, voice: str = "fem") -> bytes:
-    """Sintetiza PT-BR neural 24 kHz PCM16 100% em CPU ($0,00 GPU, zero Modal)."""
+    """Sintetiza PT-BR neural 24 kHz PCM16: Chatterbox fal.ai (se FAL_KEY) ou Edge-TTS CPU ($0 GPU)."""
     cleaned = _MARKDOWN_CLEAN_RE.sub("", (text or "")).strip()
     if not cleaned:
         return b""
+    tts_backend = os.environ.get("TTS_BACKEND", "auto").strip().lower()
+    fal_key = os.environ.get("FAL_KEY", "").strip()
+    if (tts_backend == "chatterbox_fal" or (tts_backend == "auto" and fal_key)) and fal_key:
+        with suppress(Exception):
+            pcm = await synthesize_chatterbox_fal_pcm24k(cleaned, fal_key=fal_key)
+            if pcm:
+                return pcm
+
     import edge_tts  # type: ignore
 
     edge_voice = "pt-BR-AntonioNeural" if (voice or "").strip().lower() == "male" else "pt-BR-FranciscaNeural"
@@ -517,4 +610,4 @@ async def synthesize_cpu_edge_tts_pcm24k(text: str, voice: str = "fem") -> bytes
             mp3_buf.extend(chunk["data"])
     if not mp3_buf:
         return b""
-    return await asyncio.to_thread(_decode_mp3_to_pcm24k, bytes(mp3_buf))
+    return await asyncio.to_thread(_decode_audio_to_pcm24k, bytes(mp3_buf))

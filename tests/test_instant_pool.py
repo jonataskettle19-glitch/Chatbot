@@ -112,3 +112,72 @@ def test_render_proxy_instant_pool_routes(monkeypatch: pytest.MonkeyPatch) -> No
     syn = client.post("/synthesize", headers=hdrs, json={"text": "Olá Brasil!", "voice": "fem"})
     assert syn.status_code == 200
     assert len(syn.content) == 960
+
+
+def test_instant_pool_live_websocket_full_protocol(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    import json
+    import struct
+
+    for k in ("LLM_PROVIDER", "LLM_API_KEY", "CHUTES_API_KEY", "NVIDIA_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "NANOGPT_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("NANOGPT_API_KEY", "sk-nano-unit-test")
+    monkeypatch.setenv("LLM_PROVIDER", "nanogpt")
+
+    async def _fake_stream(cfg: instant_pool.PoolConfig, body: Dict[str, Any], *, voice_mode: bool = False) -> AsyncIterator[Dict[str, Any]]:
+        assert cfg.model == "gemma-4-26b-a4b-it-chimeraxheretic"
+        yield {"type": "content", "delta": "Olá! Estou vendo seu caderno agora."}
+        yield {"type": "done"}
+
+    async def _fake_tts(text: str, voice: str = "fem") -> bytes:
+        return b"\x02\x00" * 240
+
+    async def _fake_stt(cfg: instant_pool.PoolConfig, pcm_bytes: bytes, *, sample_rate: int = 16_000, language: str = "pt") -> str:
+        assert len(pcm_bytes) > 0
+        return "o que você vê na folha?"
+
+    monkeypatch.setattr(render_proxy, "stream_instant_pool_chat", _fake_stream)
+    monkeypatch.setattr(render_proxy, "synthesize_cpu_edge_tts_pcm24k", _fake_tts)
+    monkeypatch.setattr(render_proxy, "transcribe_instant_pool_pcm16", _fake_stt)
+
+    app = render_proxy.create_render_app()
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws/live") as ws:
+        ws.send_text(json.dumps({"type": "auth"}))
+        ev_ready = json.loads(ws.receive_text())
+        assert ev_ready["type"] == "ready"
+        assert ev_ready["brain"] == "gemma-4-26b-a4b-it-chimeraxheretic"
+
+        ws.send_text(json.dumps({"type": "start_live", "voice": "fem", "thinking": False}))
+        assert json.loads(ws.receive_text())["type"] == "live_started"
+
+        # Envia quadro de câmera + fala via microfone (RMS alto + 650ms silêncio)
+        ws.send_text(json.dumps({"type": "image_frame", "data": base64.b64encode(b"fakejpeg").decode()}))
+        voiced = struct.pack("<6000h", *([4000] * 6000))
+        silence = b"\x00\x00" * 11000
+        ws.send_text(json.dumps({"type": "audio_chunk", "data": base64.b64encode(voiced).decode()}))
+        ws.send_text(json.dumps({"type": "audio_chunk", "data": base64.b64encode(silence).decode()}))
+
+        seen_types = []
+        audio_chunks = 0
+        for _ in range(15):
+            ev = json.loads(ws.receive_text())
+            seen_types.append(ev["type"])
+            if ev["type"] == "audio_chunk":
+                assert len(base64.b64decode(ev["data"])) == 480
+                audio_chunks += 1
+            if ev["type"] == "turn_complete":
+                assert ev["user_text"] == "o que você vê na folha?"
+                assert "caderno" in ev["reply"]
+                break
+
+        assert "turn_started" in seen_types
+        assert "user_subtitle" in seen_types
+        assert "model_subtitle" in seen_types
+        assert "turn_complete" in seen_types
+        assert audio_chunks >= 1
+
+        ws.send_text(json.dumps({"type": "stop"}))
+        assert json.loads(ws.receive_text())["type"] == "live_stopped"
+
