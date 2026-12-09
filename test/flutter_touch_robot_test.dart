@@ -487,4 +487,158 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('Input Modality Matching (Gemini-style Voz vs Texto Silencioso)', () {
+    testWidgets(
+      'Digitar no teclado mantém resposta 100% silenciosa; ditar pelo microfone ativa voz automática + botão flutuante ||; apagar texto reseta para silencioso',
+      (WidgetTester tester) async {
+        final HttpOverrides? prevOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        addTearDown(() => HttpOverrides.global = prevOverrides);
+
+        int synthesizeCalls = 0;
+        final HttpServer srv = await tester.runAsync<HttpServer>(
+          () => HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+        ) as HttpServer;
+        addTearDown(() => srv.close(force: true));
+
+        srv.listen((HttpRequest req) async {
+          if (req.uri.path == '/health' || req.uri.path == '/gpu/status') {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode(<String, Object?>{
+                'status': 'ok',
+                'role': 'render-lightweight-proxy',
+                'active': true,
+                'warm': true,
+                'provider': 'instant-pool-nanogpt',
+                'instant_pool': <String, Object?>{
+                  'provider': 'nanogpt',
+                  'short_label': 'Gemma 4 Heretic',
+                  'model': 'Gemma-4-31B-Gembrain-uncensored-heretic',
+                  'live_model': 'gemma-4-26b-a4b-it-chimeraxheretic',
+                  'api_key_configured': true,
+                },
+                'economy': <String, Object?>{'savings_pct': 100.0},
+              }),
+            );
+          } else if (req.uri.path == '/chat/stream') {
+            await req.drain<void>();
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.set('content-type', 'text/event-stream; charset=utf-8');
+            req.response.write(
+              'data: ${jsonEncode(<String, Object?>{'type': 'content', 'delta': 'Paris é a capital oficial da França com certeza absoluta. '})}\n\n',
+            );
+            req.response.write('data: ${jsonEncode(<String, Object?>{'type': 'done'})}\n\n');
+          } else if (req.uri.path == '/synthesize') {
+            await req.drain<void>();
+            synthesizeCalls++;
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.binary;
+            final List<int> pcm = List<int>.filled(24000 * 3, 0);
+            req.response.contentLength = pcm.length;
+            req.response.add(pcm);
+          } else {
+            req.response.statusCode = HttpStatus.notFound;
+          }
+          await req.response.close();
+        });
+
+        final String baseUrl = 'http://127.0.0.1:${srv.port}';
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+            home: ChatbotHomeScreen(
+              initialSettings: ChatbotSettings(serverUrl: baseUrl, voice: 'fem', mode: ChatMode.fast),
+              initialHistory: const <ChatConversation>[],
+              autoWarmOnStart: false,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // 1) CASO ÔNIBUS (DIGITADO): digita texto no teclado e envia -> 100% silencioso!
+        await tester.enterText(find.byType(TextField), 'Qual a capital da França?');
+        await tester.pump();
+        expect(find.byKey(const ValueKey<String>('voice-modality-pill')), findsNothing);
+
+        await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+        await tester.pump();
+        await tester.runAsync(() async {
+          final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+          while (DateTime.now().isBefore(deadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 40));
+            await tester.pump();
+            if (find.textContaining('Paris é a capital oficial').evaluate().isNotEmpty) break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+        });
+        await tester.pump();
+
+        expect(synthesizeCalls, 0);
+        expect(find.byKey(const ValueKey<String>('floating-voice-pause-btn')), findsNothing);
+
+        // 2) CASO GEMINI (DITADO PELO MICROFONE): fala -> confirma -> envia -> fala automaticamente + botão flutuante ||
+        await tester.tap(find.byTooltip('Ditar pergunta ao vivo'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.text('Qual a capital da França'), findsOneWidget);
+
+        await tester.tap(find.byTooltip('Confirmar texto ditado'));
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        expect(find.byKey(const ValueKey<String>('voice-modality-pill')), findsOneWidget);
+
+        await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+        await tester.pump();
+        await tester.runAsync(() async {
+          final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+          while (DateTime.now().isBefore(deadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 40));
+            await tester.pump();
+            if (synthesizeCalls > 0) break;
+          }
+          // Aguarda o corpo PCM terminar de baixar: botão flutuante || deve CONTINUAR visível até acabar de tocar!
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+        });
+        await tester.pump();
+
+        expect(synthesizeCalls, greaterThanOrEqualTo(1));
+        expect(find.byKey(const ValueKey<String>('floating-voice-pause-btn')), findsOneWidget);
+
+        // 1 toque no botão flutuante || pausa em 0ms e some imediatamente!
+        await tester.tap(find.byKey(const ValueKey<String>('floating-voice-pause-btn')));
+        await tester.pump();
+        expect(find.byKey(const ValueKey<String>('floating-voice-pause-btn')), findsNothing);
+
+        // 3) PRIVACIDADE GARANTIDA: dita -> apaga tudo -> digita no teclado -> volta a ser 100% silencioso!
+        final int synthBeforeClear = synthesizeCalls;
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.tap(find.byTooltip('Ditar pergunta ao vivo'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.tap(find.byTooltip('Confirmar texto ditado').last);
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+        expect(find.byKey(const ValueKey<String>('voice-modality-pill')), findsOneWidget);
+
+        await tester.enterText(find.byType(TextField), '');
+        await tester.pump();
+        expect(find.byKey(const ValueKey<String>('voice-modality-pill')), findsNothing);
+
+        await tester.enterText(find.byType(TextField), 'Agora estou digitando no ônibus');
+        await tester.pump();
+        await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+        await tester.pump();
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 250)));
+        await tester.pump();
+
+        expect(synthesizeCalls, synthBeforeClear);
+        expect(find.byKey(const ValueKey<String>('floating-voice-pause-btn')), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
 }

@@ -944,6 +944,10 @@ class ChatbotApiClient {
     required String serverUrl,
     required Uint8List pcmBytes,
     bool streaming = false,
+    String apiProvider = '',
+    String apiKey = '',
+    String apiBase = '',
+    String apiModel = '',
   }) async {
     if (!isConfiguredUrl(serverUrl)) {
       return (text: '', errorReason: 'URL na nuvem não configurada para transcrição.');
@@ -958,6 +962,13 @@ class ChatbotApiClient {
     try {
       final HttpClientRequest req = await client.postUrl(uri);
       req.headers.set(HttpHeaders.connectionHeader, 'close');
+      _applyPoolHeaders(
+        req,
+        apiProvider: apiProvider,
+        apiKey: apiKey,
+        apiBase: apiBase,
+        apiModel: apiModel,
+      );
       _writeJson(req, <String, Object?>{
         'audio_b64': base64Encode(pcmBytes),
         'sample_rate': 16000,

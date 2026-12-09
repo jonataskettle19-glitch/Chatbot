@@ -181,3 +181,51 @@ def test_instant_pool_live_websocket_full_protocol(monkeypatch: pytest.MonkeyPat
         ws.send_text(json.dumps({"type": "stop"}))
         assert json.loads(ws.receive_text())["type"] == "live_stopped"
 
+
+def test_ws_voice_loop_audio_utterance_pwa(monkeypatch):
+    """Garante compatibilidade total do PWA (/ws/voice-loop + audio_utterance) no modo Instant Pool."""
+    import base64
+    import json
+    import struct
+
+    monkeypatch.setenv("LLM_PROVIDER", "nanogpt")
+    monkeypatch.setenv("NANOGPT_API_KEY", "sk-nano-test")
+
+    async def _fake_stream(cfg, body, voice_mode=False):
+        yield {"type": "content", "delta": "Resposta falada no PWA em tempo real."}
+        yield {"type": "done"}
+
+    async def _fake_tts(text, voice="fem"):
+        return b"\x02\x00" * 240
+
+    async def _fake_stt(cfg, pcm, sample_rate=16000, language="pt"):
+        return "oi pelo microfone do PWA"
+
+    monkeypatch.setattr(render_proxy, "stream_instant_pool_chat", _fake_stream)
+    monkeypatch.setattr(render_proxy, "synthesize_cpu_edge_tts_pcm24k", _fake_tts)
+    monkeypatch.setattr(render_proxy, "transcribe_instant_pool_pcm16", _fake_stt)
+
+    app = render_proxy.create_render_app()
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws/voice-loop") as ws:
+        ws.send_text(json.dumps({"type": "start", "voice": "fem", "mode": "fast"}))
+        assert json.loads(ws.receive_text())["type"] == "live_started"
+
+        pcm = struct.pack("<3200h", *([2500] * 3200))
+        ws.send_text(json.dumps({"type": "audio_utterance", "audio_b64": base64.b64encode(pcm).decode(), "sample_rate": 16000}))
+
+        seen = []
+        for _ in range(15):
+            ev = json.loads(ws.receive_text())
+            seen.append(ev["type"])
+            if ev["type"] == "turn_complete":
+                assert ev["user_text"] == "oi pelo microfone do PWA"
+                break
+
+        assert "user_transcript" in seen
+        assert "model_delta" in seen
+        assert "audio_chunk" in seen
+        assert "turn_complete" in seen
+
+

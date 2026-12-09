@@ -61,6 +61,7 @@ const els = {
   micBtn: document.getElementById('mic-btn'),
   stopLoopBtn: document.getElementById('stop-loop-btn'),
   sendBtn: document.getElementById('send-btn'),
+  floatingPauseBtn: document.getElementById('floating-pause-btn'),
   gpuModal: document.getElementById('gpu-modal'),
   cfgUrl: document.getElementById('cfg-url'),
   cfgToken: document.getElementById('cfg-token'),
@@ -138,7 +139,13 @@ class VoiceQueuePlayer {
 }
 
 let activeAssistantBubble = null;
+function syncFloatingPauseUi() {
+  if (!els.floatingPauseBtn) return;
+  els.floatingPauseBtn.classList.toggle('hidden', !player.isPlaying);
+}
+
 const player = new VoiceQueuePlayer(() => {
+  syncFloatingPauseUi();
   if (state.handsFreeActive && state.turnStreamEnded) {
     setVoiceStatus('Ouvindo novamente (mãos-livres • fale quando quiser)...');
   }
@@ -212,6 +219,7 @@ function isStaleTurn(msg) {
 function triggerBargeIn() {
   if (!player.isPlaying && !state.turnAbort && !state.textAbort) return;
   player.stopImmediately();
+  syncFloatingPauseUi();
   if (state.activeTurnId > 0) {
     state.abortedTurnIds.add(state.activeTurnId);
     state.minAcceptedTurnId = Math.max(state.minAcceptedTurnId, state.activeTurnId);
@@ -272,6 +280,7 @@ function ensureVoiceWebSocket() {
         if (isStaleTurn(msg)) return;
         setVoiceStatus('Falando em tempo real (fale para interromper)...');
         player.enqueuePcm16Base64(msg.data);
+        syncFloatingPauseUi();
       } else if (msg.type === 'turn_empty') {
         if (state.handsFreeActive) setVoiceStatus('Ouvindo (Silero VAD ativo)...');
       } else if (msg.type === 'turn_complete') {
@@ -455,6 +464,7 @@ function stopHandsFreeLoop() {
   state.vadFrames = [];
   state.suppressNextVadEnd = false;
   player.stopImmediately();
+  syncFloatingPauseUi();
   state.turnAbort?.abort();
   state.turnAbort = null;
   state.textAbort?.abort();
@@ -569,13 +579,21 @@ async function refreshGpuStatus() {
     state.gpuOnline = Boolean(d.active);
     state.gpuProvider = String(d.provider || '');
     state.gpuUptimeSec = d.uptime_seconds || 0;
+    const isInstantPool = state.gpuProvider.startsWith('instant-pool');
     const isModal = state.gpuProvider.startsWith('modal');
     if (typeof d.economy?.savings_pct === 'number') {
       state.gpuSavingsPct = Math.round(d.economy.savings_pct);
     } else if (typeof d.savings_pct === 'number') {
       state.gpuSavingsPct = Math.round(d.savings_pct);
     }
-    if (isModal) {
+    if (isInstantPool) {
+      state.gpuWarm = true;
+      const shortLbl = String(d.instant_pool?.short_label || 'Instant Pool').toUpperCase();
+      els.gpuDot.className = 'dot on';
+      els.gpuPillText.textContent = `${shortLbl} • <1s ($0 parado)`;
+      els.powerBtn.className = 'power-btn on';
+      els.powerBtn.textContent = 'Pronto';
+    } else if (isModal) {
       const warm = Boolean(d.warm || d.state === 'warm');
       state.gpuWarm = warm;
       els.gpuDot.className = `dot ${warm ? 'on' : 'standby'}`;
@@ -723,6 +741,13 @@ els.modeBtn.onclick = () => {
 
 els.micBtn.onclick = () => (state.handsFreeActive ? stopHandsFreeLoop() : startHandsFreeLoop());
 els.stopLoopBtn.onclick = stopHandsFreeLoop;
+if (els.floatingPauseBtn) {
+  els.floatingPauseBtn.onclick = () => {
+    player.stopImmediately();
+    triggerBargeIn();
+    syncFloatingPauseUi();
+  };
+}
 els.sendBtn.onclick = () => sendTextMessage();
 els.promptInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) {
@@ -789,6 +814,7 @@ syncVoiceUi();
 syncTrackUi();
 refreshGpuStatus();
 setInterval(() => {
+  if (state.gpuProvider.startsWith('instant-pool')) return;
   const tickActive = state.gpuProvider.startsWith('modal') ? state.gpuWarm : state.gpuOnline;
   if (tickActive) {
     state.gpuUptimeSec += 1;

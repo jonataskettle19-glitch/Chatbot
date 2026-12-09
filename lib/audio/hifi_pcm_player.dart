@@ -113,6 +113,15 @@ class HiFiStreamPlayer {
   Future<void> get idle => _chain;
   bool get isSpeaking => _heldBytes > 0 || _now().isBefore(_playEnd.add(_tail));
 
+  Duration get remainingPlayback {
+    final DateTime end = _playEnd.add(_tail);
+    final DateTime now = _now();
+    if (_heldBytes > 0 && !end.isAfter(now)) {
+      return Duration(microseconds: _heldBytes * 1000000 ~/ (sampleRate * 2)) + _tail;
+    }
+    return end.isAfter(now) ? end.difference(now) : Duration.zero;
+  }
+
   void warmUp() => _enqueue(_ensureOpen);
 
   void add(Uint8List chunk) {

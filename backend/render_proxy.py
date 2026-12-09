@@ -1540,6 +1540,7 @@ def create_render_app(
             last_real_activity = time.monotonic()
             await _send({"type": "turn_started", "turn_id": tid})
             await _send({"type": "user_subtitle", "turn_id": tid, "text": user_text})
+            await _send({"type": "user_transcript", "turn_id": tid, "text": user_text})
             history.append({"role": "user", "content": user_text})
             req_body: Dict[str, Any] = {
                 "messages": list(history[-12:]),
@@ -1566,12 +1567,14 @@ def create_render_app(
                 async for ev in stream_instant_pool_chat(pool_cfg, req_body, voice_mode=True):
                     et = ev.get("type")
                     if et == "thinking":
-                        think_acc += str(ev.get("delta") or "")
-                        await _send({"type": "model_thinking", "turn_id": tid, "text": think_acc})
+                        t_delta = str(ev.get("delta") or "")
+                        think_acc += t_delta
+                        await _send({"type": "model_thinking", "turn_id": tid, "text": think_acc, "delta": t_delta})
                     elif et == "content":
                         delta = str(ev.get("delta") or "")
                         reply_acc += delta
                         await _send({"type": "model_subtitle", "turn_id": tid, "text": reply_acc})
+                        await _send({"type": "model_delta", "turn_id": tid, "delta": delta})
                         if speak:
                             tts_buf += delta
                             while True:
@@ -1735,6 +1738,29 @@ def create_render_app(
                         v=str(msg.get("voice") or voice),
                         use_thinking=bool(msg.get("thinking", thinking)),
                     )
+                elif mt == "audio_utterance" and msg.get("audio_b64"):
+                    try:
+                        captured = base64.b64decode(str(msg["audio_b64"]))
+                    except Exception:
+                        captured = b""
+                    sr = int(msg.get("sample_rate") or 16_000)
+                    if captured and len(captured) >= 1600:
+                        last_real_activity = time.monotonic()
+                        await _send({"type": "status", "text": "Transcrevendo..."})
+                        heard = await transcribe_instant_pool_pcm16(pool_cfg, captured, sample_rate=sr)
+                        if heard:
+                            await _cancel_active_turn(notify_interrupted=False)
+                            _launch_turn(
+                                heard,
+                                image_b64=latest_image_b64,
+                                speak=True,
+                                v=str(msg.get("voice") or voice),
+                                use_thinking=(str(msg.get("mode") or "") == "thinking") if "mode" in msg else thinking,
+                            )
+                        else:
+                            await _send({"type": "turn_empty"})
+                    else:
+                        await _send({"type": "turn_empty"})
                 elif mt == "audio_chunk" and msg.get("data"):
                     try:
                         chunk = base64.b64decode(str(msg["data"]))

@@ -91,6 +91,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
   Timer? _gpuClockTimer;
   Timer? _passivePollTimer;
   Timer? _queuePollTimer;
+  Timer? _speakCompleteTimer;
   final BytesBuilder _dictationPcm = BytesBuilder(copy: false);
 
   @override
@@ -101,6 +102,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
     _history = List<ChatConversation>.from(widget.initialHistory ?? const <ChatConversation>[]);
     _activeChat = _createFreshConversation();
     _controller.addListener(() {
+      if (_controller.text.trim().isEmpty && _nextPromptFromVoice) {
+        _nextPromptFromVoice = false;
+      }
       if (mounted) setState(() {});
     });
     _drawerSearchCtrl.addListener(() {
@@ -161,10 +165,17 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
     if (!mounted || !_isDictating || !_nativeSpeechActive) return null;
     switch (call.method) {
       case 'onPartial':
+        final String txt = '${call.arguments ?? ''}'.trim();
+        if (txt.isNotEmpty) {
+          setState(() => _dictationPreview = txt);
+        }
+        break;
       case 'onFinal':
         final String txt = '${call.arguments ?? ''}'.trim();
         if (txt.isNotEmpty) {
           setState(() => _dictationPreview = txt);
+          // Android encerra o microfone em onFinal: confirma automaticamente com marcação de entrada por voz.
+          unawaited(_confirmDictation());
         }
         break;
       case 'onRms':
@@ -593,6 +604,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
     _gpuClockTimer?.cancel();
     _passivePollTimer?.cancel();
     _queuePollTimer?.cancel();
+    _speakCompleteTimer?.cancel();
     _dictationMicSub?.cancel();
     unawaited(_disposeAudio());
     _controller.dispose();
@@ -876,6 +888,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
         serverUrl: _settings.serverUrl,
         pcmBytes: slice,
         streaming: true,
+        apiProvider: _settings.llmProvider,
+        apiKey: _settings.llmApiKey,
+        apiBase: _settings.llmApiBase,
+        apiModel: _settings.llmModel,
       );
       if (!mounted || !_isDictating) return;
       if (res.text.isNotEmpty) {
@@ -921,12 +937,13 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
   }
 
   Future<void> _confirmDictation() async {
+    if (!_isDictating) return;
     _dictationTimer?.cancel();
     await _dictationMicSub?.cancel();
     _dictationMicSub = null;
     final bool wasNative = _nativeSpeechActive;
     await _stopNativeSpeech(cancel: false);
-    if (wasNative) {
+    if (wasNative && _dictationPreview.trim().isEmpty) {
       await Future<void>.delayed(const Duration(milliseconds: 220));
     }
     try {
@@ -950,6 +967,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
         serverUrl: _settings.serverUrl,
         pcmBytes: captured,
         streaming: false,
+        apiProvider: _settings.llmProvider,
+        apiKey: _settings.llmApiKey,
+        apiBase: _settings.llmApiBase,
+        apiModel: _settings.llmModel,
       );
       if (mounted && refined.text.trim().isNotEmpty && refined.text.trim() != fallbackPreview) {
         // Substitui o preview parcial pela transcrição final refinada se já estiver no campo.
@@ -1163,6 +1184,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
   }
 
   void _startAutoSpeakFor(String messageId) {
+    _speakCompleteTimer?.cancel();
+    _speakCompleteTimer = null;
     _autoSpeakActive = true;
     _autoSpeakDraining = false;
     _autoSpeakStreamEnded = false;
@@ -1172,6 +1195,22 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
     if (mounted) {
       setState(() => _speakingMessageId = messageId);
     }
+  }
+
+  void _scheduleSpeakCompletionCleanup(String messageId) {
+    _speakCompleteTimer?.cancel();
+    final Duration wait = _ttsPlayer.remainingPlayback;
+    if (wait <= Duration.zero) {
+      if (mounted && _speakingMessageId == messageId) {
+        setState(() => _speakingMessageId = null);
+      }
+      return;
+    }
+    _speakCompleteTimer = Timer(wait, () {
+      if (mounted && _speakingMessageId == messageId && !_autoSpeakActive) {
+        setState(() => _speakingMessageId = null);
+      }
+    });
   }
 
   void _enqueueAutoSpeakDelta(String delta) {
@@ -1245,8 +1284,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
       if (_autoSpeakActive && _autoSpeakStreamEnded && _autoSpeakQueue.isEmpty) {
         _ttsPlayer.endTurn();
         _autoSpeakActive = false;
-        if (mounted) {
-          setState(() => _speakingMessageId = null);
+        final String? activeId = _speakingMessageId;
+        if (activeId != null) {
+          _scheduleSpeakCompletionCleanup(activeId);
         }
       }
     } finally {
@@ -1255,6 +1295,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
   }
 
   void _stopSpeaking() {
+    _speakCompleteTimer?.cancel();
+    _speakCompleteTimer = null;
     _autoSpeakActive = false;
     _autoSpeakStreamEnded = true;
     _autoSpeakBuf = '';
@@ -1295,9 +1337,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
       },
       onDone: () {
         _ttsPlayer.endTurn();
-        if (mounted) {
-          setState(() => _speakingMessageId = null);
-        }
+        _scheduleSpeakCompletionCleanup(msg.id);
       },
     );
   }
@@ -1566,13 +1606,51 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
               ),
             ),
 
-            // Área principal: estado vazio limpo OU conversa ativa com botão flutuante ↓
+            // Área principal: estado vazio limpo OU conversa ativa com botão flutuante ↓ e Pause || de voz (Gemini-style)
             Expanded(
               child: Stack(
                 children: <Widget>[
                   Positioned.fill(
                     child: hasMessages ? _buildMessageList() : _buildGrokEmptyState(),
                   ),
+                  if (_speakingMessageId != null)
+                    Positioned(
+                      right: 16,
+                      top: 8,
+                      child: Tooltip(
+                        message: 'Pausar resposta em voz',
+                        child: SpringPressable(
+                          key: const ValueKey<String>('floating-voice-pause-btn'),
+                          onTap: _stopSpeaking,
+                          semanticLabel: 'Pausar voz',
+                          hapticStyle: HigHaptic.medium,
+                          child: Container(
+                            width: kMinTouchTarget,
+                            height: kMinTouchTarget,
+                            decoration: BoxDecoration(
+                              color: ChatbotColors.systemBlue,
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: Colors.white.withAlpha(65),
+                                width: 0.7,
+                              ),
+                              boxShadow: <BoxShadow>[
+                                BoxShadow(
+                                  color: ChatbotColors.systemBlue.withAlpha(110),
+                                  blurRadius: 18,
+                                  offset: const Offset(0, 6),
+                                ),
+                              ],
+                            ),
+                            child: const Icon(
+                              Icons.pause_rounded,
+                              size: 22,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   if (hasMessages)
                     Positioned(
                       right: 16,
@@ -1622,6 +1700,55 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen> with WidgetsBindi
                 ],
               ),
             ),
+
+            if (_nextPromptFromVoice && _controller.text.trim().isNotEmpty && !_isDictating)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: SpringPressable(
+                    key: const ValueKey<String>('voice-modality-pill'),
+                    onTap: () => setState(() => _nextPromptFromVoice = false),
+                    semanticLabel: 'Desativar resposta falada neste envio',
+                    hapticStyle: HigHaptic.selection,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: ChatbotColors.systemBlue.withAlpha(28),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: ChatbotColors.systemBlue.withAlpha(115),
+                          width: 0.6,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          const Icon(
+                            Icons.volume_up_rounded,
+                            size: 14,
+                            color: ChatbotColors.systemBlue,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            'Resposta falada ativa',
+                            style: ChatbotType.caption.copyWith(
+                              color: ChatbotColors.systemBlue,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          const Icon(
+                            Icons.close_rounded,
+                            size: 13,
+                            color: ChatbotColors.systemBlue,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
 
             // Compositor inferior fluido
             GrokComposer(

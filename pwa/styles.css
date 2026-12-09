@@ -500,6 +500,32 @@ textarea#prompt-input::placeholder {
   justify-content: center;
 }
 
+.floating-pause-btn {
+  position: fixed;
+  top: calc(74px + env(safe-area-inset-top, 0px));
+  right: 16px;
+  z-index: 15;
+  width: var(--min-touch);
+  height: var(--min-touch);
+  border-radius: 50%;
+  border: 0.7px solid rgba(255, 255, 255, 0.28);
+  background: #0a84ff;
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 6px 20px rgba(10, 132, 255, 0.45);
+  transition: transform 160ms var(--spring), opacity 160ms ease;
+}
+
+.floating-pause-btn:active {
+  transform: scale(0.92);
+}
+
 /* Gaveta lateral iOS */
 .drawer {
   position: fixed;
