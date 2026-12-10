@@ -322,22 +322,24 @@ class _FormattedAssistantText extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final List<_MdSegment> segments = _splitCodeFences(text);
-    if (segments.length == 1 && !segments.first.isCode) {
-      return SelectableText.rich(
-        TextSpan(style: ChatbotType.body, children: _parseInline(segments.first.content)),
-      );
+    final List<Widget> blocks = <Widget>[];
+    for (final _MdSegment seg in segments) {
+      if (seg.isCode) {
+        blocks.add(_CodeBlockCard(language: seg.language, code: seg.content));
+      } else {
+        blocks.addAll(_buildProseBlocks(seg.content));
+      }
     }
+    if (blocks.isEmpty) {
+      return SelectableText.rich(TextSpan(style: ChatbotType.body, text: text));
+    }
+    if (blocks.length == 1) return blocks.first;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        for (int i = 0; i < segments.length; i++) ...<Widget>[
+        for (int i = 0; i < blocks.length; i++) ...<Widget>[
           if (i > 0) const SizedBox(height: 10),
-          if (segments[i].isCode)
-            _CodeBlockCard(language: segments[i].language, code: segments[i].content)
-          else if (segments[i].content.trim().isNotEmpty)
-            SelectableText.rich(
-              TextSpan(style: ChatbotType.body, children: _parseInline(segments[i].content.trim())),
-            ),
+          blocks[i],
         ],
       ],
     );
@@ -359,14 +361,180 @@ class _FormattedAssistantText extends StatelessWidget {
       last = m.end;
     }
     if (last < raw.length) {
-      out.add(_MdSegment(isCode: false, content: raw.substring(last)));
+      final String tail = raw.substring(last);
+      // Suporta bloco de código ainda em streaming antes do fechamento ```
+      final RegExp openFence = RegExp(r'```([a-zA-Z0-9_+#.-]*)\n([\s\S]*)$');
+      final RegExpMatch? openMatch = openFence.firstMatch(tail);
+      if (openMatch != null) {
+        if (openMatch.start > 0) {
+          out.add(_MdSegment(isCode: false, content: tail.substring(0, openMatch.start)));
+        }
+        out.add(_MdSegment(
+          isCode: true,
+          language: (openMatch.group(1) ?? '').trim(),
+          content: (openMatch.group(2) ?? '').trimRight(),
+        ));
+      } else {
+        out.add(_MdSegment(isCode: false, content: tail));
+      }
     }
     return out.isEmpty ? <_MdSegment>[_MdSegment(isCode: false, content: raw)] : out;
   }
 
-  List<InlineSpan> _parseInline(String raw) {
+  List<Widget> _buildProseBlocks(String raw) {
+    final List<Widget> widgets = <Widget>[];
+    final List<String> lines = raw.replaceAll('\r\n', '\n').split('\n');
+    final List<String> paraBuf = <String>[];
+
+    void flushParagraph() {
+      if (paraBuf.isEmpty) return;
+      final String joined = paraBuf.join('\n').trim();
+      paraBuf.clear();
+      if (joined.isEmpty) return;
+      widgets.add(
+        SelectableText.rich(
+          TextSpan(style: ChatbotType.body, children: _parseInline(joined)),
+        ),
+      );
+    }
+
+    final RegExp headingRe = RegExp(r'^(#{1,3})\s+(.+)$');
+    final RegExp bulletRe = RegExp(r'^\s*[-*•]\s+(.+)$');
+    final RegExp numberedRe = RegExp(r'^\s*(\d+)\.\s+(.+)$');
+    final RegExp quoteRe = RegExp(r'^\s*>\s?(.*)$');
+    final RegExp hrRe = RegExp(r'^\s*([-*_])\1{2,}\s*$');
+
+    for (final String line in lines) {
+      final String trimmed = line.trim();
+      if (trimmed.isEmpty) {
+        flushParagraph();
+        continue;
+      }
+      if (hrRe.hasMatch(trimmed)) {
+        flushParagraph();
+        widgets.add(
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 4),
+            child: Divider(height: 1, thickness: 0.5, color: ChatbotColors.hairline),
+          ),
+        );
+        continue;
+      }
+      final RegExpMatch? hm = headingRe.firstMatch(trimmed);
+      if (hm != null) {
+        flushParagraph();
+        final int level = hm.group(1)!.length;
+        final String headingText = hm.group(2)!.trim();
+        final TextStyle style = level == 1
+            ? ChatbotType.display
+            : (level == 2
+                ? ChatbotType.title.copyWith(fontSize: 18)
+                : ChatbotType.title.copyWith(fontSize: 16.5));
+        widgets.add(
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: SelectableText.rich(
+              TextSpan(style: style, children: _parseInline(headingText, baseStyle: style)),
+            ),
+          ),
+        );
+        continue;
+      }
+      final RegExpMatch? qm = quoteRe.firstMatch(line);
+      if (qm != null) {
+        flushParagraph();
+        final String qt = qm.group(1)!.trim();
+        widgets.add(
+          Container(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+            decoration: BoxDecoration(
+              color: ChatbotColors.surfaceElevated,
+              borderRadius: BorderRadius.circular(10),
+              border: const Border(
+                left: BorderSide(color: ChatbotColors.systemBlue, width: 2.5),
+              ),
+            ),
+            child: SelectableText.rich(
+              TextSpan(
+                style: ChatbotType.body.copyWith(color: ChatbotColors.secondary, fontStyle: FontStyle.italic),
+                children: _parseInline(qt),
+              ),
+            ),
+          ),
+        );
+        continue;
+      }
+      final RegExpMatch? bm = bulletRe.firstMatch(line);
+      if (bm != null) {
+        flushParagraph();
+        widgets.add(
+          Padding(
+            padding: const EdgeInsets.only(left: 4),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Padding(
+                  padding: const EdgeInsets.only(top: 9, right: 10),
+                  child: Container(
+                    width: 5,
+                    height: 5,
+                    decoration: const BoxDecoration(
+                      color: ChatbotColors.secondary,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: SelectableText.rich(
+                    TextSpan(style: ChatbotType.body, children: _parseInline(bm.group(1)!.trim())),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        continue;
+      }
+      final RegExpMatch? nm = numberedRe.firstMatch(line);
+      if (nm != null) {
+        flushParagraph();
+        widgets.add(
+          Padding(
+            padding: const EdgeInsets.only(left: 2),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                SizedBox(
+                  width: 24,
+                  child: Text(
+                    '${nm.group(1)}.',
+                    style: ChatbotType.body.copyWith(
+                      color: ChatbotColors.secondary,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: SelectableText.rich(
+                    TextSpan(style: ChatbotType.body, children: _parseInline(nm.group(2)!.trim())),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        continue;
+      }
+      paraBuf.add(line);
+    }
+    flushParagraph();
+    return widgets;
+  }
+
+  List<InlineSpan> _parseInline(String raw, {TextStyle? baseStyle}) {
     final List<InlineSpan> spans = <InlineSpan>[];
-    final RegExp tok = RegExp(r'(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*)');
+    final RegExp tok = RegExp(r'(\*\*[^*]+\*\*|~~[^~]+~~|`[^`]+`|\*[^*\n]+\*)');
     int last = 0;
     for (final RegExpMatch m in tok.allMatches(raw)) {
       if (m.start > last) {
@@ -376,7 +544,18 @@ class _FormattedAssistantText extends StatelessWidget {
       if (g.startsWith('**') && g.endsWith('**')) {
         spans.add(TextSpan(
           text: g.substring(2, g.length - 2),
-          style: const TextStyle(fontWeight: FontWeight.w600, color: ChatbotColors.label),
+          style: (baseStyle ?? const TextStyle()).copyWith(
+            fontWeight: FontWeight.w600,
+            color: ChatbotColors.label,
+          ),
+        ));
+      } else if (g.startsWith('~~') && g.endsWith('~~')) {
+        spans.add(TextSpan(
+          text: g.substring(2, g.length - 2),
+          style: const TextStyle(
+            decoration: TextDecoration.lineThrough,
+            color: ChatbotColors.secondary,
+          ),
         ));
       } else if (g.startsWith('`') && g.endsWith('`')) {
         spans.add(TextSpan(

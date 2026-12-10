@@ -145,6 +145,7 @@ class _GrokComposerState extends State<GrokComposer> {
                     child: _HigAttachmentTile(
                       icon: Icons.photo_camera_outlined,
                       label: 'Câmera',
+                      accent: ChatbotColors.systemBlue,
                       onTap: () {
                         Navigator.pop(ctx);
                         widget.onPickCamera();
@@ -156,6 +157,7 @@ class _GrokComposerState extends State<GrokComposer> {
                     child: _HigAttachmentTile(
                       icon: Icons.photo_library_outlined,
                       label: 'Galeria',
+                      accent: ChatbotColors.thinkingAccent,
                       onTap: () {
                         Navigator.pop(ctx);
                         widget.onPickGallery();
@@ -167,6 +169,7 @@ class _GrokComposerState extends State<GrokComposer> {
                     child: _HigAttachmentTile(
                       icon: Icons.description_outlined,
                       label: 'Arquivos',
+                      accent: ChatbotColors.label,
                       onTap: () {
                         Navigator.pop(ctx);
                         widget.onPickFile();
@@ -266,6 +269,7 @@ class _GrokComposerState extends State<GrokComposer> {
               controller: widget.controller,
               minLines: 1,
               maxLines: 5,
+              keyboardAppearance: Brightness.dark,
               cursorColor: ChatbotColors.systemBlue,
               style: ChatbotType.body.copyWith(color: ChatbotColors.label),
               textInputAction: TextInputAction.send,
@@ -573,11 +577,13 @@ class _HigAttachmentTile extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onTap,
+    this.accent = ChatbotColors.label,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
+  final Color accent;
 
   @override
   Widget build(BuildContext context) {
@@ -587,17 +593,26 @@ class _HigAttachmentTile extends StatelessWidget {
       pressedScale: 0.96,
       hapticStyle: HigHaptic.light,
       child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 8),
+        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
         decoration: BoxDecoration(
           color: ChatbotColors.surfaceTertiary,
-          borderRadius: BorderRadius.circular(18),
+          borderRadius: BorderRadius.circular(20),
           border: Border.all(color: ChatbotColors.hairline, width: 0.5),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Icon(icon, color: ChatbotColors.label, size: 24),
-            const SizedBox(height: 8),
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: accent.withAlpha(28),
+                shape: BoxShape.circle,
+                border: Border.all(color: accent.withAlpha(65), width: 0.5),
+              ),
+              child: Icon(icon, color: accent, size: 22),
+            ),
+            const SizedBox(height: 10),
             Text(
               label,
               maxLines: 1,

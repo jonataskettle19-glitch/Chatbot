@@ -245,7 +245,14 @@ class AppleSlidingPillToggle extends StatelessWidget {
                       decoration: BoxDecoration(
                         color: ChatbotColors.surfaceHighlight,
                         borderRadius: BorderRadius.circular(11),
-                        border: Border.all(color: Colors.white.withAlpha(18), width: 0.5),
+                        border: Border.all(color: Colors.white.withAlpha(32), width: 0.5),
+                        boxShadow: <BoxShadow>[
+                          BoxShadow(
+                            color: Colors.black.withAlpha(70),
+                            blurRadius: 8,
+                            offset: const Offset(0, 2),
+                          ),
+                        ],
                       ),
                     ),
                   );
@@ -619,16 +626,27 @@ class _AppleSpringSheetBodyState extends State<_AppleSpringSheetBody>
           onVerticalDragStart: _onDragStart,
           onVerticalDragUpdate: _onDragUpdate,
           onVerticalDragEnd: _onDragEnd,
-          child: Material(
-            color: ChatbotColors.surfaceElevated,
-            shape: const RoundedRectangleBorder(
-              borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-              side: BorderSide(color: ChatbotColors.hairline, width: 0.5),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxHeight),
-              child: widget.child,
+          child: ClipRRect(
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+            child: Container(
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: <Color>[Color(0xFF202024), ChatbotColors.surfaceElevated],
+                ),
+                borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+                border: Border(
+                  top: BorderSide(color: ChatbotColors.specular, width: 0.65),
+                ),
+              ),
+              child: Material(
+                type: MaterialType.transparency,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: maxHeight),
+                  child: widget.child,
+                ),
+              ),
             ),
           ),
         ),

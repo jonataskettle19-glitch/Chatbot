@@ -410,19 +410,35 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
                     hapticStyle: HigHaptic.selection,
                     child: Container(
                       height: 36,
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      padding: const EdgeInsets.symmetric(horizontal: 13),
                       decoration: BoxDecoration(
                         color: ChatbotColors.surfaceElevated,
                         borderRadius: BorderRadius.circular(18),
                         border: Border.all(color: ChatbotColors.hairline, width: 0.5),
                       ),
-                      alignment: Alignment.center,
-                      child: Text(
-                        isClara ? 'Clara' : 'Lucas',
-                        style: ChatbotType.caption.copyWith(
-                          color: ChatbotColors.label,
-                          fontWeight: FontWeight.w600,
-                        ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          const Icon(
+                            Icons.record_voice_over_rounded,
+                            size: 14,
+                            color: ChatbotColors.thinkingAccent,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            isClara ? 'Clara' : 'Lucas',
+                            style: ChatbotType.caption.copyWith(
+                              color: ChatbotColors.label,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          const Icon(
+                            Icons.unfold_more_rounded,
+                            size: 14,
+                            color: ChatbotColors.secondary,
+                          ),
+                        ],
                       ),
                     ),
                   ),
@@ -465,30 +481,98 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
                       AnimatedBuilder(
                         animation: _orbCtrl,
                         builder: (BuildContext ctx, _) {
-                          final double pulse =
-                              1.0 + 0.08 * math.sin(_orbCtrl.value * math.pi * 2) + (_micLevel * 0.25);
-                          return Transform.scale(
-                            scale: pulse,
-                            child: Container(
-                              width: 176,
-                              height: 176,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                gradient: RadialGradient(
-                                  colors: <Color>[
-                                    ChatbotColors.thinkingAccent.withAlpha(220),
-                                    ChatbotColors.systemBlue.withAlpha(150),
-                                    ChatbotColors.systemBlue.withAlpha(20),
-                                  ],
-                                ),
-                                boxShadow: <BoxShadow>[
-                                  BoxShadow(
-                                    color: ChatbotColors.systemBlue.withAlpha(90),
-                                    blurRadius: 48,
-                                    spreadRadius: 6,
+                          final double phase = _orbCtrl.value * math.pi * 2;
+                          final double breathe = 1.0 + 0.055 * math.sin(phase) + (_micLevel * 0.22);
+                          final double haloScale = 1.08 + 0.14 * math.sin(phase + 0.8) + (_micLevel * 0.34);
+                          final Alignment specAlign = Alignment(
+                            -0.38 + 0.22 * math.cos(phase),
+                            -0.42 + 0.18 * math.sin(phase),
+                          );
+                          return SizedBox(
+                            width: 260,
+                            height: 260,
+                            child: Stack(
+                              alignment: Alignment.center,
+                              children: <Widget>[
+                                // Anel acústico externo reativo à amplitude da voz
+                                Transform.scale(
+                                  scale: haloScale,
+                                  child: Container(
+                                    width: 210,
+                                    height: 210,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: ChatbotColors.thinkingAccent.withAlpha(
+                                          (32 + _micLevel * 75).clamp(24, 110).round(),
+                                        ),
+                                        width: 1.0,
+                                      ),
+                                      gradient: RadialGradient(
+                                        colors: <Color>[
+                                          ChatbotColors.systemBlue.withAlpha(55),
+                                          ChatbotColors.thinkingAccent.withAlpha(18),
+                                          Colors.transparent,
+                                        ],
+                                        stops: const <double>[0.35, 0.72, 1.0],
+                                      ),
+                                    ),
                                   ),
-                                ],
-                              ),
+                                ),
+                                // Orbe Liquid Glass multicamada Apple OLED
+                                Transform.scale(
+                                  scale: breathe,
+                                  child: Container(
+                                    width: 176,
+                                    height: 176,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      gradient: RadialGradient(
+                                        center: specAlign,
+                                        radius: 0.92,
+                                        colors: <Color>[
+                                          Colors.white.withAlpha(235),
+                                          ChatbotColors.thinkingAccent.withAlpha(220),
+                                          ChatbotColors.systemBlue.withAlpha(205),
+                                          const Color(0xFF0A2A66).withAlpha(225),
+                                        ],
+                                        stops: const <double>[0.0, 0.28, 0.66, 1.0],
+                                      ),
+                                      border: Border.all(
+                                        color: Colors.white.withAlpha(90),
+                                        width: 0.8,
+                                      ),
+                                      boxShadow: <BoxShadow>[
+                                        BoxShadow(
+                                          color: ChatbotColors.systemBlue.withAlpha(115),
+                                          blurRadius: 52,
+                                          spreadRadius: 6,
+                                        ),
+                                        BoxShadow(
+                                          color: ChatbotColors.thinkingAccent.withAlpha(52),
+                                          blurRadius: 24,
+                                          spreadRadius: -2,
+                                        ),
+                                      ],
+                                    ),
+                                    child: Container(
+                                      margin: const EdgeInsets.all(14),
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        gradient: LinearGradient(
+                                          begin: Alignment.topLeft,
+                                          end: Alignment.bottomRight,
+                                          colors: <Color>[
+                                            Colors.white.withAlpha(72),
+                                            Colors.transparent,
+                                            ChatbotColors.thinkingAccent.withAlpha(36),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           );
                         },
@@ -550,20 +634,22 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
               ),
             ),
 
-            // 3 controles inferiores simétricos (56×56 pt Apple HIG)
+            // 3 controles inferiores simétricos com rótulos limpos (58×58 pt Apple HIG)
             Padding(
-              padding: const EdgeInsets.fromLTRB(32, 0, 32, 24),
+              padding: const EdgeInsets.fromLTRB(28, 0, 28, 22),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: <Widget>[
                   _LiveCircleAction(
                     icon: _cameraOn ? Icons.videocam_rounded : Icons.videocam_off_outlined,
+                    label: 'Câmera',
                     tooltip: _cameraOn ? 'Desligar câmera' : 'Ligar câmera',
                     active: _cameraOn,
                     onTap: () => unawaited(_toggleCamera()),
                   ),
                   _LiveCircleAction(
                     icon: _micMuted ? Icons.mic_off_rounded : Icons.mic_rounded,
+                    label: _micMuted ? 'Mudo' : 'Microfone',
                     tooltip: _micMuted ? 'Ativar microfone' : 'Silenciar microfone',
                     active: !_micMuted,
                     onTap: () {
@@ -573,6 +659,7 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
                   ),
                   _LiveCircleAction(
                     icon: Icons.close_rounded,
+                    label: 'Encerrar',
                     tooltip: 'Encerrar modo ao vivo',
                     danger: true,
                     onTap: () => unawaited(_closeLiveSession(popScreen: true)),
@@ -590,6 +677,7 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
 class _LiveCircleAction extends StatelessWidget {
   const _LiveCircleAction({
     required this.icon,
+    required this.label,
     required this.tooltip,
     required this.onTap,
     this.active = false,
@@ -597,6 +685,7 @@ class _LiveCircleAction extends StatelessWidget {
   });
 
   final IconData icon;
+  final String label;
   final String tooltip;
   final VoidCallback onTap;
   final bool active;
@@ -612,22 +701,35 @@ class _LiveCircleAction extends StatelessWidget {
         : (active ? ChatbotColors.pillInk : ChatbotColors.label);
     return Tooltip(
       message: tooltip,
-      child: SpringPressable(
-        onTap: onTap,
-        semanticLabel: tooltip,
-        hapticStyle: danger ? HigHaptic.medium : HigHaptic.light,
-        child: Container(
-          width: 58,
-          height: 58,
-          decoration: BoxDecoration(
-            color: bg,
-            shape: BoxShape.circle,
-            border: danger || active
-                ? null
-                : Border.all(color: ChatbotColors.hairline, width: 0.6),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          SpringPressable(
+            onTap: onTap,
+            semanticLabel: tooltip,
+            hapticStyle: danger ? HigHaptic.medium : HigHaptic.light,
+            child: Container(
+              width: 58,
+              height: 58,
+              decoration: BoxDecoration(
+                color: bg,
+                shape: BoxShape.circle,
+                border: danger || active
+                    ? null
+                    : Border.all(color: ChatbotColors.hairline, width: 0.6),
+              ),
+              child: Icon(icon, size: 25, color: fg),
+            ),
           ),
-          child: Icon(icon, size: 25, color: fg),
-        ),
+          const SizedBox(height: 8),
+          Text(
+            label,
+            style: ChatbotType.caption.copyWith(
+              color: danger ? ChatbotColors.danger : ChatbotColors.secondary,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
       ),
     );
   }

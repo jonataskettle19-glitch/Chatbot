@@ -43,11 +43,13 @@ abstract class PcmSink {
 class NativeHiFiPcmSink implements PcmSink {
   static const MethodChannel _channel = MethodChannel('com.chatbot/hifi_audio');
 
-  bool get _isAndroid => defaultTargetPlatform == TargetPlatform.android;
+  bool get _isNativeSupported =>
+      defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS;
 
   @override
   Future<void> open(int sampleRate) async {
-    if (!_isAndroid) return;
+    if (!_isNativeSupported) return;
     await _channel.invokeMethod<void>('open', <String, Object?>{
       'sampleRate': sampleRate,
       'channelCount': 1,
@@ -56,7 +58,7 @@ class NativeHiFiPcmSink implements PcmSink {
 
   @override
   Future<void> write(Uint8List pcm) async {
-    if (!_isAndroid) return;
+    if (!_isNativeSupported) return;
     final Uint8List exact = (pcm.offsetInBytes == 0 && pcm.lengthInBytes == pcm.buffer.lengthInBytes)
         ? pcm
         : Uint8List.fromList(pcm);
@@ -65,13 +67,13 @@ class NativeHiFiPcmSink implements PcmSink {
 
   @override
   Future<void> flushImmediate() async {
-    if (!_isAndroid) return;
+    if (!_isNativeSupported) return;
     await _channel.invokeMethod<void>('flushImmediate');
   }
 
   @override
   Future<void> close() async {
-    if (!_isAndroid) return;
+    if (!_isNativeSupported) return;
     await _channel.invokeMethod<void>('close');
   }
 }

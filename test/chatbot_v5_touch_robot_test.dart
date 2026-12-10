@@ -14,6 +14,7 @@ import 'package:chatbot/screens/chatbot_home_screen.dart';
 import 'package:chatbot/services/chatbot_api.dart';
 import 'package:chatbot/theme/chatbot_motion.dart';
 import 'package:chatbot/theme/chatbot_tokens.dart';
+import 'package:chatbot/widgets/chat_message_bubble.dart';
 
 class _FakePcmSink implements PcmSink {
   int openedRate = 0;
@@ -347,6 +348,36 @@ void main() {
       await tester.tap(find.byKey(const ValueKey<String>('floating-voice-pause-btn')));
       await tester.pump();
       expect(find.byKey(const ValueKey<String>('floating-voice-pause-btn')), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Markdown completo renderiza títulos, listas, citações e código em streaming sem hashes crus',
+        (WidgetTester tester) async {
+      final ChatMessage mdMsg = ChatMessage(
+        id: 'md-1',
+        isUser: false,
+        text: '### Síntese Direta\n\n1. **Primeiro ponto** com `código`\n- Bullet limpo\n> Citação Apple\n---\n```dart\nfinal x = 42;',
+        isStreaming: false,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ChatMessageBubble(message: mdMsg),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('###'), findsNothing);
+      expect(find.textContaining('Síntese Direta'), findsOneWidget);
+      expect(find.textContaining('Primeiro ponto'), findsOneWidget);
+      expect(find.textContaining('Bullet limpo'), findsOneWidget);
+      expect(find.textContaining('Citação Apple'), findsOneWidget);
+      expect(find.text('dart'), findsOneWidget);
+      expect(find.textContaining('final x = 42;'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   });
