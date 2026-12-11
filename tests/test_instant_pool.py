@@ -74,8 +74,9 @@ def test_chat_transcribe_synthesize_routes(monkeypatch: pytest.MonkeyPatch) -> N
 
     h = client.get("/health")
     assert h.status_code == 200
-    assert h.json()["version"] == "5.4.0"
+    assert h.json()["version"] == "5.5.0"
     assert h.json()["web_research"] is True
+    assert h.json()["streaming_tts"] is True
     assert h.json()["active"] is True
     assert "sk-nano-test" not in h.text
 

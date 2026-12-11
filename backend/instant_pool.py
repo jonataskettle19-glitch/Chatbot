@@ -75,12 +75,28 @@ def _get_shared_http_client() -> httpx.AsyncClient:
     loop_id = id(asyncio.get_running_loop())
     client = _SHARED_CLIENTS.get(loop_id)
     if client is None or client.is_closed:
+        use_h2 = False
+        try:
+            import h2  # type: ignore  # noqa: F401
+            use_h2 = True
+        except Exception:
+            use_h2 = False
         client = httpx.AsyncClient(
-            timeout=httpx.Timeout(120.0, connect=15.0, read=120.0),
-            limits=httpx.Limits(max_keepalive_connections=20, max_connections=40, keepalive_expiry=90.0),
+            http2=use_h2,
+            timeout=httpx.Timeout(120.0, connect=12.0, read=120.0),
+            limits=httpx.Limits(max_keepalive_connections=24, max_connections=48, keepalive_expiry=110.0),
         )
         _SHARED_CLIENTS[loop_id] = client
     return client
+
+
+async def prewarm_upstream_connection(cfg: PoolConfig) -> None:
+    """Aquece o socket TLS/HTTP2 com o NanoGPT em segundo plano (elimina handshake frio no 1º turno)."""
+    if not cfg.active:
+        return
+    with suppress(Exception):
+        client = _get_shared_http_client()
+        await client.get(f"{cfg.api_base}/models", timeout=4.0)
 
 
 @dataclass(frozen=True)
@@ -474,19 +490,21 @@ async def transcribe_instant_pool_pcm16(
     *,
     sample_rate: int = 16_000,
     language: str = "pt",
+    stt_model: str = "",
     raise_on_error: bool = False,
 ) -> str:
-    """Transcreve PCM16 100% na nuvem via NanoGPT Whisper-Large-V3."""
+    """Transcreve PCM16 100% na nuvem com baixa latência (Wizper/Whisper-Large-V3)."""
     if not pcm_bytes or len(pcm_bytes) < 1600 or not cfg.active:
         return ""
     wav_bytes = pcm16_to_wav_bytes(pcm_bytes, sample_rate=sample_rate)
     stt_url = f"{cfg.api_base}/audio/transcriptions"
-    model_name = os.environ.get("LLM_STT_MODEL", "Whisper-Large-V3" if cfg.provider == "nanogpt" else "whisper-1")
+    default_stt = "Whisper-Large-V3" if cfg.provider == "nanogpt" else "whisper-1"
+    model_name = stt_model.strip() or os.environ.get("LLM_STT_MODEL", default_stt).strip() or default_stt
     headers = {"Authorization": f"Bearer {cfg.api_key}"}
     files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
     data = {"model": model_name, "language": language}
     client = _get_shared_http_client()
-    resp = await client.post(stt_url, headers=headers, files=files, data=data, timeout=45.0)
+    resp = await client.post(stt_url, headers=headers, files=files, data=data, timeout=30.0)
     if resp.status_code != 200:
         if raise_on_error:
             raise RuntimeError(f"STT {cfg.short_label} HTTP {resp.status_code}: {resp.text[:200]}")
@@ -522,18 +540,22 @@ def build_adaptive_voice_instructions(text: str) -> str:
     )
 
 
-async def synthesize_nanogpt_expressive_pcm24k(
+async def stream_nanogpt_expressive_pcm24k(
     cfg: PoolConfig,
     text: str,
     *,
     voice: str = "fem",
     instructions: str = "",
-) -> bytes:
-    """Voz humana expressiva 100% na nuvem via NanoGPT `gpt-4o-mini-tts` (24 kHz PCM16 nativo)."""
+    tts_model: str = "",
+) -> AsyncIterator[bytes]:
+    """Streaming real chunk-a-chunk de PCM16 24 kHz via NanoGPT (`/audio/speech`, stream=True).
+
+    Envia pacotes de 4.800 bytes (~100 ms) assim que chegam da nuvem (zero espera pela frase inteira).
+    """
     cleaned = _MARKDOWN_CLEAN_RE.sub("", (text or "")).strip()
     if not cleaned or not cfg.api_key.strip():
-        return b""
-    tts_model = os.environ.get("LLM_TTS_MODEL", "gpt-4o-mini-tts").strip() or "gpt-4o-mini-tts"
+        return
+    chosen_model = tts_model.strip() or os.environ.get("LLM_TTS_MODEL", "gpt-4o-mini-tts").strip() or "gpt-4o-mini-tts"
     is_male = (voice or "").strip().lower() == "male"
     oai_voice = (
         os.environ.get("LLM_TTS_VOICE_MALE", "ash").strip()
@@ -547,31 +569,70 @@ async def synthesize_nanogpt_expressive_pcm24k(
         "Content-Type": "application/json",
     }
     payload: Dict[str, Any] = {
-        "model": tts_model,
+        "model": chosen_model,
         "input": cleaned[:3800],
         "text": cleaned[:3800],
         "voice": oai_voice,
-        "instructions": tone,
-        "speed": 1.0,
+        "speed": 1.04,
         "response_format": "pcm",
+        "stream": True,
     }
+    if "gpt-4o-mini-tts" in chosen_model.lower():
+        payload["instructions"] = tone
+
     client = _get_shared_http_client()
-    resp = await client.post(url, headers=headers, json=payload, timeout=45.0)
-    if resp.status_code != 200:
-        raise RuntimeError(f"NanoGPT TTS HTTP {resp.status_code}: {resp.text[:200]}")
-    raw = resp.content
-    ct = (resp.headers.get("content-type") or "").lower()
-    if not raw:
-        return b""
-    if "pcm" in ct or (
-        "mpeg" not in ct
-        and "mp3" not in ct
-        and "wav" not in ct
-        and "ogg" not in ct
-        and not raw.startswith((b"ID3", b"\xff\xf3", b"\xff\xfb", b"RIFF"))
+    async with client.stream("POST", url, headers=headers, json=payload, timeout=30.0) as resp:
+        if resp.status_code != 200:
+            err_body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+            raise RuntimeError(f"NanoGPT TTS HTTP {resp.status_code}: {err_body}")
+        ct = (resp.headers.get("content-type") or "").lower()
+        ct_encoded = any(k in ct for k in ("mpeg", "mp3", "wav", "ogg", "aac", "flac"))
+        encoded_buf = bytearray()
+        pcm_buf = bytearray()
+        inspected_header = False
+        is_pcm_stream = not ct_encoded
+
+        async for chunk in resp.aiter_bytes(chunk_size=4800):
+            if not chunk:
+                continue
+            if not inspected_header:
+                inspected_header = True
+                if chunk.startswith((b"ID3", b"\xff\xf3", b"\xff\xfb", b"RIFF", b"OggS")):
+                    is_pcm_stream = False
+            if is_pcm_stream:
+                pcm_buf.extend(chunk)
+                # Emite blocos alinhados em 2 bytes (int16) de 4.800 bytes (~100 ms) imediatamente!
+                while len(pcm_buf) >= 4800:
+                    yield bytes(pcm_buf[:4800])
+                    del pcm_buf[:4800]
+            else:
+                encoded_buf.extend(chunk)
+
+        if is_pcm_stream:
+            rem = len(pcm_buf) - (len(pcm_buf) % 2)
+            if rem > 0:
+                yield bytes(pcm_buf[:rem])
+        elif encoded_buf:
+            pcm = await asyncio.to_thread(_decode_audio_to_pcm24k, bytes(encoded_buf))
+            for off in range(0, len(pcm), 4800):
+                yield pcm[off : off + 4800]
+
+
+async def synthesize_nanogpt_expressive_pcm24k(
+    cfg: PoolConfig,
+    text: str,
+    *,
+    voice: str = "fem",
+    instructions: str = "",
+    tts_model: str = "",
+) -> bytes:
+    """Coleta síntese PCM16 24 kHz completa (usa o mesmo motor de streaming)."""
+    out = bytearray()
+    async for ch in stream_nanogpt_expressive_pcm24k(
+        cfg, text, voice=voice, instructions=instructions, tts_model=tts_model
     ):
-        return raw[: len(raw) - (len(raw) % 2)]
-    return await asyncio.to_thread(_decode_audio_to_pcm24k, raw)
+        out.extend(ch)
+    return bytes(out)
 
 
 async def synthesize_edge_fallback_pcm24k(text: str, voice: str = "fem") -> bytes:
@@ -582,7 +643,7 @@ async def synthesize_edge_fallback_pcm24k(text: str, voice: str = "fem") -> byte
     import edge_tts  # type: ignore
 
     edge_voice = "pt-BR-AntonioNeural" if (voice or "").strip().lower() == "male" else "pt-BR-FranciscaNeural"
-    comm = edge_tts.Communicate(cleaned, edge_voice, rate="+4%")
+    comm = edge_tts.Communicate(cleaned, edge_voice, rate="+6%")
     mp3_buf = bytearray()
     async for chunk in comm.stream():
         if chunk.get("type") == "audio":
@@ -592,22 +653,49 @@ async def synthesize_edge_fallback_pcm24k(text: str, voice: str = "fem") -> byte
     return await asyncio.to_thread(_decode_audio_to_pcm24k, bytes(mp3_buf))
 
 
+async def stream_instant_pool_pcm24k(
+    cfg: PoolConfig,
+    text: str,
+    *,
+    voice: str = "fem",
+    instructions: str = "",
+    tts_model: str = "",
+) -> AsyncIterator[bytes]:
+    """Streaming de voz expressiva na nuvem com TTFA mínimo (NanoGPT streaming -> fallback Edge-TTS)."""
+    cleaned = _MARKDOWN_CLEAN_RE.sub("", (text or "")).strip()
+    if not cleaned:
+        return
+    if cfg.active and cfg.provider == "nanogpt":
+        emitted = False
+        try:
+            async for ch in stream_nanogpt_expressive_pcm24k(
+                cfg, cleaned, voice=voice, instructions=instructions, tts_model=tts_model
+            ):
+                if ch:
+                    emitted = True
+                    yield ch
+            if emitted:
+                return
+        except Exception:
+            if emitted:
+                return
+    pcm = await synthesize_edge_fallback_pcm24k(cleaned, voice=voice)
+    for off in range(0, len(pcm), 4800):
+        yield pcm[off : off + 4800]
+
+
 async def synthesize_instant_pool_pcm24k(
     cfg: PoolConfig,
     text: str,
     *,
     voice: str = "fem",
     instructions: str = "",
+    tts_model: str = "",
 ) -> bytes:
     """Sintetiza voz humana expressiva na nuvem (gpt-4o-mini-tts no NanoGPT -> fallback Edge-TTS)."""
-    cleaned = _MARKDOWN_CLEAN_RE.sub("", (text or "")).strip()
-    if not cleaned:
-        return b""
-    if cfg.active and cfg.provider == "nanogpt":
-        with suppress(Exception):
-            pcm = await synthesize_nanogpt_expressive_pcm24k(
-                cfg, cleaned, voice=voice, instructions=instructions
-            )
-            if pcm:
-                return pcm
-    return await synthesize_edge_fallback_pcm24k(cleaned, voice=voice)
+    out = bytearray()
+    async for ch in stream_instant_pool_pcm24k(
+        cfg, text, voice=voice, instructions=instructions, tts_model=tts_model
+    ):
+        out.extend(ch)
+    return bytes(out)

@@ -102,6 +102,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   Timer? _dictationClockTimer;
   Timer? _speakCompleteTimer;
   Timer? _streamFlushTimer;
+  Timer? _keepAliveTimer;
+  bool _autoSpeakFirstClauseSent = false;
   final StringBuffer _pendingThinkBuf = StringBuffer();
   final StringBuffer _pendingTextBuf = StringBuffer();
   final BytesBuilder _dictationPcm = BytesBuilder(copy: false);
@@ -144,12 +146,18 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     if (widget.autoCheckCloud && mounted) {
       final ChatbotCloudStatus st = await ChatbotApiClient.checkStatus(_settings.serverUrl);
       if (mounted) setState(() => _cloudOnline = st.online);
+      _keepAliveTimer?.cancel();
+      _keepAliveTimer = Timer.periodic(const Duration(seconds: 25), (_) {
+        if (mounted) unawaited(ChatbotApiClient.prewarmConnection(_settings.serverUrl));
+      });
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+    if (state == AppLifecycleState.resumed && widget.autoCheckCloud) {
+      unawaited(ChatbotApiClient.prewarmConnection(_settings.serverUrl));
+    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
       if (_isDictating) unawaited(_cancelDictation());
     }
   }
@@ -163,6 +171,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _dictationClockTimer?.cancel();
     _speakCompleteTimer?.cancel();
     _streamFlushTimer?.cancel();
+    _keepAliveTimer?.cancel();
     unawaited(_dictationRecorder.dispose());
     unawaited(_ttsPlayer.dispose());
     _controller.dispose();
@@ -754,6 +763,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _autoSpeakActive = true;
     _autoSpeakDraining = false;
     _autoSpeakStreamEnded = false;
+    _autoSpeakFirstClauseSent = false;
     _autoSpeakBuf = '';
     _autoSpeakQueue.clear();
     _ttsPlayer.warmUp();
@@ -779,19 +789,29 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   void _enqueueAutoSpeakDelta(String delta) {
     if (!_autoSpeakActive || delta.isEmpty) return;
     _autoSpeakBuf += delta;
-    final RegExp splitter = RegExp(r'([.!?;:\n]+)\s*');
+    final RegExp firstSplitter = RegExp(r'([,.!?;:—\n]+)\s*');
+    final RegExp nextSplitter = RegExp(r'([.!?;:\n]+)\s*');
     while (true) {
       int chosenCut = -1;
+      final RegExp splitter = _autoSpeakFirstClauseSent ? nextSplitter : firstSplitter;
+      final int minLen = _autoSpeakFirstClauseSent ? 20 : 12;
       for (final RegExpMatch m in splitter.allMatches(_autoSpeakBuf)) {
         final String cand = _autoSpeakBuf.substring(0, m.end).trim();
-        if (cand.length >= 24 || m.group(1)!.contains('\n')) {
+        if (cand.length >= minLen || m.group(1)!.contains('\n')) {
           chosenCut = m.end;
           break;
         }
       }
+      if (chosenCut < 0 && !_autoSpeakFirstClauseSent && _autoSpeakBuf.trim().length >= 42) {
+        final int sp = _autoSpeakBuf.lastIndexOf(' ', 44);
+        if (sp >= 18) chosenCut = sp + 1;
+      }
       if (chosenCut < 0) break;
       final String seg = _autoSpeakBuf.substring(0, chosenCut).trim();
-      if (seg.isNotEmpty) _autoSpeakQueue.add(seg);
+      if (seg.isNotEmpty) {
+        _autoSpeakQueue.add(seg);
+        _autoSpeakFirstClauseSent = true;
+      }
       _autoSpeakBuf = _autoSpeakBuf.substring(chosenCut);
     }
     if (_autoSpeakQueue.isNotEmpty && !_autoSpeakDraining) {

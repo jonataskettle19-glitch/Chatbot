@@ -62,6 +62,8 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
   int _activeTurnId = 0;
   int _minAcceptedTurnId = 0;
   DateTime _lastBargeIn = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastSpeechTx = DateTime.fromMillisecondsSinceEpoch(0);
+  final List<Uint8List> _preRollChunks = <Uint8List>[];
 
   @override
   void initState() {
@@ -259,17 +261,31 @@ class _ChatbotLiveScreenState extends State<ChatbotLiveScreen>
       // Barge-in 0ms: interrompe fala da IA instantaneamente quando o usuário começa a falar.
       if (_player.isSpeaking &&
           isVoiceBargeInChunk(stats) &&
-          DateTime.now().difference(_lastBargeIn) > const Duration(milliseconds: 500)) {
+          DateTime.now().difference(_lastBargeIn) > const Duration(milliseconds: 450)) {
         _lastBargeIn = DateTime.now();
         _minAcceptedTurnId = _activeTurnId + 1;
         _player.flushImmediate();
         _sendWs(<String, Object?>{'type': 'barge_in'});
         setState(() => _statusText = 'Ouvindo você');
       }
-      _sendWs(<String, Object?>{
-        'type': 'audio_chunk',
-        'data': base64Encode(pcm),
-      });
+      // Energy gate com pre-roll (~240 ms) e hangover (520 ms): evita saturar WS com silêncio puro
+      final DateTime now = DateTime.now();
+      final bool hasVoice = stats.rms >= 0.018;
+      if (hasVoice) {
+        if (now.difference(_lastSpeechTx) > const Duration(milliseconds: 520)) {
+          for (final Uint8List pre in _preRollChunks) {
+            _sendWs(<String, Object?>{'type': 'audio_chunk', 'data': base64Encode(pre)});
+          }
+          _preRollChunks.clear();
+        }
+        _lastSpeechTx = now;
+        _sendWs(<String, Object?>{'type': 'audio_chunk', 'data': base64Encode(pcm)});
+      } else if (now.difference(_lastSpeechTx) <= const Duration(milliseconds: 520)) {
+        _sendWs(<String, Object?>{'type': 'audio_chunk', 'data': base64Encode(pcm)});
+      } else {
+        _preRollChunks.add(pcm);
+        if (_preRollChunks.length > 6) _preRollChunks.removeAt(0);
+      }
     });
   }
 

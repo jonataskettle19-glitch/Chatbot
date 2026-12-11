@@ -66,6 +66,10 @@ void main() {
     _mockNativeChannels();
   });
 
+  tearDown(() {
+    ChatbotApiClient.closeSharedClient();
+  });
+
   group('Audio Hi-Fi & Barge-In 0ms', () {
     test('HiFiStreamPlayer 24kHz controla remainingPlayback e zera buffer no flushImmediate', () async {
       final _FakePcmSink sink = _FakePcmSink();
@@ -258,6 +262,7 @@ void main() {
       addTearDown(() => srv.close(force: true));
 
       srv.listen((HttpRequest req) async {
+        req.response.persistentConnection = false;
         if (req.uri.path == '/chat/stream') {
           final String body = await utf8.decoder.bind(req).join();
           final Map<String, dynamic> decoded = (jsonDecode(body) as Map).cast<String, dynamic>();
@@ -352,6 +357,7 @@ void main() {
       await tester.tap(find.byKey(const ValueKey<String>('floating-voice-pause-btn')));
       await tester.pump();
       expect(find.byKey(const ValueKey<String>('floating-voice-pause-btn')), findsNothing);
+      ChatbotApiClient.closeSharedClient();
       expect(tester.takeException(), isNull);
     });
 
@@ -424,6 +430,7 @@ void main() {
       addTearDown(() => srv.close(force: true));
 
       srv.listen((HttpRequest req) async {
+        req.response.persistentConnection = false;
         if (req.uri.path == '/chat/stream') {
           final String body = await utf8.decoder.bind(req).join();
           final Map<String, dynamic> decoded = (jsonDecode(body) as Map).cast<String, dynamic>();
@@ -538,6 +545,7 @@ void main() {
       await tester.tap(userCopyFinder);
       await tester.pump();
       expect(copiedClipboard, 'Meu prompt exato sobre Matter of Dhanasar');
+      ChatbotApiClient.closeSharedClient();
       expect(tester.takeException(), isNull);
     });
   });

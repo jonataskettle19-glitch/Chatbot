@@ -396,10 +396,33 @@ async function speakTextViaCloud(text, btn) {
       body: JSON.stringify({ text, voice: state.voice }),
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const buf = await resp.arrayBuffer();
-    if (state.speakingBtn !== btn) return;
-    player.enqueuePcm16Bytes(new Uint8Array(buf));
-    syncFloatingPauseUi();
+    if (resp.body && resp.body.getReader) {
+      const reader = resp.body.getReader();
+      let carry = new Uint8Array(0);
+      while (true) {
+        const { value, done } = await reader.read();
+        if (state.speakingBtn !== btn) {
+          reader.cancel().catch(() => {});
+          return;
+        }
+        if (done) break;
+        if (!value || !value.length) continue;
+        const merged = new Uint8Array(carry.length + value.length);
+        merged.set(carry, 0);
+        merged.set(value, carry.length);
+        const evenLen = merged.length - (merged.length % 2);
+        if (evenLen > 0) {
+          player.enqueuePcm16Bytes(merged.subarray(0, evenLen));
+          syncFloatingPauseUi();
+        }
+        carry = merged.subarray(evenLen);
+      }
+    } else {
+      const buf = await resp.arrayBuffer();
+      if (state.speakingBtn !== btn) return;
+      player.enqueuePcm16Bytes(new Uint8Array(buf));
+      syncFloatingPauseUi();
+    }
   } catch {
     clearActiveSpeakButton();
     syncFloatingPauseUi();
@@ -680,7 +703,7 @@ async function startHandsFreeLoop() {
         state.fallbackChunks.push(new Float32Array(input));
       } else if (state.fallbackSpeechStarted) {
         state.fallbackChunks.push(new Float32Array(input));
-        if (now - state.fallbackLastVoiceMs >= 750) {
+        if (now - state.fallbackLastVoiceMs >= 380) {
           const total = state.fallbackChunks.reduce((n, a) => n + a.length, 0);
           const merged = new Float32Array(total);
           let at = 0;

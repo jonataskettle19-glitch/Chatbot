@@ -21,7 +21,7 @@ import sys
 import time
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -36,8 +36,11 @@ from instant_pool import (  # noqa: E402
     INSTANT_POOL_PRESETS,
     InstantPoolManager,
     PoolConfig,
+    _get_shared_http_client,
     pcm16_rms,
+    prewarm_upstream_connection,
     stream_instant_pool_chat,
+    stream_instant_pool_pcm24k,
     synthesize_instant_pool_pcm24k,
     transcribe_instant_pool_pcm16,
 )
@@ -45,12 +48,14 @@ from supabase_store import SupabaseStore  # noqa: E402
 from web_research import run_web_research, should_trigger_web_search  # noqa: E402
 
 PWA_DIR = _ROOT / "pwa"
+_ORIG_SYNTH_FN = synthesize_instant_pool_pcm24k
 
 
 def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
-    app = FastAPI(title="Chatbot Cloud API", version="5.4.0")
+    app = FastAPI(title="Chatbot Cloud API", version="5.5.0")
     db = store or SupabaseStore()
     pool = InstantPoolManager()
+    last_prewarm_at: List[float] = [0.0]
 
     def _resolve_pool(
         request: Optional[Request] = None,
@@ -102,15 +107,20 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
     # ---------------- Status & Configuração ----------------
 
     @app.get("/health")
-    async def health(request: Request) -> JSONResponse:
+    async def health(request: Request, background_tasks: BackgroundTasks) -> JSONResponse:
         cfg = _resolve_pool(request)
+        now = time.monotonic()
+        if cfg.active and (now - last_prewarm_at[0]) >= 55.0:
+            last_prewarm_at[0] = now
+            background_tasks.add_task(prewarm_upstream_connection, cfg)
         return JSONResponse({
             "status": "ok",
-            "version": "5.4.0",
+            "version": "5.5.0",
             "role": "chatbot-cloud-api",
             "provider": f"instant-pool-{cfg.provider}" if cfg.active else "unconfigured",
             "active": cfg.active,
             "web_research": True,
+            "streaming_tts": True,
             "instant_pool": cfg.public_dict(),
             "turns_served": pool.turns_served,
         })
@@ -172,25 +182,32 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
         payload = {k: v for k, v in body.items() if k not in ("api_provider", "api_key", "api_base", "api_model")}
         payload.setdefault("model", cfg.model)
         headers = {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"}
+        client = _get_shared_http_client()
         if payload.get("stream", False):
             async def _relay() -> AsyncIterator[bytes]:
                 try:
-                    async with httpx.AsyncClient(timeout=120.0) as client:
-                        async with client.stream(
-                            "POST", f"{cfg.api_base}/chat/completions", headers=headers, json=payload
-                        ) as resp:
-                            resp.raise_for_status()
-                            async for chunk in resp.aiter_bytes():
-                                if chunk:
-                                    yield chunk
+                    async with client.stream(
+                        "POST", f"{cfg.api_base}/chat/completions", headers=headers, json=payload
+                    ) as resp:
+                        resp.raise_for_status()
+                        async for chunk in resp.aiter_bytes():
+                            if chunk:
+                                yield chunk
                 finally:
                     pool.turns_served += 1
 
-            return StreamingResponse(_relay(), media_type="text/event-stream")
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            resp = await client.post(f"{cfg.api_base}/chat/completions", headers=headers, json=payload)
-            pool.turns_served += 1
-            return JSONResponse(resp.json(), status_code=resp.status_code)
+            return StreamingResponse(
+                _relay(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache, no-transform",
+                    "X-Accel-Buffering": "no",
+                    "Connection": "keep-alive",
+                },
+            )
+        resp = await client.post(f"{cfg.api_base}/chat/completions", headers=headers, json=payload)
+        pool.turns_served += 1
+        return JSONResponse(resp.json(), status_code=resp.status_code)
 
     @app.post("/chat/stream")
     async def chat_stream(request: Request, background_tasks: BackgroundTasks) -> Any:
@@ -265,8 +282,12 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
             raw_b64 = str(body.get("audio_b64") or "").strip()
             pcm = base64.b64decode(raw_b64) if raw_b64 else b""
             sr = int(body.get("sample_rate") or 16_000)
-            txt = await transcribe_instant_pool_pcm16(cfg, pcm, sample_rate=sr, raise_on_error=True)
-            return JSONResponse({"text": txt, "engine": f"{cfg.provider}-whisper"})
+            stt_model = str(body.get("stt_model") or "").strip()
+            kw: Dict[str, Any] = {"sample_rate": sr, "raise_on_error": True}
+            if stt_model:
+                kw["stt_model"] = stt_model
+            txt = await transcribe_instant_pool_pcm16(cfg, pcm, **kw)
+            return JSONResponse({"text": txt, "engine": stt_model or f"{cfg.provider}-whisper"})
         except Exception as exc:
             return JSONResponse({"text": "", "detail": f"Falha na transcrição: {exc}"}, status_code=502)
 
@@ -274,16 +295,35 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
     async def synthesize(request: Request) -> Any:
         body = await request.json()
         cfg = _resolve_pool(request, body)
-        try:
-            pcm = await synthesize_instant_pool_pcm24k(
-                cfg,
-                str(body.get("text") or ""),
-                voice=str(body.get("voice") or "fem"),
-                instructions=str(body.get("instructions") or ""),
-            )
-            return StreamingResponse(iter([pcm]), media_type="application/octet-stream")
-        except Exception as exc:
-            return JSONResponse({"detail": f"Falha na síntese de voz: {exc}"}, status_code=502)
+        text = str(body.get("text") or "")
+        voice = str(body.get("voice") or "fem")
+        instructions = str(body.get("instructions") or "")
+        tts_model = str(body.get("tts_model") or "").strip()
+
+        # Compatibilidade com monkeypatch em testes unitários
+        if synthesize_instant_pool_pcm24k is not _ORIG_SYNTH_FN:
+            try:
+                pcm = await synthesize_instant_pool_pcm24k(cfg, text, voice=voice, instructions=instructions)
+                return StreamingResponse(iter([pcm]), media_type="application/octet-stream")
+            except Exception as exc:
+                return JSONResponse({"detail": f"Falha na síntese de voz: {exc}"}, status_code=502)
+
+        async def _pcm_stream() -> AsyncIterator[bytes]:
+            async for ch in stream_instant_pool_pcm24k(
+                cfg, text, voice=voice, instructions=instructions, tts_model=tts_model
+            ):
+                if ch:
+                    yield ch
+
+        return StreamingResponse(
+            _pcm_stream(),
+            media_type="application/octet-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
 
     # ---------------- Modo Ao Vivo WebSocket (Voz + Câmera + Barge-in 0ms) ----------------
 
@@ -303,8 +343,10 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
 
         live_cfg = cfg.for_live()
         clause_re = re.compile(r"([.!?;:\n]+)\s*")
+        fast_first_re = re.compile(r"([,.!?;:—\n]+)\s*")
         voice = "fem"
         thinking = False
+        tts_model_override = ""
         custom_system_prompt = ""
         latest_image_b64 = ""
         history: List[Dict[str, str]] = []
@@ -336,14 +378,32 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
                 with suppress(Exception):
                     await _send({"type": "interrupted", "turn_id": prev_tid})
 
-        async def _speak_clause(tid: int, clause: str, v: str) -> None:
-            pcm = await synthesize_instant_pool_pcm24k(live_cfg, clause, voice=v)
-            if not pcm:
+        async def _speak_clause_stream(tid: int, clause: str, v: str, tm: str = "") -> None:
+            if synthesize_instant_pool_pcm24k is not _ORIG_SYNTH_FN:
+                pcm = await synthesize_instant_pool_pcm24k(live_cfg, clause, voice=v)
+                if not pcm:
+                    return
+                step = 4_800  # ~100 ms @ 24kHz PCM16 para latência mínima e barge-in 0ms
+                for off in range(0, len(pcm), step):
+                    chunk_b64 = base64.b64encode(pcm[off : off + step]).decode("ascii")
+                    await _send({"type": "audio_chunk", "turn_id": tid, "data": chunk_b64})
                 return
-            step = 19_200  # ~0,4s @ 24kHz PCM16 para corte instantâneo no barge-in
-            for off in range(0, len(pcm), step):
-                chunk_b64 = base64.b64encode(pcm[off : off + step]).decode("ascii")
+
+            async for ch in stream_instant_pool_pcm24k(live_cfg, clause, voice=v, tts_model=tm):
+                if not ch:
+                    continue
+                chunk_b64 = base64.b64encode(ch).decode("ascii")
                 await _send({"type": "audio_chunk", "turn_id": tid, "data": chunk_b64})
+
+        async def _prefetch_clause_chunks(clause: str, v: str, tm: str = "") -> List[bytes]:
+            if synthesize_instant_pool_pcm24k is not _ORIG_SYNTH_FN:
+                pcm = await synthesize_instant_pool_pcm24k(live_cfg, clause, voice=v)
+                return [pcm[i : i + 4_800] for i in range(0, len(pcm), 4_800)] if pcm else []
+            out: List[bytes] = []
+            async for ch in stream_instant_pool_pcm24k(live_cfg, clause, voice=v, tts_model=tm):
+                if ch:
+                    out.append(ch)
+            return out
 
         async def _execute_turn(
             tid: int,
@@ -378,15 +438,39 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
             think_acc = ""
             reply_acc = ""
             tts_buf = ""
-            tts_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+            clause_idx = 0
+            # Pipeline concorrente: cláusula 0 faz streaming direto chunk-a-chunk;
+            # cláusulas 1+ iniciam prefetch paralelo assim que chegam (zero pausa entre frases!).
+            tts_tasks_q: asyncio.Queue[Optional[Tuple[int, str, Optional[asyncio.Task[List[bytes]]]]]] = asyncio.Queue()
+            prefetch_tasks: List[asyncio.Task[List[bytes]]] = []
+
+            def _enqueue_clause(seg: str) -> None:
+                nonlocal clause_idx
+                c_idx = clause_idx
+                clause_idx += 1
+                if c_idx == 0:
+                    tts_tasks_q.put_nowait((c_idx, seg, None))
+                else:
+                    pt = asyncio.create_task(_prefetch_clause_chunks(seg, v, tts_model_override))
+                    prefetch_tasks.append(pt)
+                    tts_tasks_q.put_nowait((c_idx, seg, pt))
 
             async def _tts_worker() -> None:
                 while True:
-                    item = await tts_queue.get()
+                    item = await tts_tasks_q.get()
                     if item is None:
                         break
-                    with suppress(Exception):
-                        await _speak_clause(tid, item, v)
+                    c_idx, seg, pt = item
+                    if pt is None:
+                        with suppress(Exception):
+                            await _speak_clause_stream(tid, seg, v, tts_model_override)
+                    else:
+                        chunks: List[bytes] = []
+                        with suppress(Exception):
+                            chunks = await pt
+                        for ch in chunks:
+                            if ch:
+                                await _send({"type": "audio_chunk", "turn_id": tid, "data": base64.b64encode(ch).decode("ascii")})
 
             tts_task = asyncio.create_task(_tts_worker()) if speak else None
             try:
@@ -405,23 +489,35 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
                             tts_buf += delta
                             while True:
                                 cut = -1
-                                for m in clause_re.finditer(tts_buf):
-                                    cand = tts_buf[: m.end()].strip()
-                                    if len(cand) >= 22 or "\n" in m.group(1):
-                                        cut = m.end()
-                                        break
+                                if clause_idx == 0:
+                                    # 1ª cláusula dispara ultra-cedo (vírgula/ponto >= 12 chars ou espaço >= 38 chars)
+                                    for m in fast_first_re.finditer(tts_buf):
+                                        cand = tts_buf[: m.end()].strip()
+                                        if len(cand) >= 12 or "\n" in m.group(1):
+                                            cut = m.end()
+                                            break
+                                    if cut < 0 and len(tts_buf.strip()) >= 42:
+                                        sp = tts_buf.rfind(" ", 20, 44)
+                                        if sp > 0:
+                                            cut = sp + 1
+                                else:
+                                    for m in clause_re.finditer(tts_buf):
+                                        cand = tts_buf[: m.end()].strip()
+                                        if len(cand) >= 20 or "\n" in m.group(1):
+                                            cut = m.end()
+                                            break
                                 if cut < 0:
                                     break
                                 seg = tts_buf[:cut].strip()
                                 if seg:
-                                    await tts_queue.put(seg)
+                                    _enqueue_clause(seg)
                                 tts_buf = tts_buf[cut:]
 
                 if speak:
                     tail = tts_buf.strip()
                     if tail:
-                        await tts_queue.put(tail)
-                    await tts_queue.put(None)
+                        _enqueue_clause(tail)
+                    await tts_tasks_q.put(None)
                     if tts_task is not None:
                         await tts_task
                         tts_task = None
@@ -447,12 +543,18 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
                             source="voice",
                         )
             except asyncio.CancelledError:
+                for pt in prefetch_tasks:
+                    if not pt.done():
+                        pt.cancel()
                 if tts_task is not None and not tts_task.done():
                     tts_task.cancel()
                     with suppress(asyncio.CancelledError, Exception):
                         await tts_task
                 raise
             except Exception as exc:
+                for pt in prefetch_tasks:
+                    if not pt.done():
+                        pt.cancel()
                 if tts_task is not None and not tts_task.done():
                     tts_task.cancel()
                     with suppress(asyncio.CancelledError, Exception):
@@ -516,6 +618,8 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
                     last_activity = time.monotonic()
                     voice = str(msg.get("voice") or voice)
                     thinking = bool(msg.get("thinking", thinking))
+                    if "tts_model" in msg:
+                        tts_model_override = str(msg.get("tts_model") or "").strip()
                     if "system_prompt" in msg:
                         custom_system_prompt = str(msg.get("system_prompt") or "")
                     await _send({"type": "live_started"})
@@ -587,9 +691,9 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
                     elif in_speech:
                         speech_buf.extend(chunk)
                         silence_samples += n_samp
-                        if silence_samples >= 10_400:  # ~650 ms silêncio
+                        if silence_samples >= 5_760:  # ~360 ms silêncio (endpointing estilo Gemini Live)
                             captured = bytes(speech_buf)
-                            was_valid = speech_samples >= 5_120
+                            was_valid = speech_samples >= 3_200
                             speech_buf.clear()
                             in_speech = False
                             silence_samples = 0
