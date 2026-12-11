@@ -21,10 +21,11 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 import unicodedata
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -115,6 +116,35 @@ _ANTIBOT_MARKERS = (
 )
 
 
+_AUTHORITATIVE_DOMAINS = (
+    "uscis.gov", "travel.state.gov", "justice.gov", "dol.gov", "sec.gov", "federalregister.gov",
+    "gov.br", "planalto.gov.br", "stf.jus.br", "stj.jus.br", "bcb.gov.br", "ibge.gov.br",
+    "developer.apple.com", "apple.com", "nvidia.com", "openai.com", "anthropic.com", "ai.google.dev",
+    "nfl.com", "nba.com", "espn.com", "espn.com.br", "fifa.com", "ge.globo.com",
+    "reuters.com", "apnews.com", "bloomberg.com", "bbc.com", "ft.com", "wsj.com", "cnbc.com",
+    "arxiv.org", "nature.com", "science.org", "nih.gov", "ncbi.nlm.nih.gov", "who.int",
+    "github.com", "huggingface.co",
+)
+
+# Correções determinísticas de erros comuns de voz/digitação (antes mesmo do planejador LLM)
+_COMMON_TYPO_FIXES: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bvist[ov]?2n[iw]+w?\b", re.IGNORECASE), "visto EB-2 NIW"),
+    (re.compile(r"\beb\s*-?\s*2\s*-?\s*n[iw]*w\b", re.IGNORECASE), "EB-2 NIW"),
+    (re.compile(r"\bhabilidades?\s+w'?s\b", re.IGNORECASE), "EB-2 NIW habilidades extraordinárias"),
+    (re.compile(r"\bjansen\s+huang\b", re.IGNORECASE), "Jensen Huang"),
+    (re.compile(r"\bfundadodoe\b", re.IGNORECASE), "fundador"),
+    (re.compile(r"\bpesquisq\b", re.IGNORECASE), "pesquise"),
+    (re.compile(r"\brespota\b", re.IGNORECASE), "resposta"),
+)
+
+
+def normalize_prompt_typos(raw: str) -> str:
+    txt = raw or ""
+    for pat, repl in _COMMON_TYPO_FIXES:
+        txt = pat.sub(repl, txt)
+    return txt
+
+
 @dataclass
 class WebSource:
     title: str
@@ -123,13 +153,17 @@ class WebSource:
     snippet: str
     origin: str = "web"
     excerpt: str = ""
+    status: str = "found"  # 'found' | 'reading' | 'read'
+    official: bool = False
 
-    def to_public_dict(self) -> Dict[str, str]:
+    def to_public_dict(self) -> Dict[str, Any]:
         return {
             "title": self.title,
             "url": self.url,
             "domain": self.domain,
             "snippet": self.snippet[:260],
+            "status": self.status,
+            "official": self.official,
         }
 
 
@@ -140,25 +174,29 @@ class WebResearchResult:
     sources: List[WebSource] = field(default_factory=list)
     extra_snippets: List[Dict[str, str]] = field(default_factory=list)
     elapsed_ms: int = 0
+    intent: str = ""
+    planned_queries: List[str] = field(default_factory=list)
 
-    def public_sources(self) -> List[Dict[str, str]]:
+    def public_sources(self) -> List[Dict[str, Any]]:
         return [s.to_public_dict() for s in self.sources]
 
-    def format_context_block(self, *, max_chars: int = 7000) -> str:
+    def format_context_block(self, *, max_chars: int = 8500) -> str:
         if not self.sources and not self.extra_snippets:
             return ""
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        header_intent = f" — INTENÇÃO: {self.intent}" if self.intent else ""
         lines: List[str] = [
-            f"[PESQUISA WEB AO VIVO — DATA UTC: {today} — CONSULTA: \"{self.query}\" — {len(self.sources)} FONTES]",
-            "Sintetize os fatos abaixo com objetividade máxima e cite as fontes como [1], [2], etc. Não invente URLs nem fatos fora das fontes.",
+            f"[PESQUISA WEB AO VIVO — DATA UTC: {today} — CONSULTA: \"{self.query}\"{header_intent} — {len(self.sources)} FONTES]",
+            "Sintetize os fatos abaixo com precisão máxima, priorizando fontes oficiais e citando como [1], [2], etc. Nunca invente URLs nem misture assuntos fora das fontes.",
             "",
         ]
         total = sum(len(x) for x in lines)
-        per_src_cap = 950 if len(self.sources) > 6 else 1300
+        per_src_cap = 1050 if len(self.sources) > 6 else 1400
         for idx, src in enumerate(self.sources, start=1):
             body = src.excerpt.strip() if src.excerpt.strip() else src.snippet.strip()
+            off_tag = " [OFICIAL]" if src.official else ""
             block = (
-                f"[{idx}] {src.title} ({src.domain})\n"
+                f"[{idx}] {src.title} ({src.domain}){off_tag}\n"
                 f"URL: {src.url}\n"
                 f"Conteúdo: {body[:per_src_cap]}\n"
             )
@@ -186,7 +224,8 @@ def resolve_contextual_query(
     history: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, str]:
     """Resolve perguntas de continuação ('e aí cadê a resposta?', 'aprofunde') usando o histórico recente."""
-    query, lang = distill_search_query(raw_prompt)
+    normalized = normalize_prompt_typos(raw_prompt)
+    query, lang = distill_search_query(normalized)
     meaningful = [
         t for t in re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9._+-]*", query)
         if _ascii_fold(t) not in _STOPWORDS and _ascii_fold(t) not in _GENERIC_SEARCH_WORDS and len(t) >= 3
@@ -197,8 +236,8 @@ def resolve_contextual_query(
         for msg in reversed(history[-8:]):
             if not isinstance(msg, dict) or msg.get("role") != "user":
                 continue
-            prev_txt = str(msg.get("content") or "").strip()
-            if not prev_txt or prev_txt == raw_prompt:
+            prev_txt = normalize_prompt_typos(str(msg.get("content") or "").strip())
+            if not prev_txt or prev_txt == normalized:
                 continue
             pq, plang = distill_search_query(prev_txt)
             p_meaningful = [
@@ -707,124 +746,384 @@ async def _fetch_clean_page_excerpt(
         return ""
 
 
+def _is_official_domain(domain: str, planned_official: List[str]) -> bool:
+    d = (domain or "").lower().strip().removeprefix("www.")
+    if not d:
+        return False
+    for pd in planned_official:
+        p = (pd or "").lower().strip().removeprefix("www.")
+        if p and (d == p or d.endswith(f".{p}")):
+            return True
+    if d.endswith(".gov") or d.endswith(".gov.br") or d.endswith(".jus.br") or d.endswith(".edu"):
+        return True
+    return any(d == a or d.endswith(f".{a}") for a in _AUTHORITATIVE_DOMAINS)
+
+
+def _score_source_relevance(
+    src: WebSource,
+    *,
+    query_terms: List[str],
+    anchor_terms: List[str],
+    must_match: List[str],
+    official_domains: List[str],
+) -> int:
+    """Pontua relevância semântica estrita (0 = rejeita ruído fora do tema, ex: Copa do Mundo em busca EB-2 NIW)."""
+    hay = _ascii_fold(f"{src.title} {src.snippet} {src.domain} {src.url}")
+
+    def _matches(term: str) -> bool:
+        f = _ascii_fold(term).strip()
+        if len(f) < 2:
+            return False
+        if f in hay:
+            return True
+        if " " in f:
+            parts = [p for p in f.split() if len(p) >= 2]
+            if parts and all(p in hay for p in parts):
+                return True
+        if len(f) >= 6 and f[:5] in hay:
+            return True
+        return False
+
+    # 1. Filtro rígido semântico: se o planejador definiu must_match, a fonte PRECISA casar com o tema!
+    clean_must = [m for m in must_match if len(_ascii_fold(m).strip()) >= 2]
+    semantic_hits = 0
+    if clean_must:
+        semantic_hits = sum(1 for m in clean_must if _matches(m))
+        if semantic_hits == 0:
+            return 0
+    elif anchor_terms:
+        semantic_hits = sum(1 for a in anchor_terms if _matches(a))
+        if semantic_hits == 0:
+            return 0
+    else:
+        meaningful = [
+            t for t in query_terms
+            if _ascii_fold(t) not in _GENERIC_SEARCH_WORDS and len(_ascii_fold(t)) >= 3
+        ]
+        if meaningful:
+            semantic_hits = sum(1 for t in meaningful if _matches(t))
+            if semantic_hits == 0:
+                return 0
+        else:
+            semantic_hits = 1
+
+    # 2. Score de prioridade: relevância semântica + bônus forte para domínios oficiais/primários
+    score = semantic_hits * 4
+    d = src.domain.lower().removeprefix("www.")
+    if any(d == pd or d.endswith(f".{pd}") for pd in official_domains if pd):
+        score += 16
+        src.official = True
+    elif _is_official_domain(d, official_domains):
+        score += 9
+        src.official = True
+    if src.origin == "ddgs_official":
+        score += 8
+    elif src.origin in ("ddgs_news", "ddgs"):
+        score += 5
+    elif src.origin == "gnews":
+        score += 4
+    elif src.origin == "wiki":
+        score += 0
+    return score
+
+
+async def _plan_semantic_search(
+    raw_prompt: str,
+    *,
+    history: Optional[List[Dict[str, Any]]],
+    planner_fn: Optional[Callable[[str, str], Awaitable[Optional[Dict[str, Any]]]]],
+) -> Dict[str, Any]:
+    """Planejador semântico de busca via LLM rápido (26B-A4B MoE): corrige siglas/erros e define fontes oficiais."""
+    normalized = normalize_prompt_typos(raw_prompt)
+    fallback_q, fallback_lang = resolve_contextual_query(normalized, history=history)
+    if planner_fn is None or not normalized.strip():
+        return {
+            "intent": fallback_q,
+            "queries": [fallback_q] if fallback_q else [],
+            "official_domains": [],
+            "must_match": _extract_anchor_terms(fallback_q),
+            "lang": fallback_lang,
+        }
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    hist_lines: List[str] = []
+    if history:
+        for m in history[-4:]:
+            if not isinstance(m, dict):
+                continue
+            r = str(m.get("role") or "user")
+            c = str(m.get("content") or "").strip()[:240]
+            if c:
+                hist_lines.append(f"{r}: {c}")
+    hist_ctx = "\n".join(hist_lines)
+
+    sys_p = (
+        "Você é um planejador de buscas web de precisão cirúrgica. Responda APENAS um objeto JSON válido, sem texto extra.\n"
+        f"Data atual UTC: {today}.\n"
+        "Regras:\n"
+        "1. Entenda a intenção semântica REAL do usuário (corrija erros de transcrição/digitação usando o contexto, ex: 'Vistv2NW' -> 'visto EB-2 NIW', 'jansen huang' -> 'Jensen Huang').\n"
+        "2. Gere 2 a 3 consultas curtas e precisas em `queries` (use inglês na 1ª se as fontes oficiais primárias forem em inglês, e português na 2ª se útil).\n"
+        "3. Liste 1 a 3 domínios oficiais/autoritativos pertinentes ao tema em `official_domains` (ex: uscis.gov, travel.state.gov, nfl.com, nba.com, espn.com, sec.gov, developer.apple.com, gov.br, arxiv.org) ou [] se não houver.\n"
+        "4. Liste 3 a 6 termos-âncora obrigatórios em `must_match` (palavras ou siglas que uma fonte PRECISA conter para ser do mesmo assunto e bloquear resultados irrelevantes).\n"
+        'Formato exato: {"intent":"...","queries":["...","..."],"official_domains":["..."],"must_match":["..."],"lang":"pt"}'
+    )
+    user_p = f"Histórico recente:\n{hist_ctx}\n\nPergunta atual:\n{normalized}" if hist_ctx else f"Pergunta atual:\n{normalized}"
+    plan = await planner_fn(sys_p, user_p)
+    if not isinstance(plan, dict):
+        return {
+            "intent": fallback_q,
+            "queries": [fallback_q] if fallback_q else [],
+            "official_domains": [],
+            "must_match": _extract_anchor_terms(fallback_q),
+            "lang": fallback_lang,
+        }
+
+    raw_queries = plan.get("queries") or []
+    queries = [str(q).strip() for q in raw_queries if isinstance(q, str) and str(q).strip()][:3]
+    if not queries and fallback_q:
+        queries = [fallback_q]
+    raw_domains = plan.get("official_domains") or []
+    official_domains: List[str] = []
+    for d in raw_domains:
+        if isinstance(d, str):
+            clean_d = re.sub(r"^https?://", "", d.strip().lower()).split("/")[0].removeprefix("www.")
+            if "." in clean_d and len(clean_d) >= 4 and clean_d not in official_domains:
+                official_domains.append(clean_d)
+    raw_must = plan.get("must_match") or []
+    must_match = [str(m).strip() for m in raw_must if isinstance(m, str) and len(str(m).strip()) >= 2][:8]
+    intent = str(plan.get("intent") or (queries[0] if queries else fallback_q)).strip()[:120]
+    p_lang = str(plan.get("lang") or fallback_lang).strip().lower()
+    if p_lang not in ("pt", "en"):
+        p_lang = fallback_lang
+    return {
+        "intent": intent,
+        "queries": queries,
+        "official_domains": official_domains[:3],
+        "must_match": must_match,
+        "lang": p_lang,
+    }
+
+
 async def run_web_research(
     raw_prompt: str,
     *,
     max_results: int = 12,
-    read_pages: int = 6,
+    read_pages: int = 7,
     history: Optional[List[Dict[str, Any]]] = None,
+    planner_fn: Optional[Callable[[str, str], Awaitable[Optional[Dict[str, Any]]]]] = None,
+    on_progress: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
 ) -> WebResearchResult:
-    """Agente de pesquisa web em tempo real ($0,00): fan-out em 6 motores + leitura paralela de até 6 páginas."""
+    """Agente web semântico de precisão ($0,00): planejador LLM -> fan-out oficial/multi-motor -> leitura ao vivo."""
     t0 = time.perf_counter()
-    query, lang = resolve_contextual_query(raw_prompt, history=history)
-    if not query:
-        return WebResearchResult(query="", lang=lang, elapsed_ms=0)
 
-    has_global_en_terms = bool(_EN_GLOBAL_TERMS.search(query))
+    async def _emit(ev: Dict[str, Any]) -> None:
+        if on_progress is not None:
+            try:
+                await on_progress(ev)
+            except Exception:
+                pass
+
+    plan = await _plan_semantic_search(raw_prompt, history=history, planner_fn=planner_fn)
+    planned_queries: List[str] = plan["queries"]
+    official_domains: List[str] = plan["official_domains"]
+    must_match: List[str] = plan["must_match"]
+    intent: str = plan["intent"]
+    lang: str = plan["lang"]
+
+    if not planned_queries:
+        return WebResearchResult(query="", lang=lang, elapsed_ms=0, intent=intent)
+
+    primary_query = planned_queries[0]
+    await _emit({"type": "status", "delta": f"Pesquisando na web: {intent[:68]}..."})
+
+    all_query_terms: List[str] = []
+    for q in planned_queries:
+        all_query_terms.extend(re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9._+-]*", q))
+    anchor_terms = _extract_anchor_terms(" ".join(planned_queries))
+    has_global_en_terms = bool(_EN_GLOBAL_TERMS.search(" ".join(planned_queries))) or bool(official_domains)
 
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(4.5, connect=2.2),
         follow_redirects=True,
         headers=_HEADERS,
     ) as client:
-        query_terms = re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9._+-]*", query)
-        anchor_terms = _extract_anchor_terms(query)
-        broad_q = _broaden_query(query)
+        tasks: List[Any] = []
+        task_kinds: List[str] = []
 
-        async def _fanout(q_text: str, q_lang: str) -> Tuple[List[WebSource], List[Dict[str, str]], List[WebSource]]:
-            tasks: List[Any] = [
-                _search_ddgs(q_text, q_lang, max_results=max(8, max_results)),
-                _search_ddgs_news(q_text, q_lang, max_results=6),
-                _search_google_news_rss(client, q_text, lang=q_lang, limit=5),
-                _search_wikipedia(client, q_text, lang=q_lang, limit=3),
-                _search_reddit(client, q_text, limit=3),
-            ]
-            if q_lang == "pt" and has_global_en_terms:
-                tasks.append(_search_google_news_rss(client, q_text, lang="en", limit=5))
-                tasks.append(_search_wikipedia(client, q_text, lang="en", limit=2))
-            if has_global_en_terms or q_lang == "en":
-                tasks.append(_search_hn(client, q_text, limit=3))
+        # 1. Busca direta nos domínios oficiais (ex: site:uscis.gov, site:nfl.com, site:developer.apple.com)
+        for dom in official_domains[:2]:
+            site_q = f"site:{dom} {primary_query}"
+            tasks.append(_search_ddgs(site_q, "en" if not dom.endswith(".br") else "pt", max_results=5))
+            task_kinds.append("ddgs_official")
 
-            res_list = await asyncio.gather(*tasks, return_exceptions=True)
-            d_src: List[WebSource] = []
-            x_snip: List[Dict[str, str]] = []
-            o_src: List[WebSource] = []
-            first = res_list[0]
-            if isinstance(first, tuple) and len(first) == 2:
-                d_src, x_snip = first
-            for item in res_list[1:]:
-                if isinstance(item, list):
-                    o_src.extend(item)
-            return d_src, x_snip, o_src
+        # 2. Fan-out paralelo em TODAS as queries planejadas (até 3)
+        for idx_q, q_text in enumerate(planned_queries[:3]):
+            q_lang = detect_query_language(q_text)
+            tasks.append(_search_ddgs(q_text, q_lang, max_results=max(8, max_results)))
+            task_kinds.append("ddgs")
+            if idx_q < 2:
+                tasks.append(_search_ddgs_news(q_text, q_lang, max_results=6))
+                task_kinds.append("ddgs_news")
+                tasks.append(_search_google_news_rss(client, q_text, lang=q_lang, limit=4))
+                task_kinds.append("gnews")
 
-        ddgs_sources, extra_snippets, other_sources = await _fanout(query, lang)
-        ddgs_sources = [s for s in ddgs_sources if _is_source_relevant(s, query_terms, anchor_terms)]
-        other_sources = [s for s in other_sources if _is_source_relevant(s, query_terms, anchor_terms)]
+        # 3. Complemento factual aberto (Wikipedia + HN + Reddit)
+        tasks.append(_search_wikipedia(client, primary_query, lang=lang, limit=3))
+        task_kinds.append("wiki")
+        if lang == "pt" and has_global_en_terms:
+            tasks.append(_search_wikipedia(client, primary_query, lang="en", limit=2))
+            task_kinds.append("wiki")
+        if has_global_en_terms or lang == "en":
+            tasks.append(_search_hn(client, primary_query, limit=3))
+            task_kinds.append("hn")
+        tasks.append(_search_reddit(client, primary_query, limit=3))
+        task_kinds.append("reddit")
 
-        # Recuperação rápida para erros de digitação/consultas restritas (ex: "fundadodoe da nvidia" -> "nvidia")
-        if len(ddgs_sources) + len(other_sources) < 3 and broad_q and broad_q != query:
-            fb_lang = "en" if has_global_en_terms else lang
-            fb_tasks: List[Any] = [
-                _search_ddgs_news(broad_q, fb_lang, max_results=5),
-                _search_google_news_rss(client, broad_q, lang=fb_lang, limit=5),
-                _search_wikipedia(client, broad_q, lang=fb_lang, limit=3),
-            ]
-            if fb_lang != "pt" and lang == "pt":
-                fb_tasks.append(_search_google_news_rss(client, broad_q, lang="pt", limit=4))
-            fb_res = await asyncio.gather(*fb_tasks, return_exceptions=True)
-            broad_terms = re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9._+-]*", broad_q)
-            broad_anchors = _extract_anchor_terms(broad_q)
-            for item in fb_res:
-                if isinstance(item, list):
-                    other_sources.extend(
-                        s for s in item if _is_source_relevant(s, broad_terms, broad_anchors)
+        res_list = await asyncio.gather(*tasks, return_exceptions=True)
+
+        candidates: List[WebSource] = []
+        extra_snippets: List[Dict[str, str]] = []
+        for kind, item in zip(task_kinds, res_list):
+            if isinstance(item, Exception):
+                continue
+            if kind in ("ddgs", "ddgs_official") and isinstance(item, tuple) and len(item) == 2:
+                srcs, snips = item
+                for s in srcs:
+                    if kind == "ddgs_official":
+                        s.origin = "ddgs_official"
+                    candidates.append(s)
+                extra_snippets.extend(snips)
+            elif isinstance(item, list):
+                candidates.extend(item)
+
+        # 4. Filtro semântico rigoroso + ranking priorizando domínios oficiais e alta aderência
+        scored_list: List[Tuple[int, int, WebSource]] = []
+        for idx_c, s in enumerate(candidates):
+            sc = _score_source_relevance(
+                s,
+                query_terms=all_query_terms,
+                anchor_terms=anchor_terms,
+                must_match=must_match,
+                official_domains=official_domains,
+            )
+            if sc > 0:
+                scored_list.append((sc, idx_c, s))
+
+        # Recuperação controlada se a query inicial foi estrita demais (ainda exigindo match semântico!)
+        if len(scored_list) < 3:
+            broad_q = _broaden_query(primary_query)
+            if broad_q and broad_q != primary_query:
+                fb_lang = "en" if has_global_en_terms else lang
+                fb_res = await asyncio.gather(
+                    _search_ddgs(broad_q, fb_lang, max_results=6),
+                    _search_ddgs_news(broad_q, fb_lang, max_results=5),
+                    _search_google_news_rss(client, broad_q, lang=fb_lang, limit=4),
+                    _search_wikipedia(client, broad_q, lang=fb_lang, limit=3),
+                    return_exceptions=True,
+                )
+                broad_terms = re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9._+-]*", broad_q)
+                broad_anchors = _extract_anchor_terms(broad_q)
+                fb_candidates: List[WebSource] = []
+                for idx_fb, item in enumerate(fb_res):
+                    if isinstance(item, Exception):
+                        continue
+                    if idx_fb == 0 and isinstance(item, tuple) and len(item) == 2:
+                        fb_candidates.extend(item[0])
+                    elif isinstance(item, list):
+                        fb_candidates.extend(item)
+                for idx_c, s in enumerate(fb_candidates):
+                    sc = _score_source_relevance(
+                        s,
+                        query_terms=broad_terms,
+                        anchor_terms=broad_anchors,
+                        must_match=must_match or broad_anchors,
+                        official_domains=official_domains,
                     )
+                    if sc > 0:
+                        scored_list.append((sc, 1000 + idx_c, s))
 
-        # Prioriza links diretos legíveis (ddgs_news + ddgs) + notícias frescas + Wikipedia/HN/Reddit
+        # Deduplica por URL canônica e evita monopólio de 1 único domínio (>2 links ou >1 Wikipedia)
+        scored_list.sort(key=lambda x: (-x[0], x[1]))
         merged: List[WebSource] = []
         seen_keys: set[str] = set()
-
-        def _add(src: WebSource) -> None:
+        domain_counts: Dict[str, int] = {}
+        wiki_count = 0
+        for _, _, src in scored_list:
             if len(merged) >= max_results:
-                return
+                break
             key = _normalize_url_key(src.url)
             if key in seen_keys:
-                return
+                continue
+            if src.origin == "wiki":
+                if wiki_count >= 1:
+                    continue
+                wiki_count += 1
+            d_cnt = domain_counts.get(src.domain, 0)
+            max_per_domain = 3 if src.official else 2
+            if d_cnt >= max_per_domain:
+                continue
             seen_keys.add(key)
+            domain_counts[src.domain] = d_cnt + 1
+            src.status = "found"
             merged.append(src)
 
-        direct_news = [s for s in other_sources if s.origin == "ddgs_news"]
-        rest_other = [s for s in other_sources if s.origin != "ddgs_news"]
-
-        for s in direct_news[:5]:
-            _add(s)
-        for s in ddgs_sources[:5]:
-            _add(s)
-        for s in rest_other:
-            _add(s)
-        for s in ddgs_sources[5:]:
-            _add(s)
-        for s in direct_news[5:]:
-            _add(s)
-
-        # Lê até `read_pages` (6) páginas abertas em paralelo com compressão de densidade factual
+        # 5. Leitura paralela ao vivo (até `read_pages`=7 páginas) emitindo progresso em tempo real!
         readable_targets = [
             s for s in merged if s.origin != "gnews" and "reddit.com" not in s.domain
         ][:read_pages]
+        for s in readable_targets:
+            s.status = "reading"
+
+        if merged:
+            await _emit({
+                "type": "sources",
+                "query": primary_query,
+                "intent": intent,
+                "sources": [s.to_public_dict() for s in merged],
+            })
+            if readable_targets:
+                await _emit({
+                    "type": "status",
+                    "delta": f"Lendo {len(readable_targets)} sites em tempo real ({len(merged)} fontes)...",
+                })
+
         if readable_targets:
-            excerpts = await asyncio.gather(
-                *(_fetch_clean_page_excerpt(client, s.url, query_terms=query_terms) for s in readable_targets),
-                return_exceptions=True,
-            )
-            for s, ex in zip(readable_targets, excerpts):
-                if isinstance(ex, str) and ex:
-                    s.excerpt = ex
+            async def _read_one(target: WebSource) -> WebSource:
+                ex = await _fetch_clean_page_excerpt(
+                    client,
+                    target.url,
+                    query_terms=all_query_terms or must_match,
+                    max_chars=1250,
+                )
+                if ex:
+                    target.excerpt = ex
+                    target.status = "read"
+                else:
+                    target.status = "found"
+                return target
+
+            read_tasks = [asyncio.create_task(_read_one(s)) for s in readable_targets]
+            completed_reads = 0
+            for fut in asyncio.as_completed(read_tasks):
+                with suppress(Exception):
+                    await fut
+                completed_reads += 1
+                # Atualiza a lista viva no cliente conforme as páginas são lidas (sem flood de SSE)
+                if completed_reads in (2, 4, len(read_tasks)):
+                    await _emit({
+                        "type": "sources",
+                        "query": primary_query,
+                        "intent": intent,
+                        "sources": [s.to_public_dict() for s in merged],
+                    })
 
     elapsed = int((time.perf_counter() - t0) * 1000)
     return WebResearchResult(
-        query=query,
+        query=primary_query,
         lang=lang,
         sources=merged,
         extra_snippets=extra_snippets,
         elapsed_ms=elapsed,
+        intent=intent,
+        planned_queries=planned_queries,
     )

@@ -52,8 +52,10 @@ def run_pwa_touch_robot() -> None:
         raw_prompt: str,
         *,
         max_results: int = 12,
-        read_pages: int = 6,
+        read_pages: int = 7,
         history: Any = None,
+        planner_fn: Any = None,
+        on_progress: Any = None,
     ) -> web_research.WebResearchResult:
         return web_research.WebResearchResult(
             query="Matter of Dhanasar EB-2 NIW",

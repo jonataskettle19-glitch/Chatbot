@@ -176,7 +176,7 @@ void main() {
       }
     });
 
-    testWidgets('Botão + abre Bottom Sheet Apple HIG simétrica com Câmera, Galeria e Arquivos',
+    testWidgets('Botão + abre Bottom Sheet Apple HIG simétrica 2x2 com Câmera, Galeria, Arquivos e Pesquisar na web',
         (WidgetTester tester) async {
       await tester.pumpWidget(
         MaterialApp(
@@ -190,13 +190,15 @@ void main() {
       );
       await tester.pump();
 
-      await tester.tap(find.byTooltip('Anexar foto ou arquivo'));
+      await tester.tap(find.byTooltip('Anexar foto, arquivo ou pesquisar na web'));
       await tester.pumpAndSettle();
 
       expect(find.text('Adicionar à conversa'), findsOneWidget);
       expect(find.text('Câmera'), findsOneWidget);
       expect(find.text('Galeria'), findsOneWidget);
       expect(find.text('Arquivos'), findsOneWidget);
+      expect(find.byKey(const ValueKey<String>('sheet-web-search-tile')), findsOneWidget);
+      expect(find.text('Pesquisar na web'), findsWidgets);
       expect(tester.takeException(), isNull);
     });
 
@@ -368,7 +370,8 @@ void main() {
       await tester.pump();
       expect(find.byKey(const ValueKey<String>('floating-voice-pause-btn')), findsNothing);
       ChatbotApiClient.closeSharedClient();
-      expect(tester.takeException(), isNull);
+      final Object? ex = tester.takeException();
+      expect(ex, isNull, reason: '${ex is FlutterError ? ex.toStringDeep() : ex}');
     });
 
     testWidgets('Markdown completo renderiza títulos, listas, citações e código em streaming sem hashes crus',
@@ -401,7 +404,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('Botão Web (estilo Claude) + fontes clicáveis + Copiar input do usuário + zero overflow em 320@2.0x',
+    testWidgets('Botão Web dentro do + (Apple HIG) + seta pequena ▾/▴ de sites ao vivo + Copiar input + zero overflow em 320@2.0x',
         (WidgetTester tester) async {
       final HttpOverrides? prevOverrides = HttpOverrides.current;
       HttpOverrides.global = null;
@@ -450,12 +453,14 @@ void main() {
           req.response.write('data: ${jsonEncode(<String, Object?>{'type': 'status', 'delta': 'Pesquisando na web...'})}\n\n');
           req.response.write('data: ${jsonEncode(<String, Object?>{
             'type': 'sources',
-            'sources': <Map<String, String>>[
-              <String, String>{
+            'sources': <Map<String, Object?>>[
+              <String, Object?>{
                 'title': 'Matter of Dhanasar — USCIS Policy Manual',
                 'url': 'https://www.uscis.gov/policy-manual',
                 'domain': 'uscis.gov',
                 'snippet': 'Three prongs criteria.',
+                'status': 'read',
+                'official': true,
               },
             ],
           })}\n\n');
@@ -493,10 +498,10 @@ void main() {
         ),
       );
       await tester.pump();
-      expect(find.byKey(const ValueKey<String>('web-search-pill')), findsOneWidget);
+      expect(find.byKey(const ValueKey<String>('web-search-active-chip')), findsOneWidget);
       expect(tester.takeException(), isNull);
 
-      // 2. Testa fluxo completo em 412x915 (Galaxy A36): liga Web -> envia -> abre fonte -> copia input do usuário!
+      // 2. Testa fluxo completo em 412x915 (Galaxy A36): abre + -> ativa Pesquisar na web -> envia -> abre seta ▾ -> ▴ -> toca na fonte -> copia input!
       tester.view.physicalSize = const Size(412, 915);
       await tester.pumpWidget(
         MaterialApp(
@@ -515,8 +520,13 @@ void main() {
       );
       await tester.pump();
 
-      await tester.tap(find.byKey(const ValueKey<String>('web-search-pill')));
+      // Barra inferior limpa: Web só ativa dentro do +
+      expect(find.byKey(const ValueKey<String>('web-search-active-chip')), findsNothing);
+      await tester.tap(find.byTooltip('Anexar foto, arquivo ou pesquisar na web'));
       await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey<String>('sheet-web-search-tile')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey<String>('web-search-active-chip')), findsOneWidget);
 
       await tester.enterText(
         find.byKey(const ValueKey<String>('composer-text-field')),
@@ -531,7 +541,7 @@ void main() {
           await Future<void>.delayed(const Duration(milliseconds: 40));
           await tester.pump();
           if (find.textContaining('Os 3 prongs oficiais').evaluate().isNotEmpty &&
-              find.byKey(const ValueKey<String>('web-source-chip-0')).evaluate().isNotEmpty) {
+              find.text('Pesquisou 1 site na web').evaluate().isNotEmpty) {
             break;
           }
         }
@@ -539,8 +549,20 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(receivedWebSearch, isTrue);
-      expect(find.text('Fontes na web (1)'), findsOneWidget);
+      // Fechado por padrão (seta ▾): mostra resumo discreto e oculta a lista de sites até tocar!
+      expect(find.text('Pesquisou 1 site na web'), findsOneWidget);
+      expect(find.text('uscis.gov'), findsNothing);
+
+      // Toca na seta pequena (▾ -> ▴): revela lista viva de sites + tag Oficial
+      final Finder webToggleFinder = find.byWidgetPredicate(
+        (Widget w) => w.key is ValueKey<String> && (w.key! as ValueKey<String>).value.startsWith('web-sources-toggle-'),
+      );
+      expect(webToggleFinder, findsOneWidget);
+      await tester.tap(webToggleFinder);
+      await tester.pumpAndSettle();
+
       expect(find.text('uscis.gov'), findsOneWidget);
+      expect(find.text('Oficial'), findsOneWidget);
 
       // Toca na fonte -> chama browser nativo com URL exata
       await tester.tap(find.byKey(const ValueKey<String>('web-source-chip-0')));
@@ -786,10 +808,11 @@ void main() {
       expect(listScrollable.position.pixels, lessThan(afterDown - 150.0));
 
       ChatbotApiClient.closeSharedClient();
-      expect(tester.takeException(), isNull);
+      final Object? ex = tester.takeException();
+      expect(ex, isNull, reason: '${ex is FlutterError ? ex.toStringDeep() : ex}');
     });
 
-    testWidgets('Microfone nativo 0ms (Android SpeechRecognizer) dita sem nuvem e fala já nas primeiras palavras',
+    testWidgets('Microfone 100% na nuvem (NanoGPT /transcribe) dita com alta precisão e fala já nas primeiras palavras',
         (WidgetTester tester) async {
       final HttpOverrides? prevOverrides = HttpOverrides.current;
       HttpOverrides.global = null;
@@ -798,24 +821,54 @@ void main() {
       int transcribeCalls = 0;
       final List<String> spokenClauses = <String>[];
       int clausesBeforeChunk2 = 0;
-      final List<String> speechCalls = <String>[];
       final List<String> httpPaths = <String>[];
 
       final TestDefaultBinaryMessenger messenger =
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(
-        const MethodChannel('com.chatbot/speech'),
+        const MethodChannel('com.llfbandit.record/messages'),
         (MethodCall call) async {
-          speechCalls.add(call.method);
-          if (call.method == 'isAvailable') return true;
-          if (call.method == 'start') return true;
-          if (call.method == 'stop') return 'Oi, como você está?';
-          return true;
+          if (call.method == 'create') {
+            final String recId = '${(call.arguments as Map)['recorderId'] ?? ''}';
+            if (recId.isNotEmpty) {
+              messenger.setMockMethodCallHandler(
+                MethodChannel('com.llfbandit.record/events/$recId'),
+                (MethodCall _) async => null,
+              );
+            }
+            return null;
+          }
+          if (call.method == 'hasPermission') return true;
+          if (call.method == 'isRecording') return false;
+          if (call.method == 'startStream') {
+            final String recId = '${(call.arguments as Map)['recorderId'] ?? ''}';
+            messenger.setMockMethodCallHandler(
+              MethodChannel('com.llfbandit.record/events/$recId'),
+              (MethodCall _) async => null,
+            );
+            final String evChan = 'com.llfbandit.record/eventsRecord/$recId';
+            messenger.setMockMethodCallHandler(
+              MethodChannel(evChan),
+              (MethodCall evCall) async {
+                if (evCall.method == 'listen') {
+                  final ByteData voiced = ByteData(6400);
+                  for (int i = 0; i < 3200; i++) {
+                    final int s = (math.sin(2 * math.pi * 240 * i / 16000) * 12000).round();
+                    voiced.setInt16(i * 2, s, Endian.little);
+                  }
+                  final ByteData encoded = const StandardMethodCodec()
+                      .encodeSuccessEnvelope(voiced.buffer.asUint8List());
+                  scheduleMicrotask(() {
+                    messenger.handlePlatformMessage(evChan, encoded, (_) {});
+                  });
+                }
+                return null;
+              },
+            );
+            return null;
+          }
+          return null;
         },
-      );
-      messenger.setMockMethodCallHandler(
-        const MethodChannel('com.chatbot/speech_events'),
-        (MethodCall call) async => null,
       );
 
       final HttpServer srv = await tester.runAsync<HttpServer>(
@@ -830,7 +883,9 @@ void main() {
           transcribeCalls++;
           await req.drain<void>();
           req.response.statusCode = HttpStatus.ok;
-          req.response.write('{"text":""}');
+          req.response.write(jsonEncode(<String, String>{
+            'text': 'Quais os critérios oficiais do visto EB-2 NIW?',
+          }));
         } else if (req.uri.path == '/chat/stream') {
           await req.drain<void>();
           req.response.statusCode = HttpStatus.ok;
@@ -874,18 +929,24 @@ void main() {
       );
       await tester.pump();
 
-      // 1. Toca no microfone -> inicia nativo 0ms -> toca em ✓ -> texto aparece na hora SEM chamar /transcribe!
+      // 1. Toca no microfone -> grava PCM contínuo -> toca em ✓ -> chama /transcribe na nuvem NanoGPT!
       await tester.tap(find.byTooltip('Ditar pergunta ao vivo'));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 80));
       await tester.tap(find.byTooltip('Confirmar texto ditado'));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 40));
+          await tester.pump();
+          if (find.text('Quais os critérios oficiais do visto EB-2 NIW?').evaluate().isNotEmpty) break;
+        }
+      });
       await tester.pumpAndSettle();
 
-      expect(transcribeCalls, 0);
-      expect(find.text('Oi, como você está?'), findsOneWidget, reason: 'speechCalls=$speechCalls');
+      expect(transcribeCalls, 1, reason: 'httpPaths=$httpPaths');
+      expect(find.text('Quais os critérios oficiais do visto EB-2 NIW?'), findsOneWidget);
       expect(find.byKey(const ValueKey<String>('voice-modality-pill')), findsOneWidget);
 
       // 2. Envia -> começa a sintetizar já na 1ª frase ("Tudo ótimo por aqui!") antes do fim!
@@ -910,7 +971,8 @@ void main() {
       expect(spokenClauses.first, contains('Tudo ótimo por aqui!'));
       expect(spokenClauses[1], contains('Pronto para executar'));
       ChatbotApiClient.closeSharedClient();
-      expect(tester.takeException(), isNull);
+      final Object? ex = tester.takeException();
+      expect(ex, isNull, reason: '${ex is FlutterError ? ex.toStringDeep() : ex}');
     });
   });
 }

@@ -14,7 +14,6 @@ import 'package:record/record.dart';
 import '../audio/hifi_pcm_player.dart';
 import '../models/chat_models.dart';
 import '../services/chatbot_api.dart';
-import '../services/native_speech.dart';
 import '../theme/chatbot_motion.dart';
 import '../theme/chatbot_tokens.dart';
 import '../widgets/chat_message_bubble.dart';
@@ -87,7 +86,6 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   bool _isSending = false;
   bool _isDictating = false;
   bool _isTranscribing = false;
-  bool _usingNativeSpeech = false;
   String _dictationPreview = '';
   int _dictationSeconds = 0;
   double _dictationLevel = 0.0;
@@ -118,7 +116,6 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   StreamSubscription<ChatStreamEvent>? _chatSub;
   StreamSubscription<Uint8List>? _ttsSub;
   StreamSubscription<Uint8List>? _dictationMicSub;
-  StreamSubscription<NativeSpeechEvent>? _nativeSpeechSub;
   Timer? _dictationClockTimer;
   Timer? _speakCompleteTimer;
   Timer? _reconnectTimer;
@@ -275,8 +272,6 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _chatSub?.cancel();
     _ttsSub?.cancel();
     _dictationMicSub?.cancel();
-    _nativeSpeechSub?.cancel();
-    unawaited(NativeSpeechClient.cancel());
     _dictationClockTimer?.cancel();
     _speakCompleteTimer?.cancel();
     _reconnectTimer?.cancel();
@@ -573,13 +568,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _dictationPcm.clear();
     _dictationClockTimer?.cancel();
 
-    // 1. Tenta reconhecimento nativo do Android (0 ms de upload, palavras em tempo real, $0,00)
-    final bool nativeAvail = await NativeSpeechClient.isAvailable();
-    if (!mounted) return;
-
+    // Transcrição 100% na nuvem via NanoGPT (gpt-4o-mini-transcribe): precisão semântica máxima + baixa latência
     setState(() {
       _isDictating = true;
-      _usingNativeSpeech = false;
       _dictationPreview = '';
       _dictationSeconds = 0;
       _dictationLevel = 0.14;
@@ -589,43 +580,31 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       if (mounted && _isDictating) setState(() => _dictationSeconds++);
     });
 
-    if (nativeAvail) {
-      await _nativeSpeechSub?.cancel();
-      _nativeSpeechSub = NativeSpeechClient.events().listen(
-        (NativeSpeechEvent ev) {
-          if (!mounted || !_isDictating || !_usingNativeSpeech) return;
-          if (ev.type == 'partial' && ev.text.trim().isNotEmpty) {
-            setState(() => _dictationPreview = ev.text.trim());
-          } else if (ev.type == 'rms') {
-            setState(() => _dictationLevel = ev.level.clamp(0.10, 1.0));
-          } else if (ev.type == 'error' && ev.fatal) {
-            // Falha fatal no motor nativo -> fallback transparente para gravação PCM na nuvem
-            unawaited(_fallbackDictationToCloud());
-          }
-        },
-        onError: (_) {},
-      );
-      final bool started = await NativeSpeechClient.start(language: 'pt-BR');
-      if (!mounted) return;
-      if (started) {
-        setState(() => _usingNativeSpeech = true);
-        return;
-      }
-      await _nativeSpeechSub?.cancel();
-      _nativeSpeechSub = null;
-    }
-
     await _startCloudPcmDictation();
   }
 
-  Future<void> _fallbackDictationToCloud() async {
-    if (!_isDictating || !_usingNativeSpeech) return;
-    await _nativeSpeechSub?.cancel();
-    _nativeSpeechSub = null;
-    await NativeSpeechClient.cancel();
-    if (!mounted) return;
-    setState(() => _usingNativeSpeech = false);
-    await _startCloudPcmDictation();
+  /// Remove silêncio morto nas pontas antes do upload móvel para cortar latência no NanoGPT STT.
+  Uint8List _trimClientPcmSilence(Uint8List pcm) {
+    const int frameBytes = 640; // 20 ms @ 16 kHz PCM16 mono
+    final int total = pcm.length - (pcm.length % 2);
+    if (total <= frameBytes * 6) return pcm;
+    int firstActive = -1;
+    int lastActive = -1;
+    for (int off = 0; off + frameBytes <= total; off += frameBytes) {
+      final Uint8List seg = Uint8List.sublistView(pcm, off, off + frameBytes);
+      if (measurePcmChunk(seg).rms >= 0.014) {
+        if (firstActive < 0) firstActive = off;
+        lastActive = off + frameBytes;
+      }
+    }
+    if (firstActive < 0) return pcm;
+    const int margin = 3840; // 120 ms de respiro natural nas pontas
+    int start = math.max(0, firstActive - margin);
+    int end = math.min(total, lastActive + margin);
+    start -= start % 2;
+    end -= end % 2;
+    if (end - start < 3200) return pcm;
+    return Uint8List.sublistView(pcm, start, end);
   }
 
   Future<void> _startCloudPcmDictation() async {
@@ -659,12 +638,6 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
 
   Future<void> _cancelDictation() async {
     _dictationClockTimer?.cancel();
-    final StreamSubscription<NativeSpeechEvent>? spSub = _nativeSpeechSub;
-    _nativeSpeechSub = null;
-    if (spSub != null) unawaited(spSub.cancel().catchError((_) {}));
-    if (_usingNativeSpeech) {
-      await NativeSpeechClient.cancel();
-    }
     await _dictationMicSub?.cancel();
     _dictationMicSub = null;
     try {
@@ -675,7 +648,6 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       setState(() {
         _isDictating = false;
         _isTranscribing = false;
-        _usingNativeSpeech = false;
         _dictationPreview = '';
         _dictationSeconds = 0;
         _dictationLevel = 0.0;
@@ -686,36 +658,6 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   Future<void> _confirmDictation() async {
     if (!_isDictating) return;
     _dictationClockTimer?.cancel();
-
-    // Caminho 0 ms (Android nativo): texto já está 100% transcrito em tempo real!
-    if (_usingNativeSpeech) {
-      final String previewBackup = _dictationPreview.trim();
-      final String nativeTxt = (await NativeSpeechClient.stop()).trim();
-      final StreamSubscription<NativeSpeechEvent>? spSub = _nativeSpeechSub;
-      _nativeSpeechSub = null;
-      if (spSub != null) unawaited(spSub.cancel().catchError((_) {}));
-      final String clean = nativeTxt.isNotEmpty ? nativeTxt : previewBackup;
-      if (!mounted) return;
-      setState(() {
-        _isDictating = false;
-        _isTranscribing = false;
-        _usingNativeSpeech = false;
-        _dictationPreview = '';
-        _dictationSeconds = 0;
-        _dictationLevel = 0.0;
-      });
-      if (clean.isNotEmpty) {
-        final String existing = _controller.text.trimRight();
-        _controller.text = existing.isEmpty ? clean : '$existing $clean';
-        _controller.selection = TextSelection.collapsed(offset: _controller.text.length);
-        if (_settings.autoSpeakVoiceReplies) {
-          setState(() => _nextPromptFromVoice = true);
-        }
-      } else {
-        _showNotice('Nenhuma fala detectada — fale normalmente e toque em ✓.');
-      }
-      return;
-    }
 
     await _dictationMicSub?.cancel();
     _dictationMicSub = null;
@@ -747,9 +689,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       });
     }
 
+    final Uint8List trimmed = _trimClientPcmSilence(captured);
     final ({String text, String errorReason}) res = await ChatbotApiClient.transcribePcm16(
       serverUrl: _settings.serverUrl,
-      pcmBytes: captured,
+      pcmBytes: trimmed,
     );
     if (!mounted) return;
     setState(() => _isTranscribing = false);

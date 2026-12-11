@@ -39,6 +39,7 @@ class ChatMessageBubble extends StatefulWidget {
 
 class _ChatMessageBubbleState extends State<ChatMessageBubble> {
   bool _thoughtExpanded = false;
+  bool _webExpanded = false;
   bool _copied = false;
   Timer? _copiedResetTimer;
 
@@ -161,8 +162,18 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
     final bool statusIsThinking =
         m.isStreaming && m.text.isEmpty && m.statusText.toLowerCase().startsWith('pensando');
     final bool stillThinking = m.isStreaming && m.text.isEmpty && (hasThinking || statusIsThinking);
-    // Cadeia de pensamento SEMPRE oculta por padrão (estilo Grok): abre apenas quando o usuário toca na seta.
+    final String lowStatus = m.statusText.toLowerCase();
+    final bool statusIsWeb = m.isStreaming &&
+        m.text.isEmpty &&
+        (lowStatus.contains('web') ||
+            lowStatus.contains('lendo') ||
+            lowStatus.contains('entendendo') ||
+            lowStatus.contains('sintetizando'));
+    final bool showWebDisclosure = m.sources.isNotEmpty || statusIsWeb;
+    final bool webSearchingNow = m.isStreaming && m.text.isEmpty && statusIsWeb;
+    // Cadeia de pensamento e fontes web SEMPRE ocultas por padrão (seta ▾ fechada -> ▴ aberta).
     final bool expanded = _thoughtExpanded && hasThinking;
+    final bool webExpanded = _webExpanded && m.sources.isNotEmpty;
     final bool reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
     final String secLabel = m.thinkingMs >= 100
         ? '${(m.thinkingMs / 1000).toStringAsFixed(1).replaceAll('.', ',')}s'
@@ -217,12 +228,12 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                         if (hasThinking) ...<Widget>[
                           const SizedBox(width: 4),
                           AnimatedRotation(
-                            turns: expanded ? 0.25 : 0.0,
+                            turns: expanded ? 0.5 : 0.0,
                             duration: reduceMotion ? Duration.zero : ChatbotMotion.microDuration,
                             curve: ChatbotMotion.smooth,
                             child: const Icon(
-                              Icons.chevron_right_rounded,
-                              size: 18,
+                              Icons.keyboard_arrow_down_rounded,
+                              size: 16,
                               color: ChatbotColors.secondary,
                             ),
                           ),
@@ -257,7 +268,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                               ),
                             ),
                           )
-                        : const SizedBox.shrink();
+                        : const SizedBox(width: double.infinity, height: 0);
                     if (reduceMotion) return body;
                     return AnimatedSize(
                       duration: ChatbotMotion.layoutDuration,
@@ -271,9 +282,17 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
             ),
             const SizedBox(height: 10),
           ],
-          if (m.sources.isNotEmpty && m.isStreaming && m.text.isEmpty) ...<Widget>[
-            _WebSourcesStrip(
+          if (showWebDisclosure) ...<Widget>[
+            _CollapsibleWebSourcesDisclosure(
+              messageId: m.id,
               sources: m.sources,
+              isSearching: webSearchingNow,
+              statusText: m.statusText,
+              expanded: webExpanded,
+              reduceMotion: reduceMotion,
+              onToggle: m.sources.isNotEmpty
+                  ? () => setState(() => _webExpanded = !_webExpanded)
+                  : null,
               onOpenUrl: widget.onOpenSourceUrl,
             ),
             const SizedBox(height: 10),
@@ -284,42 +303,29 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                 : SelectionArea(
                     child: _FormattedAssistantText(text: m.text, isStreaming: false),
                   )
-          else if (m.isStreaming && !stillThinking)
+          else if (m.isStreaming && !stillThinking && !showWebDisclosure)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 4),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  CupertinoActivityIndicator(
+                  const CupertinoActivityIndicator(
                     radius: 7,
-                    color: m.statusText.toLowerCase().contains('web')
-                        ? ChatbotColors.systemBlue
-                        : ChatbotColors.secondary,
+                    color: ChatbotColors.secondary,
                   ),
                   const SizedBox(width: 9),
                   Flexible(
                     child: Text(
                       m.statusText.isNotEmpty ? m.statusText : 'Respondendo...',
                       style: ChatbotType.footnote.copyWith(
-                        color: m.statusText.toLowerCase().contains('web')
-                            ? ChatbotColors.systemBlue
-                            : ChatbotColors.secondary,
-                        fontWeight: m.statusText.toLowerCase().contains('web')
-                            ? FontWeight.w500
-                            : FontWeight.w400,
+                        color: ChatbotColors.secondary,
+                        fontWeight: FontWeight.w400,
                       ),
                     ),
                   ),
                 ],
               ),
             ),
-          if (m.sources.isNotEmpty && (!m.isStreaming || m.text.isNotEmpty)) ...<Widget>[
-            const SizedBox(height: 12),
-            _WebSourcesStrip(
-              sources: m.sources,
-              onOpenUrl: widget.onOpenSourceUrl,
-            ),
-          ],
           if (!m.isStreaming && m.text.isNotEmpty) ...<Widget>[
             const SizedBox(height: 8),
             Wrap(
@@ -452,66 +458,184 @@ class _GrokDotsPainter extends CustomPainter {
       oldDelegate.progress != progress;
 }
 
-class _WebSourcesStrip extends StatelessWidget {
-  const _WebSourcesStrip({
+/// Linha discreta estilo Apple HIG de pesquisa web em tempo real:
+/// - fechada por padrão com seta pequena para baixo (▾);
+/// - ao tocar, seta gira para cima (▴) e revela todos os sites consultados e lidos ao vivo.
+class _CollapsibleWebSourcesDisclosure extends StatelessWidget {
+  const _CollapsibleWebSourcesDisclosure({
+    required this.messageId,
     required this.sources,
+    required this.isSearching,
+    required this.statusText,
+    required this.expanded,
+    required this.reduceMotion,
+    this.onToggle,
     this.onOpenUrl,
   });
 
+  final String messageId;
   final List<WebSource> sources;
+  final bool isSearching;
+  final String statusText;
+  final bool expanded;
+  final bool reduceMotion;
+  final VoidCallback? onToggle;
   final ValueChanged<String>? onOpenUrl;
 
   @override
   Widget build(BuildContext context) {
+    final int total = sources.length;
+    final int readCount = sources.where((WebSource s) => s.status == 'read').length;
+    final String label = isSearching
+        ? (total > 0
+            ? (readCount > 0
+                ? 'Pesquisando na web · $readCount/$total lidos'
+                : 'Pesquisando na web · $total sites')
+            : (statusText.isNotEmpty ? statusText : 'Pesquisando na web...'))
+        : (total == 1 ? 'Pesquisou 1 site na web' : 'Pesquisou $total sites na web');
+
+    final Widget body = expanded
+        ? Container(
+            key: ValueKey<String>('web-sources-body-$messageId'),
+            margin: const EdgeInsets.only(top: 6),
+            padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 10),
+            decoration: BoxDecoration(
+              color: ChatbotColors.surfaceElevated,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: ChatbotColors.hairline, width: 0.5),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                for (int idx = 0; idx < sources.length; idx++) ...<Widget>[
+                  if (idx > 0)
+                    const Divider(height: 1, thickness: 0.5, color: ChatbotColors.hairline),
+                  _WebSourceListRow(
+                    key: ValueKey<String>('web-source-chip-$idx'),
+                    index: idx + 1,
+                    source: sources[idx],
+                    onTap: () => onOpenUrl?.call(sources[idx].url),
+                  ),
+                ],
+              ],
+            ),
+          )
+        : const SizedBox(width: double.infinity, height: 0);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            const Icon(Icons.public_rounded, size: 13, color: ChatbotColors.systemBlue),
-            const SizedBox(width: 5),
-            Text(
-              'Fontes na web (${sources.length})',
-              style: ChatbotType.caption.copyWith(
-                color: ChatbotColors.secondary,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 7),
-        SizedBox(
-          height: 58,
-          child: ListView.separated(
-            scrollDirection: Axis.horizontal,
-            physics: ChatbotMotion.scrollPhysics,
-            itemCount: sources.length,
-            separatorBuilder: (_, __) => const SizedBox(width: 8),
-            itemBuilder: (BuildContext ctx, int idx) {
-              final WebSource src = sources[idx];
-              return SpringPressable(
-                key: ValueKey<String>('web-source-chip-$idx'),
-                onTap: () => onOpenUrl?.call(src.url),
-                pressedScale: 0.97,
-                hapticStyle: HigHaptic.selection,
-                semanticLabel: 'Abrir fonte ${src.domain}',
-                child: Container(
-                  width: 204,
-                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-                  decoration: BoxDecoration(
-                    color: ChatbotColors.surfaceElevated,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: ChatbotColors.hairline, width: 0.5),
+        SpringPressable(
+          key: ValueKey<String>('web-sources-toggle-$messageId'),
+          onTap: onToggle,
+          pressedScale: 0.985,
+          hapticStyle: HigHaptic.selection,
+          semanticLabel: expanded ? 'Ocultar sites consultados' : 'Ver sites consultados na web',
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                if (isSearching)
+                  const CupertinoActivityIndicator(
+                    radius: 6.5,
+                    color: ChatbotColors.systemBlue,
+                  )
+                else
+                  const Icon(
+                    Icons.public_rounded,
+                    size: 14,
+                    color: ChatbotColors.systemBlue,
                   ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: <Widget>[
-                      Row(
-                        children: <Widget>[
-                          Container(
+                const SizedBox(width: 7),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ChatbotType.footnote.copyWith(
+                      color: isSearching ? ChatbotColors.systemBlue : ChatbotColors.secondary,
+                      fontWeight: FontWeight.w500,
+                      fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                if (total > 0) ...<Widget>[
+                  const SizedBox(width: 3),
+                  AnimatedRotation(
+                    turns: expanded ? 0.5 : 0.0,
+                    duration: reduceMotion ? Duration.zero : ChatbotMotion.microDuration,
+                    curve: ChatbotMotion.smooth,
+                    child: const Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: 15,
+                      color: ChatbotColors.secondary,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        if (reduceMotion)
+          body
+        else
+          AnimatedSize(
+            duration: ChatbotMotion.layoutDuration,
+            curve: ChatbotMotion.smooth,
+            alignment: Alignment.topCenter,
+            child: body,
+          ),
+      ],
+    );
+  }
+}
+
+class _WebSourceListRow extends StatelessWidget {
+  const _WebSourceListRow({
+    super.key,
+    required this.index,
+    required this.source,
+    required this.onTap,
+  });
+
+  final int index;
+  final WebSource source;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool isReading = source.status == 'reading';
+    final bool isRead = source.status == 'read';
+    return SpringPressable(
+      onTap: onTap,
+      expandWidth: true,
+      pressedScale: 0.985,
+      hapticStyle: HigHaptic.selection,
+      semanticLabel: 'Abrir fonte ${source.domain}',
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 2),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: <Widget>[
+            SizedBox(
+              width: 20,
+              height: 20,
+              child: Center(
+                child: isReading
+                    ? const CupertinoActivityIndicator(
+                        radius: 5.5,
+                        color: ChatbotColors.systemBlue,
+                      )
+                    : isRead
+                        ? const Icon(
+                            Icons.check_circle_rounded,
+                            size: 14,
+                            color: ChatbotColors.activeGreen,
+                          )
+                        : Container(
                             width: 17,
                             height: 17,
                             alignment: Alignment.center,
@@ -520,51 +644,88 @@ class _WebSourcesStrip extends StatelessWidget {
                               shape: BoxShape.circle,
                             ),
                             child: Text(
-                              '${idx + 1}',
+                              '$index',
                               style: const TextStyle(
-                                fontSize: 10.5,
+                                fontSize: 10,
                                 fontWeight: FontWeight.w700,
                                 color: ChatbotColors.systemBlue,
                               ),
                             ),
                           ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Text(
-                              src.domain,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ChatbotType.caption.copyWith(
-                                color: ChatbotColors.secondary,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Flexible(
+                        child: Text(
+                          source.domain,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ChatbotType.caption.copyWith(
+                            color: ChatbotColors.secondary,
+                            fontWeight: FontWeight.w500,
                           ),
-                          const SizedBox(width: 4),
-                          const Icon(
-                            Icons.north_east_rounded,
-                            size: 12,
-                            color: ChatbotColors.tertiary,
-                          ),
-                        ],
-                      ),
-                      Text(
-                        src.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ChatbotType.footnote.copyWith(
-                          color: ChatbotColors.label,
-                          fontWeight: FontWeight.w500,
                         ),
                       ),
+                      if (source.official) ...<Widget>[
+                        const SizedBox(width: 5),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                          decoration: BoxDecoration(
+                            color: ChatbotColors.systemBlue.withAlpha(28),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: Text(
+                            'Oficial',
+                            style: ChatbotType.caption.copyWith(
+                              fontSize: 10,
+                              color: ChatbotColors.systemBlue,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (isReading) ...<Widget>[
+                        const SizedBox(width: 5),
+                        Text(
+                          'Lendo...',
+                          style: ChatbotType.caption.copyWith(
+                            fontSize: 10,
+                            color: ChatbotColors.systemBlue,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
                     ],
                   ),
-                ),
-              );
-            },
-          ),
+                  const SizedBox(height: 1),
+                  Text(
+                    source.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ChatbotType.footnote.copyWith(
+                      color: ChatbotColors.label,
+                      fontWeight: FontWeight.w400,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            const Icon(
+              Icons.north_east_rounded,
+              size: 13,
+              color: ChatbotColors.tertiary,
+            ),
+          ],
         ),
-      ],
+      ),
     );
   }
 }

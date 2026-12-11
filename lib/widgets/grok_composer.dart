@@ -125,8 +125,15 @@ class _GrokComposerState extends State<GrokComposer> {
               const SizedBox(height: 4),
               Row(
                 children: <Widget>[
-                  Text('Adicionar à conversa', style: ChatbotType.title),
-                  const Spacer(),
+                  Expanded(
+                    child: Text(
+                      'Adicionar à conversa',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ChatbotType.title,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
                   SpringPressable(
                     onTap: () => Navigator.pop(ctx),
                     semanticLabel: 'Fechar anexos',
@@ -168,7 +175,11 @@ class _GrokComposerState extends State<GrokComposer> {
                       },
                     ),
                   ),
-                  const SizedBox(width: 12),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: <Widget>[
                   Expanded(
                     child: _HigAttachmentTile(
                       icon: Icons.description_outlined,
@@ -180,6 +191,23 @@ class _GrokComposerState extends State<GrokComposer> {
                       },
                     ),
                   ),
+                  if (widget.onToggleWebSearch != null) ...<Widget>[
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: _HigAttachmentTile(
+                        key: const ValueKey<String>('sheet-web-search-tile'),
+                        icon: Icons.public_rounded,
+                        label: 'Pesquisar na web',
+                        subtitle: widget.webSearchEnabled ? 'Ativada' : 'Fontes ao vivo',
+                        accent: ChatbotColors.systemBlue,
+                        active: widget.webSearchEnabled,
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          widget.onToggleWebSearch!();
+                        },
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ],
@@ -268,6 +296,92 @@ class _GrokComposerState extends State<GrokComposer> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
             if (!widget.attachment.isEmpty) _buildAttachmentPreview(),
+            if (widget.webSearchEnabled || (widget.voiceReplyArmed && _hasInput))
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: <Widget>[
+                    if (widget.webSearchEnabled && widget.onToggleWebSearch != null)
+                      Tooltip(
+                        message: 'Pesquisa na web ativa — toque para desativar',
+                        child: SpringPressable(
+                          key: const ValueKey<String>('web-search-active-chip'),
+                          onTap: widget.onToggleWebSearch,
+                          semanticLabel: 'Desativar pesquisa na web',
+                          hapticStyle: HigHaptic.selection,
+                          child: Container(
+                            height: 30,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            decoration: BoxDecoration(
+                              color: ChatbotColors.systemBlue.withAlpha(32),
+                              borderRadius: BorderRadius.circular(15),
+                              border: Border.all(
+                                color: ChatbotColors.systemBlue.withAlpha(130),
+                                width: 0.6,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                const Icon(Icons.public_rounded, size: 14, color: ChatbotColors.systemBlue),
+                                const SizedBox(width: 5),
+                                Text(
+                                  'Web',
+                                  style: ChatbotType.caption.copyWith(
+                                    color: ChatbotColors.systemBlue,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                const Icon(Icons.close_rounded, size: 13, color: ChatbotColors.systemBlue),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    if (widget.voiceReplyArmed && _hasInput)
+                      Tooltip(
+                        message: 'Resposta falada ativa — toque para silenciar',
+                        child: SpringPressable(
+                          key: const ValueKey<String>('voice-modality-pill'),
+                          onTap: widget.onToggleVoiceReplyArmed,
+                          semanticLabel: 'Desativar resposta falada neste envio',
+                          hapticStyle: HigHaptic.selection,
+                          child: Container(
+                            height: 30,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            decoration: BoxDecoration(
+                              color: ChatbotColors.systemBlue.withAlpha(32),
+                              borderRadius: BorderRadius.circular(15),
+                              border: Border.all(
+                                color: ChatbotColors.systemBlue.withAlpha(115),
+                                width: 0.6,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                const Icon(Icons.volume_up_rounded, size: 14, color: ChatbotColors.systemBlue),
+                                const SizedBox(width: 4),
+                                Text(
+                                  'Voz',
+                                  style: ChatbotType.caption.copyWith(
+                                    color: ChatbotColors.systemBlue,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(width: 3),
+                                const Icon(Icons.close_rounded, size: 13, color: ChatbotColors.systemBlue),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
             TextField(
               key: const ValueKey<String>('composer-text-field'),
               controller: widget.controller,
@@ -297,7 +411,8 @@ class _GrokComposerState extends State<GrokComposer> {
               children: <Widget>[
                 _CircleIconButton(
                   icon: Icons.add_rounded,
-                  tooltip: 'Anexar foto ou arquivo',
+                  tooltip: 'Anexar foto, arquivo ou pesquisar na web',
+                  highlighted: widget.webSearchEnabled,
                   onTap: _showAttachmentSheet,
                 ),
                 const SizedBox(width: 8),
@@ -307,63 +422,11 @@ class _GrokComposerState extends State<GrokComposer> {
                     child: FittedBox(
                       fit: BoxFit.scaleDown,
                       alignment: Alignment.centerLeft,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          _ModeSelectorPill(
-                            mode: widget.mode,
-                            onTap: () => widget.onModeChanged(
-                              widget.mode == ChatMode.fast ? ChatMode.thinking : ChatMode.fast,
-                            ),
-                          ),
-                          if (widget.onToggleWebSearch != null) ...<Widget>[
-                            const SizedBox(width: 6),
-                            _WebSearchPill(
-                              active: widget.webSearchEnabled,
-                              onTap: widget.onToggleWebSearch!,
-                            ),
-                          ],
-                          if (widget.voiceReplyArmed && _hasInput) ...<Widget>[
-                            const SizedBox(width: 6),
-                            Tooltip(
-                              message: 'Resposta falada ativa — toque para silenciar',
-                              child: SpringPressable(
-                                key: const ValueKey<String>('voice-modality-pill'),
-                                onTap: widget.onToggleVoiceReplyArmed,
-                                semanticLabel: 'Desativar resposta falada neste envio',
-                                hapticStyle: HigHaptic.selection,
-                                child: Container(
-                                  height: 34,
-                                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                                  decoration: BoxDecoration(
-                                    color: ChatbotColors.systemBlue.withAlpha(32),
-                                    borderRadius: BorderRadius.circular(17),
-                                    border: Border.all(
-                                      color: ChatbotColors.systemBlue.withAlpha(115),
-                                      width: 0.6,
-                                    ),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: <Widget>[
-                                      const Icon(Icons.volume_up_rounded, size: 15, color: ChatbotColors.systemBlue),
-                                      const SizedBox(width: 4),
-                                      Text(
-                                        'Voz',
-                                        style: ChatbotType.caption.copyWith(
-                                          color: ChatbotColors.systemBlue,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 3),
-                                      const Icon(Icons.close_rounded, size: 13, color: ChatbotColors.systemBlue),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
+                      child: _ModeSelectorPill(
+                        mode: widget.mode,
+                        onTap: () => widget.onModeChanged(
+                          widget.mode == ChatMode.fast ? ChatMode.thinking : ChatMode.fast,
+                        ),
                       ),
                     ),
                   ),
@@ -585,16 +648,21 @@ class _GrokComposerState extends State<GrokComposer> {
 
 class _HigAttachmentTile extends StatelessWidget {
   const _HigAttachmentTile({
+    super.key,
     required this.icon,
     required this.label,
     required this.onTap,
     this.accent = ChatbotColors.label,
+    this.subtitle,
+    this.active = false,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
   final Color accent;
+  final String? subtitle;
+  final bool active;
 
   @override
   Widget build(BuildContext context) {
@@ -604,11 +672,14 @@ class _HigAttachmentTile extends StatelessWidget {
       pressedScale: 0.96,
       hapticStyle: HigHaptic.light,
       child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
+        padding: const EdgeInsets.symmetric(vertical: 15, horizontal: 10),
         decoration: BoxDecoration(
-          color: ChatbotColors.surfaceTertiary,
+          color: active ? accent.withAlpha(28) : ChatbotColors.surfaceTertiary,
           borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: ChatbotColors.hairline, width: 0.5),
+          border: Border.all(
+            color: active ? accent.withAlpha(165) : ChatbotColors.hairline,
+            width: active ? 0.9 : 0.5,
+          ),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -617,22 +688,34 @@ class _HigAttachmentTile extends StatelessWidget {
               width: 44,
               height: 44,
               decoration: BoxDecoration(
-                color: accent.withAlpha(28),
+                color: accent.withAlpha(active ? 44 : 28),
                 shape: BoxShape.circle,
-                border: Border.all(color: accent.withAlpha(65), width: 0.5),
+                border: Border.all(color: accent.withAlpha(active ? 130 : 65), width: 0.5),
               ),
               child: Icon(icon, color: accent, size: 22),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 9),
             Text(
               label,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: ChatbotType.footnote.copyWith(
-                color: ChatbotColors.label,
-                fontWeight: FontWeight.w500,
+                color: active ? accent : ChatbotColors.label,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w500,
               ),
             ),
+            if (subtitle != null && subtitle!.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 2),
+              Text(
+                subtitle!,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ChatbotType.caption.copyWith(
+                  color: active ? accent : ChatbotColors.secondary,
+                  fontSize: 11,
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -787,71 +870,6 @@ class _ModeSelectorPill extends StatelessWidget {
               ),
             ),
           ],
-        ),
-      ),
-    );
-  }
-}
-
-class _WebSearchPill extends StatelessWidget {
-  const _WebSearchPill({required this.active, required this.onTap});
-
-  final bool active;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final bool reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
-    return Tooltip(
-      message: active ? 'Pesquisa na web ativa — toque para desativar' : 'Pesquisar na web em tempo real',
-      child: SpringPressable(
-        key: const ValueKey<String>('web-search-pill'),
-        onTap: onTap,
-        semanticLabel: active ? 'Desativar pesquisa na web' : 'Ativar pesquisa na web',
-        hapticStyle: HigHaptic.selection,
-        child: AnimatedContainer(
-          duration: reduceMotion ? Duration.zero : ChatbotMotion.layoutDuration,
-          curve: ChatbotMotion.smooth,
-          height: 40,
-          padding: EdgeInsets.symmetric(horizontal: active ? 11 : 12),
-          decoration: BoxDecoration(
-            color: active
-                ? ChatbotColors.systemBlue.withAlpha(38)
-                : ChatbotColors.surfaceTertiary,
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(
-              color: active
-                  ? ChatbotColors.systemBlue.withAlpha(165)
-                  : ChatbotColors.hairline,
-              width: 0.6,
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(
-                Icons.public_rounded,
-                size: 16,
-                color: active ? ChatbotColors.systemBlue : ChatbotColors.secondary,
-              ),
-              const SizedBox(width: 5),
-              Text(
-                'Web',
-                style: ChatbotType.subhead.copyWith(
-                  color: active ? ChatbotColors.systemBlue : ChatbotColors.label,
-                  fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-                ),
-              ),
-              if (active) ...<Widget>[
-                const SizedBox(width: 4),
-                const Icon(
-                  Icons.close_rounded,
-                  size: 14,
-                  color: ChatbotColors.systemBlue,
-                ),
-              ],
-            ],
-          ),
         ),
       ),
     );

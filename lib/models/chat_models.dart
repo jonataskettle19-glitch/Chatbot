@@ -17,18 +17,24 @@ class WebSource {
     required this.url,
     required this.domain,
     this.snippet = '',
+    this.status = 'found',
+    this.official = false,
   });
 
   final String title;
   final String url;
   final String domain;
   final String snippet;
+  final String status; // 'found' | 'reading' | 'read'
+  final bool official;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
         'title': title,
         'url': url,
         'domain': domain,
         'snippet': snippet,
+        'status': status,
+        'official': official,
       };
 
   factory WebSource.fromJson(Map<String, dynamic> json) => WebSource(
@@ -36,6 +42,8 @@ class WebSource {
         url: '${json['url'] ?? ''}'.trim(),
         domain: '${json['domain'] ?? 'web'}'.trim(),
         snippet: '${json['snippet'] ?? ''}'.trim(),
+        status: '${json['status'] ?? 'found'}'.trim(),
+        official: json['official'] == true,
       );
 }
 

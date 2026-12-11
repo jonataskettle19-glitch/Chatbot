@@ -74,11 +74,16 @@ def test_chat_transcribe_synthesize_routes(monkeypatch: pytest.MonkeyPatch) -> N
 
     h = client.get("/health")
     assert h.status_code == 200
-    assert h.json()["version"] == "5.8.0"
+    assert h.json()["version"] == "5.9.0"
     assert h.json()["web_research"] is True
     assert h.json()["streaming_tts"] is True
     assert h.json()["background_runs"] is True
     assert h.json()["active"] is True
+    pool_pub = h.json()["instant_pool"]
+    assert pool_pub["fast_model"] == "gemma-4-26b-a4b-it-chimeraxheretic"
+    assert pool_pub["thinking_model"] == "Gemma-4-31B-Gembrain-uncensored-heretic"
+    assert pool_pub["live_model"] == "gemma-4-26b-a4b-it-chimeraxheretic"
+    assert pool_pub["stt_model"] == "gpt-4o-mini-transcribe"
     assert "sk-nano-test" not in h.text
 
     chat = client.post(
@@ -199,13 +204,16 @@ def test_web_research_distillation_and_sse_integration(monkeypatch: pytest.Monke
         raw_prompt: str,
         *,
         max_results: int = 12,
-        read_pages: int = 6,
+        read_pages: int = 7,
         history: Any = None,
+        planner_fn: Any = None,
+        on_progress: Any = None,
     ) -> web_research.WebResearchResult:
         return web_research.WebResearchResult(
             query="EB-2 NIW Matter Dhanasar",
             lang="pt",
             elapsed_ms=420,
+            intent="Requisitos oficiais do visto EB-2 NIW",
             sources=[
                 web_research.WebSource(
                     title="Matter of Dhanasar — USCIS Policy Manual",
@@ -213,6 +221,8 @@ def test_web_research_distillation_and_sse_integration(monkeypatch: pytest.Monke
                     domain="uscis.gov",
                     snippet="Three prongs: substantial merit, well positioned, balance of factors.",
                     excerpt="Under Matter of Dhanasar, petitioners must satisfy three prongs.",
+                    status="read",
+                    official=True,
                 )
             ],
         )
@@ -337,3 +347,93 @@ def test_detached_background_run_resume_and_web_spam_filter(monkeypatch: pytest.
     )
     assert "huang" in q_ctx.lower()
     assert "respota" not in q_ctx.lower()
+
+
+def test_dual_model_routing_and_semantic_antispam(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import web_research
+
+    # 1. Roteamento estrito: Rápido -> 26B-A4B Heretic | Pensar -> 31B Heretic | Ao Vivo -> 26B-A4B Heretic
+    monkeypatch.setenv("LLM_PROVIDER", "nanogpt")
+    monkeypatch.setenv("NANOGPT_API_KEY", "sk-nano-test")
+    cfg = instant_pool.InstantPoolManager().resolve()
+    assert cfg.effective_fast_model == "gemma-4-26b-a4b-it-chimeraxheretic"
+    assert cfg.model == "Gemma-4-31B-Gembrain-uncensored-heretic"
+    assert cfg.effective_live_model == "gemma-4-26b-a4b-it-chimeraxheretic"
+    assert cfg.effective_stt_model == "gpt-4o-mini-transcribe"
+
+    seen_models: list[str] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        async def __aenter__(self) -> "_FakeResp":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def aiter_lines(self) -> AsyncIterator[str]:
+            yield 'data: {"choices":[{"delta":{"content":"ok"}}]}'
+            yield "data: [DONE]"
+
+    class _FakeClient:
+        def stream(self, method: str, url: str, headers: Any = None, json: Any = None) -> _FakeResp:
+            seen_models.append(str((json or {}).get("model") or ""))
+            return _FakeResp()
+
+    monkeypatch.setattr(instant_pool, "_get_shared_http_client", lambda: _FakeClient())
+
+    async def _check_routing() -> None:
+        async for _ in instant_pool.stream_instant_pool_chat(
+            cfg, {"messages": [{"role": "user", "content": "oi"}], "thinking": False}, voice_mode=False
+        ):
+            pass
+        async for _ in instant_pool.stream_instant_pool_chat(
+            cfg, {"messages": [{"role": "user", "content": "oi"}], "thinking": True}, voice_mode=False
+        ):
+            pass
+        async for _ in instant_pool.stream_instant_pool_chat(
+            cfg, {"messages": [{"role": "user", "content": "oi"}], "thinking": False}, voice_mode=True
+        ):
+            pass
+
+    asyncio.run(_check_routing())
+    assert seen_models == [
+        "gemma-4-26b-a4b-it-chimeraxheretic",
+        "Gemma-4-31B-Gembrain-uncensored-heretic",
+        "gemma-4-26b-a4b-it-chimeraxheretic",
+    ]
+
+    # 2. Vistv2NW / habilidades W's corrige para EB-2 NIW e rejeita 100% lixo tipo Copa do Mundo!
+    norm = web_research.normalize_prompt_typos("pesquise sobre o Vistv2NW habilidades W's")
+    assert "EB-2 NIW" in norm
+    soccer_noise = web_research.WebSource(
+        title="Copa do Mundo 2026: tabela de jogos de futebol",
+        url="https://esporte.exemplo.com/copa-do-mundo",
+        domain="esporte.exemplo.com",
+        snippet="Seleção brasileira na Copa do Mundo da FIFA.",
+    )
+    uscis_official = web_research.WebSource(
+        title="Chapter 5 - Advanced Degree or Exceptional Ability (EB-2 NIW)",
+        url="https://www.uscis.gov/policy-manual/volume-6-part-f-chapter-5",
+        domain="uscis.gov",
+        snippet="National Interest Waiver Matter of Dhanasar criteria.",
+    )
+    sc_noise = web_research._score_source_relevance(
+        soccer_noise,
+        query_terms=["EB-2", "NIW", "USCIS"],
+        anchor_terms=["EB-2", "NIW"],
+        must_match=["eb-2", "niw", "uscis", "dhanasar"],
+        official_domains=["uscis.gov"],
+    )
+    sc_uscis = web_research._score_source_relevance(
+        uscis_official,
+        query_terms=["EB-2", "NIW", "USCIS"],
+        anchor_terms=["EB-2", "NIW"],
+        must_match=["eb-2", "niw", "uscis", "dhanasar"],
+        official_domains=["uscis.gov"],
+    )
+    assert sc_noise == 0
+    assert sc_uscis >= 20
+    assert uscis_official.official is True

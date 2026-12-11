@@ -1,10 +1,10 @@
-"""Motor de inferência, voz expressiva e transcrição 100% na nuvem para o Chatbot.
+"""Motor de inferência, voz expressiva e transcrição 100% na nuvem para o Chatbot (v5.9.0).
 
 Arquitetura limpa e exclusiva de Chatbot (zero legado Kaggle/Modal/FSRS):
-- Chat principal: `Gemma-4-31B-Gembrain-uncensored-heretic` (sem censura + Visão)
-- Modo Ao Vivo: `gemma-4-26b-a4b-it-chimeraxheretic` (MoE rápido sem censura + Visão)
-- Voz expressiva na nuvem: `gpt-4o-mini-tts` (24 kHz PCM16 nativo, adapta tom à conversa)
-- Ouvido 100% na nuvem: `Whisper-Large-V3` (`/audio/transcriptions`)
+- Chat Rápido & Modo Ao Vivo: `gemma-4-26b-a4b-it-chimeraxheretic` (MoE 26B-A4B rápido sem censura + Visão)
+- Chat Pensar (raciocínio profundo): `Gemma-4-31B-Gembrain-uncensored-heretic` (31B Dense sem censura + Visão)
+- Voz expressiva na nuvem: `gpt-4o-mini-tts` (24 kHz PCM16 nativo em streaming, adapta tom à conversa)
+- Ouvido 100% na nuvem: `gpt-4o-mini-transcribe` (`/audio/transcriptions`, fallback `Whisper-Large-V3`)
 - Suporte integral a `system_prompt` personalizado do usuário (sobrescreve 100% o padrão).
 """
 
@@ -27,11 +27,13 @@ import httpx
 INSTANT_POOL_PRESETS: Dict[str, Dict[str, Any]] = {
     "nanogpt": {
         "id": "nanogpt",
-        "label": "NanoGPT · Gemma 4 31B Heretic",
-        "short_label": "Gemma 4 31B Heretic",
+        "label": "NanoGPT · Gemma 4 Heretic (26B Rápido / 31B Pensar)",
+        "short_label": "Gemma 4 Heretic",
         "api_base": "https://nano-gpt.com/api/v1",
         "model": "Gemma-4-31B-Gembrain-uncensored-heretic",
+        "fast_model": "gemma-4-26b-a4b-it-chimeraxheretic",
         "live_model": "gemma-4-26b-a4b-it-chimeraxheretic",
+        "stt_model": "gpt-4o-mini-transcribe",
         "env_key": "NANOGPT_API_KEY",
         "uncensored": True,
         "signup_url": "https://nano-gpt.com",
@@ -42,7 +44,9 @@ INSTANT_POOL_PRESETS: Dict[str, Dict[str, Any]] = {
         "short_label": "Chutes TEE",
         "api_base": "https://llm.chutes.ai/v1",
         "model": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE",
+        "fast_model": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE",
         "live_model": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE",
+        "stt_model": "Whisper-Large-V3",
         "env_key": "CHUTES_API_KEY",
         "uncensored": True,
         "signup_url": "https://chutes.ai",
@@ -53,7 +57,9 @@ INSTANT_POOL_PRESETS: Dict[str, Dict[str, Any]] = {
         "short_label": "Custom /v1",
         "api_base": "",
         "model": "",
+        "fast_model": "",
         "live_model": "",
+        "stt_model": "whisper-1",
         "env_key": "LLM_API_KEY",
         "uncensored": True,
         "signup_url": "",
@@ -106,6 +112,8 @@ class PoolConfig:
     model: str
     live_api_base: str = ""
     live_model: str = ""
+    fast_model: str = ""
+    stt_model: str = ""
 
     @property
     def active(self) -> bool:
@@ -119,6 +127,15 @@ class PoolConfig:
     def effective_live_model(self) -> str:
         return self.live_model.strip() or self.model
 
+    @property
+    def effective_fast_model(self) -> str:
+        return self.fast_model.strip() or self.model
+
+    @property
+    def effective_stt_model(self) -> str:
+        preset = INSTANT_POOL_PRESETS.get(self.provider) or {}
+        return self.stt_model.strip() or str(preset.get("stt_model") or "gpt-4o-mini-transcribe")
+
     def for_live(self) -> "PoolConfig":
         return PoolConfig(
             provider=self.provider,
@@ -127,6 +144,8 @@ class PoolConfig:
             model=self.effective_live_model,
             live_api_base=self.live_api_base,
             live_model=self.live_model,
+            fast_model=self.effective_live_model,
+            stt_model=self.effective_stt_model,
         )
 
     @property
@@ -147,8 +166,11 @@ class PoolConfig:
             "short_label": self.short_label,
             "api_base": self.api_base,
             "model": self.model,
+            "thinking_model": self.model,
+            "fast_model": self.effective_fast_model,
             "live_api_base": self.effective_live_api_base,
             "live_model": self.effective_live_model,
+            "stt_model": self.effective_stt_model,
             "api_key_configured": bool(self.api_key),
         }
 
@@ -200,12 +222,15 @@ class InstantPoolManager:
         if (req_key or "").strip():
             prov = rp if rp in INSTANT_POOL_PRESETS else ("custom" if (req_base or "").strip() else "nanogpt")
             preset = INSTANT_POOL_PRESETS.get(prov, {})
+            explicit_m = (req_model or "").strip()
             return PoolConfig(
                 provider=prov,
                 api_base=_normalize_api_base(req_base or "") or str(preset.get("api_base") or ""),
                 api_key=(req_key or "").strip(),
-                model=(req_model or "").strip() or str(preset.get("model") or ""),
-                live_model=str(preset.get("live_model") or ""),
+                model=explicit_m or str(preset.get("model") or ""),
+                live_model=explicit_m or str(preset.get("live_model") or ""),
+                fast_model=explicit_m or str(preset.get("fast_model") or ""),
+                stt_model=str(preset.get("stt_model") or ""),
             )
 
         if self._runtime_key:
@@ -217,14 +242,18 @@ class InstantPoolManager:
                 api_key=self._runtime_key,
                 model=self._runtime_model or str(preset.get("model") or ""),
                 live_model=str(preset.get("live_model") or ""),
+                fast_model=self._runtime_model or str(preset.get("fast_model") or ""),
+                stt_model=str(preset.get("stt_model") or ""),
             )
 
         env_prov = os.environ.get("LLM_PROVIDER", "").strip().lower()
         env_key = os.environ.get("LLM_API_KEY", "").strip()
         env_base = _normalize_api_base(os.environ.get("LLM_API_BASE", ""))
         env_model = os.environ.get("LLM_MODEL", "").strip()
+        env_fast_model = os.environ.get("LLM_FAST_MODEL", "").strip()
         env_live_base = _normalize_api_base(os.environ.get("LLM_LIVE_API_BASE", ""))
         env_live_model = os.environ.get("LLM_LIVE_MODEL", "").strip()
+        env_stt_model = os.environ.get("LLM_STT_MODEL", "").strip()
 
         if env_key:
             prov = env_prov if env_prov in INSTANT_POOL_PRESETS else ("custom" if env_base else "nanogpt")
@@ -236,6 +265,8 @@ class InstantPoolManager:
                 model=env_model or str(preset.get("model") or ""),
                 live_api_base=env_live_base,
                 live_model=env_live_model or str(preset.get("live_model") or ""),
+                fast_model=env_fast_model or str(preset.get("fast_model") or ""),
+                stt_model=env_stt_model or str(preset.get("stt_model") or ""),
             )
 
         if env_prov in INSTANT_POOL_PRESETS:
@@ -249,6 +280,8 @@ class InstantPoolManager:
                     model=env_model or str(preset["model"]),
                     live_api_base=env_live_base,
                     live_model=env_live_model or str(preset.get("live_model") or ""),
+                    fast_model=env_fast_model or str(preset.get("fast_model") or ""),
+                    stt_model=env_stt_model or str(preset.get("stt_model") or ""),
                 )
 
         for pid in _AUTO_DETECT_ORDER:
@@ -262,6 +295,8 @@ class InstantPoolManager:
                     model=env_model or str(preset["model"]),
                     live_api_base=env_live_base,
                     live_model=env_live_model or str(preset.get("live_model") or ""),
+                    fast_model=env_fast_model or str(preset.get("fast_model") or ""),
+                    stt_model=env_stt_model or str(preset.get("stt_model") or ""),
                 )
 
         return PoolConfig(provider="", api_base="", api_key="", model="")
@@ -341,10 +376,15 @@ async def stream_instant_pool_chat(
     if not isinstance(max_tokens, int) or max_tokens <= 0:
         max_tokens = 3200 if thinking else (420 if voice_mode else 2048)
 
-    # Obedece estritamente o modelo configurado (ZERO troca silenciosa, ZERO RLHF censurado):
-    # - Chat normal (Rápido e Pensar): Gemma-4-31B-Gembrain-uncensored-heretic (31B Heretic 100%)
-    # - Modo Ao Vivo: gemma-4-26b-a4b-it-chimeraxheretic (26B-A4B MoE rápido sem censura + Visão)
-    chosen_model = cfg.model
+    # Roteamento estrito 100% sem censura + Visão (ZERO troca para RLHF):
+    # - Chat Rápido & Modo Ao Vivo: gemma-4-26b-a4b-it-chimeraxheretic (26B-A4B MoE ultra-rápido)
+    # - Chat Pensar (raciocínio profundo): Gemma-4-31B-Gembrain-uncensored-heretic (31B Dense completo)
+    if voice_mode:
+        chosen_model = cfg.effective_live_model
+    elif thinking:
+        chosen_model = cfg.model
+    else:
+        chosen_model = cfg.effective_fast_model
     fallback_model = ""
     if cfg.provider == "nanogpt" and has_image and chosen_model.startswith("TEE/"):
         chosen_model = cfg.effective_live_model or _NANOGPT_VISION_FALLBACK
@@ -533,28 +573,103 @@ async def transcribe_instant_pool_pcm16(
     stt_model: str = "",
     raise_on_error: bool = False,
 ) -> str:
-    """Transcreve PCM16 100% na nuvem com baixa latência (Wizper/Whisper-Large-V3)."""
+    """Transcreve PCM16 100% na nuvem com alta precisão e baixa latência (`gpt-4o-mini-transcribe` -> fallback `Whisper-Large-V3`)."""
     if not pcm_bytes or len(pcm_bytes) < 1600 or not cfg.active:
         return ""
     trimmed = trim_pcm16_silence(pcm_bytes, sample_rate=sample_rate)
     wav_bytes = pcm16_to_wav_bytes(trimmed, sample_rate=sample_rate)
     stt_url = f"{cfg.api_base}/audio/transcriptions"
-    default_stt = "whisper-1"
-    model_name = stt_model.strip() or os.environ.get("LLM_STT_MODEL", default_stt).strip() or default_stt
+    primary_model = (
+        stt_model.strip()
+        or os.environ.get("LLM_STT_MODEL", "").strip()
+        or cfg.effective_stt_model
+    )
+    candidates = [primary_model]
+    if not stt_model.strip() and primary_model != "Whisper-Large-V3":
+        candidates.append("Whisper-Large-V3")
+
     headers = {"Authorization": f"Bearer {cfg.api_key}"}
-    files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
-    data = {"model": model_name, "language": language}
     client = _get_shared_http_client()
-    resp = await client.post(stt_url, headers=headers, files=files, data=data, timeout=30.0)
-    if resp.status_code != 200:
-        if raise_on_error:
-            raise RuntimeError(f"STT {cfg.short_label} HTTP {resp.status_code}: {resp.text[:200]}")
-        return ""
+    last_err = ""
+    for model_name in candidates:
+        files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
+        data: Dict[str, Any] = {"model": model_name, "language": language}
+        if "gpt-4o" in model_name.lower():
+            data["prompt"] = (
+                "Transcreva fielmente em português brasileiro natural, mantendo siglas, termos técnicos, "
+                "nomes próprios e inglês quando falados (ex: EB-2 NIW, USCIS, NVIDIA, Apple HIG, NFL, NBA)."
+            )
+        try:
+            resp = await client.post(stt_url, headers=headers, files=files, data=data, timeout=22.0)
+        except Exception as exc:
+            last_err = str(exc)
+            continue
+        if resp.status_code == 200:
+            try:
+                payload = resp.json()
+                txt = str(payload.get("text") or "").strip()
+                if txt:
+                    return txt
+            except Exception:
+                txt = resp.text.strip()
+                if txt:
+                    return txt
+        else:
+            last_err = f"STT {model_name} HTTP {resp.status_code}: {resp.text[:200]}"
+    if raise_on_error and last_err:
+        raise RuntimeError(last_err)
+    return ""
+
+
+async def quick_complete_json(
+    cfg: PoolConfig,
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int = 240,
+    timeout: float = 2.8,
+) -> Optional[Dict[str, Any]]:
+    """Executa chamada ultrarrápida (26B-A4B MoE, enable_thinking=False) para planejamento semântico JSON."""
+    if not cfg.active:
+        return None
+    target_model = cfg.effective_fast_model
+    endpoint = f"{cfg.api_base}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {cfg.api_key}",
+        "Content-Type": "application/json",
+    }
+    payload: Dict[str, Any] = {
+        "model": target_model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "stream": False,
+        "max_tokens": max_tokens,
+        "temperature": 0.1,
+    }
+    if cfg.provider in ("nanogpt", "chutes"):
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     try:
-        payload = resp.json()
-        return str(payload.get("text") or "").strip()
+        client = _get_shared_http_client()
+        resp = await client.post(endpoint, headers=headers, json=payload, timeout=timeout)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            return None
+        raw = str(((choices[0] or {}).get("message") or {}).get("content") or "").strip()
+        if not raw:
+            return None
+        # Extrai bloco JSON mesmo se vier cercado de ```json ... ```
+        m = re.search(r"\{[\s\S]*\}", raw)
+        if not m:
+            return None
+        parsed = json.loads(m.group(0))
+        return parsed if isinstance(parsed, dict) else None
     except Exception:
-        return resp.text.strip()
+        return None
 
 
 def build_adaptive_voice_instructions(text: str) -> str:
