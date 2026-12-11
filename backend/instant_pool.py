@@ -27,12 +27,11 @@ import httpx
 INSTANT_POOL_PRESETS: Dict[str, Dict[str, Any]] = {
     "nanogpt": {
         "id": "nanogpt",
-        "label": "NanoGPT · Gemma 4 Turbo Sem Censura",
-        "short_label": "Gemma 4 Turbo",
+        "label": "NanoGPT · Gemma 4 31B Heretic",
+        "short_label": "Gemma 4 31B Heretic",
         "api_base": "https://nano-gpt.com/api/v1",
-        "model": "TEE/gemma-4-26b-a4b-uncensored",
+        "model": "Gemma-4-31B-Gembrain-uncensored-heretic",
         "live_model": "gemma-4-26b-a4b-it-chimeraxheretic",
-        "vision_model": "gemma-4-26b-a4b-it-chimeraxheretic",
         "env_key": "NANOGPT_API_KEY",
         "uncensored": True,
         "signup_url": "https://nano-gpt.com",
@@ -342,23 +341,13 @@ async def stream_instant_pool_chat(
     if not isinstance(max_tokens, int) or max_tokens <= 0:
         max_tokens = 2400 if thinking else (420 if voice_mode else 1536)
 
-    # Seleciona modelo ótimo: TEE Turbo (105-175 tok/s) em texto; ChimeraX Heretic em imagens (Vision)
+    # Obedece estritamente o modelo configurado:
+    # - Chat normal: Gemma-4-31B-Gembrain-uncensored-heretic (31B Heretic 100% sem troca silenciosa)
+    # - Modo Ao Vivo: gemma-4-26b-a4b-it-chimeraxheretic (26B-A4B MoE rápido + Visão)
     chosen_model = cfg.model
     fallback_model = ""
-    if cfg.provider == "nanogpt":
-        force_31b = os.environ.get("LLM_FORCE_SLOW_31B", "").strip().lower() == "true"
-        is_legacy_slow = (
-            chosen_model == "Gemma-4-31B-Gembrain-uncensored-heretic"
-            and not str(body.get("api_model") or "").strip()
-            and not force_31b
-        )
-        if has_image and (chosen_model.startswith("TEE/") or is_legacy_slow):
-            chosen_model = cfg.effective_live_model or _NANOGPT_VISION_FALLBACK
-        elif not has_image and (is_legacy_slow or (voice_mode and chosen_model == _NANOGPT_VISION_FALLBACK)):
-            chosen_model = "TEE/gemma-4-26b-a4b-uncensored"
-            fallback_model = _NANOGPT_VISION_FALLBACK
-        elif chosen_model.startswith("TEE/"):
-            fallback_model = cfg.effective_live_model or _NANOGPT_VISION_FALLBACK
+    if cfg.provider == "nanogpt" and has_image and chosen_model.startswith("TEE/"):
+        chosen_model = cfg.effective_live_model or _NANOGPT_VISION_FALLBACK
 
     oai_messages = build_openai_messages(body, voice_mode=voice_mode)
 

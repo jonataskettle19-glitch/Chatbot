@@ -48,7 +48,7 @@ def test_chat_transcribe_synthesize_routes(monkeypatch: pytest.MonkeyPatch) -> N
         cfg: instant_pool.PoolConfig, body: Dict[str, Any], *, voice_mode: bool = False
     ) -> AsyncIterator[Dict[str, Any]]:
         captured_body.update(body)
-        assert cfg.model == "TEE/gemma-4-26b-a4b-uncensored"
+        assert cfg.model == "Gemma-4-31B-Gembrain-uncensored-heretic"
         yield {"type": "thinking", "delta": "Analisando..."}
         yield {"type": "content", "delta": "Resposta limpa e sem censura."}
         yield {"type": "done"}
@@ -74,7 +74,7 @@ def test_chat_transcribe_synthesize_routes(monkeypatch: pytest.MonkeyPatch) -> N
 
     h = client.get("/health")
     assert h.status_code == 200
-    assert h.json()["version"] == "5.5.0"
+    assert h.json()["version"] == "5.6.0"
     assert h.json()["web_research"] is True
     assert h.json()["streaming_tts"] is True
     assert h.json()["active"] is True

@@ -548,5 +548,44 @@ void main() {
       ChatbotApiClient.closeSharedClient();
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('Cadeia de pensamento fica OCULTA por padrão estilo Grok e só abre ao tocar na seta',
+        (WidgetTester tester) async {
+      final ChatMessage thinkingMsg = ChatMessage(
+        id: 'th-1',
+        isUser: false,
+        text: '',
+        thinking: '* Goal: Acknowledge the greeting and invite conversation.',
+        thinkingMs: 1800,
+        isStreaming: true,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: Scaffold(
+            body: MediaQuery(
+              data: const MediaQueryData(size: Size(412, 915), disableAnimations: true),
+              child: ChatMessageBubble(message: thinkingMsg),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Enquanto pensa: mostra apenas 'Pensando · 1,8s' + seta; pensamento cru 100% OCULTO!
+      expect(find.text('Pensando · 1,8s'), findsOneWidget);
+      expect(find.textContaining('Acknowledge the greeting'), findsNothing);
+
+      // Tocar na seta revela a cadeia de pensamento
+      await tester.tap(find.byKey(const ValueKey<String>('thought-toggle-th-1')));
+      await tester.pump();
+      expect(find.textContaining('Acknowledge the greeting'), findsOneWidget);
+
+      // Tocar novamente oculta de volta
+      await tester.tap(find.byKey(const ValueKey<String>('thought-toggle-th-1')));
+      await tester.pump();
+      expect(find.textContaining('Acknowledge the greeting'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
   });
 }

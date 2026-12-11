@@ -52,7 +52,7 @@ _ORIG_SYNTH_FN = synthesize_instant_pool_pcm24k
 
 
 def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
-    app = FastAPI(title="Chatbot Cloud API", version="5.5.0")
+    app = FastAPI(title="Chatbot Cloud API", version="5.6.0")
     db = store or SupabaseStore()
     pool = InstantPoolManager()
     last_prewarm_at: List[float] = [0.0]
@@ -115,7 +115,7 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
             background_tasks.add_task(prewarm_upstream_connection, cfg)
         return JSONResponse({
             "status": "ok",
-            "version": "5.5.0",
+            "version": "5.6.0",
             "role": "chatbot-cloud-api",
             "provider": f"instant-pool-{cfg.provider}" if cfg.active else "unconfigured",
             "active": cfg.active,

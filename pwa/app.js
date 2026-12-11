@@ -485,7 +485,8 @@ function appendBubble(role, text = '', imageDataUrl = '') {
   const details = document.createElement('details');
   details.className = 'thinking-box hidden';
   const summary = document.createElement('summary');
-  summary.textContent = 'Pensamento';
+  summary.innerHTML = '<span class="think-dot" aria-hidden="true"></span><span class="think-label">Pensando</span>';
+  const thinkLabel = summary.querySelector('.think-label');
   const thinkPre = document.createElement('pre');
   details.appendChild(summary);
   details.appendChild(thinkPre);
@@ -519,13 +520,36 @@ function appendBubble(role, text = '', imageDataUrl = '') {
   const bubble = {
     wrap,
     details,
+    thinkLabel,
     thinkPre,
+    thinkStartMs: 0,
+    thinkLocked: false,
     statusDiv,
     replyDiv,
     sourcesWrap,
     actions,
     rawText: text,
     rafPending: false,
+    appendThinking(delta) {
+      if (!delta) return;
+      if (!bubble.thinkStartMs) bubble.thinkStartMs = performance.now();
+      details.classList.remove('hidden');
+      details.classList.add('active');
+      thinkPre.textContent += delta;
+      if (thinkLabel && !bubble.thinkLocked) {
+        const s = ((performance.now() - bubble.thinkStartMs) / 1000).toFixed(1).replace('.', ',');
+        thinkLabel.textContent = `Pensando · ${s}s`;
+      }
+    },
+    finishThinking() {
+      if (bubble.thinkLocked || !bubble.thinkStartMs) return;
+      bubble.thinkLocked = true;
+      details.classList.remove('active');
+      if (thinkLabel) {
+        const s = ((performance.now() - bubble.thinkStartMs) / 1000).toFixed(1).replace('.', ',');
+        thinkLabel.textContent = `Pensou por ${s}s`;
+      }
+    },
     setStatus(msg) {
       if (!msg) {
         statusDiv.classList.add('hidden');
@@ -565,6 +589,7 @@ function appendBubble(role, text = '', imageDataUrl = '') {
     },
     finalize() {
       bubble.rafPending = false;
+      bubble.finishThinking();
       bubble.setStatus('');
       replyDiv.classList.remove('streaming-fade');
       renderMarkdownInto(replyDiv, bubble.rawText);
@@ -834,9 +859,9 @@ async function sendTextMessage(overrideText = null) {
           scrollToBottomIfPinned(false);
         } else if (ev.type === 'thinking') {
           assistant.setStatus('');
-          assistant.details.classList.remove('hidden');
-          assistant.thinkPre.textContent += ev.delta || '';
+          assistant.appendThinking(ev.delta || '');
         } else if (ev.type === 'content') {
+          assistant.finishThinking();
           assistant.setStatus('');
           assistant.rawText += ev.delta || '';
           assistant.scheduleRender();

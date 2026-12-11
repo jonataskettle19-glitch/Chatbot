@@ -621,11 +621,14 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       imageBytes: currentAtt?.imageBytes,
       fileName: currentAtt?.fileName,
     );
+    final bool thinkingEnabled = _settings.mode == ChatMode.thinking;
     final ChatMessage assistantMsg = ChatMessage(
       id: 'a-${DateTime.now().microsecondsSinceEpoch}',
       isUser: false,
       text: '',
-      statusText: _settings.webSearchEnabled ? 'Pesquisando na web...' : 'Respondendo...',
+      statusText: _settings.webSearchEnabled
+          ? 'Pesquisando na web...'
+          : (thinkingEnabled ? 'Pensando' : 'Respondendo...'),
       isStreaming: true,
     );
 
@@ -633,12 +636,16 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       _isSending = true;
       if (presetPrompt == null) _controller.clear();
       _attachment = null;
+      if (_activeChat.messages.isEmpty && effectivePrompt.isNotEmpty) {
+        _activeChat.title = effectivePrompt.length > 34
+            ? '${effectivePrompt.substring(0, 34).trim()}…'
+            : effectivePrompt;
+      }
       _activeChat.messages.add(userMsg);
       _activeChat.messages.add(assistantMsg);
     });
     _scrollToBottom(force: true, animate: true);
 
-    final bool thinkingEnabled = _settings.mode == ChatMode.thinking;
     final Stopwatch watch = Stopwatch()..start();
     bool lockedThinkingTime = false;
     _streamFlushTimer?.cancel();

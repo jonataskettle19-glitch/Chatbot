@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart' show CupertinoActivityIndicator;
 import 'package:flutter/material.dart';
@@ -151,97 +152,116 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
   Widget _buildAssistantBlock() {
     final ChatMessage m = widget.message;
     final bool hasThinking = m.thinking.trim().isNotEmpty;
-    final bool stillThinking = m.isStreaming && hasThinking && m.text.isEmpty;
-    final bool expanded = _thoughtExpanded || stillThinking;
+    final bool statusIsThinking =
+        m.isStreaming && m.text.isEmpty && m.statusText.toLowerCase().startsWith('pensando');
+    final bool stillThinking = m.isStreaming && m.text.isEmpty && (hasThinking || statusIsThinking);
+    // Cadeia de pensamento SEMPRE oculta por padrão (estilo Grok): abre apenas quando o usuário toca na seta.
+    final bool expanded = _thoughtExpanded && hasThinking;
     final bool reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final String secLabel = m.thinkingMs >= 100
+        ? '${(m.thinkingMs / 1000).toStringAsFixed(1).replaceAll('.', ',')}s'
+        : '';
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 24, left: 2, right: 2),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          if (hasThinking) ...<Widget>[
-            SpringPressable(
-              onTap: () => setState(() => _thoughtExpanded = !_thoughtExpanded),
-              pressedScale: 0.985,
-              hapticStyle: HigHaptic.selection,
-              child: AnimatedSize(
-                duration: reduceMotion ? Duration.zero : ChatbotMotion.layoutDuration,
-                curve: ChatbotMotion.smooth,
-                alignment: Alignment.topCenter,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
-                  decoration: BoxDecoration(
-                    color: ChatbotColors.surfaceElevated,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: stillThinking
-                          ? ChatbotColors.thinkingAccent.withAlpha(110)
-                          : ChatbotColors.hairline,
-                      width: 0.5,
-                    ),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          if (stillThinking)
-                            CupertinoActivityIndicator(
-                              radius: 6.5,
-                              color: ChatbotColors.thinkingAccent,
-                              animating: !reduceMotion,
-                            )
-                          else
-                            const Icon(
-                              Icons.psychology_alt_outlined,
-                              size: 16,
+          if (hasThinking || stillThinking) ...<Widget>[
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                SpringPressable(
+                  key: ValueKey<String>('thought-toggle-${m.id}'),
+                  onTap: hasThinking
+                      ? () => setState(() => _thoughtExpanded = !_thoughtExpanded)
+                      : null,
+                  pressedScale: 0.985,
+                  hapticStyle: HigHaptic.selection,
+                  semanticLabel: expanded ? 'Ocultar pensamento' : 'Ver pensamento',
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        if (stillThinking)
+                          _GrokThinkingDots(animate: !reduceMotion)
+                        else
+                          const Icon(
+                            Icons.auto_awesome_outlined,
+                            size: 15,
+                            color: ChatbotColors.secondary,
+                          ),
+                        const SizedBox(width: 9),
+                        Flexible(
+                          child: Text(
+                            stillThinking
+                                ? (secLabel.isNotEmpty ? 'Pensando · $secLabel' : 'Pensando')
+                                : (secLabel.isNotEmpty ? 'Pensou por $secLabel' : 'Pensamento'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ChatbotType.subhead.copyWith(
                               color: ChatbotColors.secondary,
-                            ),
-                          const SizedBox(width: 7),
-                          Flexible(
-                            child: Text(
-                              stillThinking
-                                  ? 'Pensando...'
-                                  : 'Pensamento${m.thinkingMs > 0 ? ' • ${(m.thinkingMs / 1000).toStringAsFixed(1)}s' : ''}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ChatbotType.caption.copyWith(
-                                color: stillThinking
-                                    ? ChatbotColors.thinkingAccent
-                                    : ChatbotColors.secondary,
-                                fontWeight: FontWeight.w600,
-                              ),
+                              fontWeight: FontWeight.w500,
+                              fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
                             ),
                           ),
-                          const SizedBox(width: 6),
+                        ),
+                        if (hasThinking) ...<Widget>[
+                          const SizedBox(width: 4),
                           AnimatedRotation(
-                            turns: expanded ? 0.5 : 0.0,
+                            turns: expanded ? 0.25 : 0.0,
                             duration: reduceMotion ? Duration.zero : ChatbotMotion.microDuration,
                             curve: ChatbotMotion.smooth,
                             child: const Icon(
-                              Icons.keyboard_arrow_down_rounded,
-                              size: 16,
+                              Icons.chevron_right_rounded,
+                              size: 18,
                               color: ChatbotColors.secondary,
                             ),
                           ),
                         ],
-                      ),
-                      if (expanded) ...<Widget>[
-                        const SizedBox(height: 8),
-                        Text(
-                          m.thinking.trim(),
-                          style: ChatbotType.footnote.copyWith(
-                            color: ChatbotColors.secondary,
-                            height: 1.48,
-                          ),
-                        ),
                       ],
-                    ],
+                    ),
                   ),
                 ),
-              ),
+                Builder(
+                  builder: (BuildContext ctx) {
+                    final Widget body = expanded
+                        ? Container(
+                            key: ValueKey<String>('thought-body-${m.id}'),
+                            margin: const EdgeInsets.only(top: 6, left: 7),
+                            padding: const EdgeInsets.fromLTRB(13, 6, 8, 6),
+                            decoration: const BoxDecoration(
+                              border: Border(
+                                left: BorderSide(color: ChatbotColors.hairline, width: 1.5),
+                              ),
+                            ),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxHeight: 280),
+                              child: SingleChildScrollView(
+                                physics: ChatbotMotion.scrollPhysics,
+                                child: SelectableText(
+                                  m.thinking.trim(),
+                                  style: ChatbotType.footnote.copyWith(
+                                    color: ChatbotColors.secondary,
+                                    height: 1.5,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          )
+                        : const SizedBox.shrink();
+                    if (reduceMotion) return body;
+                    return AnimatedSize(
+                      duration: ChatbotMotion.layoutDuration,
+                      curve: ChatbotMotion.smooth,
+                      alignment: Alignment.topCenter,
+                      child: body,
+                    );
+                  },
+                ),
+              ],
             ),
             const SizedBox(height: 10),
           ],
@@ -339,6 +359,102 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
       ),
     );
   }
+}
+
+/// Constelação de pontos orbitais minimalista estilo Grok ("Pensando") sobre OLED puro.
+class _GrokThinkingDots extends StatefulWidget {
+  const _GrokThinkingDots({required this.animate});
+
+  final bool animate;
+
+  @override
+  State<_GrokThinkingDots> createState() => _GrokThinkingDotsState();
+}
+
+class _GrokThinkingDotsState extends State<_GrokThinkingDots>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2200),
+    );
+    if (widget.animate) _ctrl.repeat();
+  }
+
+  @override
+  void didUpdateWidget(covariant _GrokThinkingDots oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.animate && !_ctrl.isAnimating) {
+      _ctrl.repeat();
+    } else if (!widget.animate && _ctrl.isAnimating) {
+      _ctrl.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 18,
+      height: 18,
+      child: AnimatedBuilder(
+        animation: _ctrl,
+        builder: (BuildContext ctx, Widget? _) => CustomPaint(
+          painter: _GrokDotsPainter(progress: _ctrl.value),
+        ),
+      ),
+    );
+  }
+}
+
+class _GrokDotsPainter extends CustomPainter {
+  const _GrokDotsPainter({required this.progress});
+
+  final double progress;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Offset center = Offset(size.width / 2, size.height / 2);
+    final double baseAngle = progress * math.pi * 2;
+    final Paint paint = Paint()..style = PaintingStyle.fill;
+
+    // Anel externo (8 pontos) + anel interno (4 pontos) com brilho suave em onda
+    for (int i = 0; i < 8; i++) {
+      final double a = baseAngle + (i * math.pi / 4);
+      final double wave = 0.45 + 0.55 * math.sin(baseAngle * 2 - i * 0.75);
+      final double r = size.width * 0.40;
+      paint.color = Colors.white.withValues(alpha: (0.28 + 0.68 * wave).clamp(0.2, 0.96));
+      canvas.drawCircle(
+        Offset(center.dx + math.cos(a) * r, center.dy + math.sin(a) * r),
+        1.15 + 0.35 * wave,
+        paint,
+      );
+    }
+    for (int i = 0; i < 4; i++) {
+      final double a = -baseAngle * 1.2 + (i * math.pi / 2) + 0.4;
+      final double wave = 0.5 + 0.5 * math.cos(baseAngle * 2 + i * 1.2);
+      final double r = size.width * 0.19;
+      paint.color = Colors.white.withValues(alpha: (0.25 + 0.55 * wave).clamp(0.2, 0.85));
+      canvas.drawCircle(
+        Offset(center.dx + math.cos(a) * r, center.dy + math.sin(a) * r),
+        1.0,
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _GrokDotsPainter oldDelegate) =>
+      oldDelegate.progress != progress;
 }
 
 class _WebSourcesStrip extends StatelessWidget {

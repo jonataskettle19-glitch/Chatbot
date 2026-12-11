@@ -617,29 +617,70 @@ textarea:focus-visible {
   color: var(--system-blue);
 }
 
+/* Cadeia de pensamento oculta estilo Grok (abre somente ao clicar na seta) */
 details.thinking-box {
-  background: var(--elevated);
-  border: 0.5px solid var(--hairline);
-  border-radius: 14px;
-  padding: 9px 13px;
-  font-size: 13px;
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  font-size: 14px;
   color: var(--muted);
 }
 
 details.thinking-box summary {
   cursor: pointer;
-  color: var(--blue);
-  font-weight: 600;
-  min-height: 24px;
-  display: flex;
+  list-style: none;
+  color: var(--muted);
+  font-weight: 500;
+  min-height: 28px;
+  display: inline-flex;
   align-items: center;
+  gap: 7px;
+  user-select: none;
+}
+
+details.thinking-box summary::-webkit-details-marker {
+  display: none;
+}
+
+details.thinking-box summary::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 1.6px solid var(--muted);
+  border-bottom: 1.6px solid var(--muted);
+  transform: rotate(-45deg);
+  transition: transform 200ms var(--spring);
+  margin-left: 2px;
+}
+
+details.thinking-box[open] summary::after {
+  transform: rotate(45deg);
+}
+
+details.thinking-box .think-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.8px dotted rgba(255, 255, 255, 0.72);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+details.thinking-box.active .think-dot {
+  animation: spin 2.2s linear infinite;
 }
 
 details.thinking-box pre {
   white-space: pre-wrap;
-  margin: 8px 0 0;
+  margin: 6px 0 2px 6px;
+  padding: 4px 8px 4px 13px;
+  border-left: 1.5px solid var(--hairline);
   font-family: inherit;
-  line-height: 1.48;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+  max-height: 260px;
+  overflow-y: auto;
 }
 
 /* Compositor inferior Apple HIG */
