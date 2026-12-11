@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:motor/motor.dart';
@@ -95,17 +97,32 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   final List<String> _autoSpeakQueue = <String>[];
   String _drawerQuery = '';
   bool _showScrollToBottom = false;
+  bool _programmaticScrollActive = false;
+
+  // Execução desacoplada em segundo plano (resiste a troca para WhatsApp / bloqueio de tela)
+  AppLifecycleState _appLifecycle = AppLifecycleState.resumed;
+  String? _activeRunId;
+  int _activeRunLastSeq = 0;
+  bool _activeRunSawDone = false;
+  bool _activeRunSawServerRun = false;
+  bool _activeRunAutoSpeak = false;
+  bool _activeRunLockedThink = false;
+  bool _resumePending = false;
+  int _reconnectAttempts = 0;
+  ChatMessage? _activeRunMsg;
+  Stopwatch? _activeRunWatch;
 
   StreamSubscription<ChatStreamEvent>? _chatSub;
   StreamSubscription<Uint8List>? _ttsSub;
   StreamSubscription<Uint8List>? _dictationMicSub;
   Timer? _dictationClockTimer;
   Timer? _speakCompleteTimer;
-  Timer? _streamFlushTimer;
+  Timer? _reconnectTimer;
   Timer? _keepAliveTimer;
+  Ticker? _streamTicker;
   bool _autoSpeakFirstClauseSent = false;
   final StringBuffer _pendingThinkBuf = StringBuffer();
-  final StringBuffer _pendingTextBuf = StringBuffer();
+  String _pendingTextQueue = '';
   final BytesBuilder _dictationPcm = BytesBuilder(copy: false);
 
   @override
@@ -130,6 +147,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       if (q != _searchOverlayQuery && mounted) setState(() => _searchOverlayQuery = q);
     });
     _chatScroll.addListener(_onChatScrollChanged);
+    _streamTicker = createTicker(_onStreamTick);
     unawaited(_initApp());
   }
 
@@ -142,23 +160,109 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
         _settings = widget.initialSettings ?? loaded;
         _history = widget.initialHistory ?? hist;
       });
+      await _recoverColdStartPendingRun();
     }
     if (widget.autoCheckCloud && mounted) {
       final ChatbotCloudStatus st = await ChatbotApiClient.checkStatus(_settings.serverUrl);
       if (mounted) setState(() => _cloudOnline = st.online);
       _keepAliveTimer?.cancel();
       _keepAliveTimer = Timer.periodic(const Duration(seconds: 25), (_) {
-        if (mounted) unawaited(ChatbotApiClient.prewarmConnection(_settings.serverUrl));
+        if (mounted && _appLifecycle == AppLifecycleState.resumed) {
+          unawaited(ChatbotApiClient.prewarmConnection(_settings.serverUrl));
+        }
       });
+    }
+  }
+
+  Future<void> _recoverColdStartPendingRun() async {
+    final Map<String, dynamic>? pending = await ChatbotSettings.loadPendingRun();
+    if (pending == null || !mounted) return;
+    final String runId = '${pending['runId'] ?? ''}'.trim();
+    final String convId = '${pending['conversationId'] ?? ''}'.trim();
+    final String msgId = '${pending['messageId'] ?? ''}'.trim();
+    if (runId.isEmpty || convId.isEmpty) {
+      await ChatbotSettings.clearPendingRun();
+      return;
+    }
+    final int cIdx = _history.indexWhere((ChatConversation c) => c.id == convId);
+    if (cIdx < 0) {
+      await ChatbotSettings.clearPendingRun();
+      return;
+    }
+    final ChatConversation conv = _history[cIdx];
+    final int mIdx = conv.messages.indexWhere((ChatMessage m) => m.id == msgId);
+    if (mIdx < 0) {
+      await ChatbotSettings.clearPendingRun();
+      return;
+    }
+    final ChatRunSnapshot? snap = await ChatbotApiClient.fetchChatRunSnapshot(
+      serverUrl: _settings.serverUrl,
+      runId: runId,
+    );
+    if (!mounted) return;
+    if (snap == null) {
+      await ChatbotSettings.clearPendingRun();
+      return;
+    }
+    final ChatMessage target = conv.messages[mIdx];
+    setState(() {
+      _activeChat = conv;
+      if (snap.thinking.isNotEmpty) target.thinking = snap.thinking;
+      if (snap.sources.isNotEmpty) target.sources = snap.sources;
+      if (snap.content.isNotEmpty) target.text = snap.content;
+      target.statusText = snap.done ? '' : (snap.status.isNotEmpty ? snap.status : 'Continuando...');
+      target.isStreaming = !snap.done;
+    });
+    if (snap.done) {
+      await ChatbotSettings.clearPendingRun();
+      _saveActiveChatToHistory();
+      _syncScrollToBottomButton();
+    } else {
+      _activeRunId = runId;
+      _activeRunLastSeq = snap.lastSeq;
+      _activeRunSawDone = false;
+      _activeRunSawServerRun = true;
+      _activeRunAutoSpeak = false;
+      _activeRunLockedThink = snap.content.isNotEmpty;
+      _activeRunMsg = target;
+      _activeRunWatch = Stopwatch()..start();
+      _reconnectAttempts = 0;
+      setState(() => _isSending = true);
+      _attachRunStream(isResume: true);
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && widget.autoCheckCloud) {
-      unawaited(ChatbotApiClient.prewarmConnection(_settings.serverUrl));
-    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+    _appLifecycle = state;
+    if (state == AppLifecycleState.resumed) {
+      if (widget.autoCheckCloud) {
+        unawaited(ChatbotApiClient.prewarmConnection(_settings.serverUrl));
+      }
+      // Ao voltar de outro app (ex: WhatsApp), SEMPRE sincroniza a execução ativa na nuvem,
+      // mesmo que o socket TCP antigo tenha ficado meio-aberto (zumbi) no Android.
+      if (_activeRunId != null && _activeRunMsg != null) {
+        _resumePending = false;
+        _reconnectAttempts = 0;
+        _reconnectTimer?.cancel();
+        _chatSub?.cancel();
+        _chatSub = null;
+        unawaited(_catchUpAndResumeActiveRun());
+      }
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
       if (_isDictating) unawaited(_cancelDictation());
+      if (_activeRunId != null && _activeRunMsg != null) {
+        _flushPendingStream(immediate: true);
+        _saveActiveChatToHistory();
+        unawaited(ChatbotSettings.savePendingRun(
+          runId: _activeRunId!,
+          conversationId: _activeChat.id,
+          messageId: _activeRunMsg!.id,
+          lastSeq: _activeRunLastSeq,
+        ));
+      }
     }
   }
 
@@ -170,8 +274,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _dictationMicSub?.cancel();
     _dictationClockTimer?.cancel();
     _speakCompleteTimer?.cancel();
-    _streamFlushTimer?.cancel();
+    _reconnectTimer?.cancel();
     _keepAliveTimer?.cancel();
+    _streamTicker?.stop();
+    _streamTicker?.dispose();
     unawaited(_dictationRecorder.dispose());
     unawaited(_ttsPlayer.dispose());
     _controller.dispose();
@@ -227,10 +333,27 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   void _onChatScrollChanged() {
     if (!_chatScroll.hasClients) return;
     final double dist = _chatScroll.position.maxScrollExtent - _chatScroll.position.pixels;
-    final bool shouldShow = dist > 140 && _activeChat.messages.isNotEmpty;
+    final bool shouldShow = dist > 120 && _activeChat.messages.isNotEmpty;
     if (shouldShow != _showScrollToBottom && mounted) {
       setState(() => _showScrollToBottom = shouldShow);
     }
+  }
+
+  void _syncScrollToBottomButton() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _onChatScrollChanged();
+    });
+  }
+
+  /// Interrompe imediatamente qualquer rolagem programática assim que o usuário toca na tela.
+  void _cancelProgrammaticScroll() {
+    if (!_programmaticScrollActive || !_chatScroll.hasClients) return;
+    _programmaticScrollActive = false;
+    final double cur = _chatScroll.position.pixels.clamp(
+      _chatScroll.position.minScrollExtent,
+      _chatScroll.position.maxScrollExtent,
+    );
+    _chatScroll.jumpTo(cur);
   }
 
   ChatConversation _createFreshConversation() => ChatConversation(
@@ -291,7 +414,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     if (_searchOpen) {
       _closeSearch();
     }
-    _scrollToBottom();
+    _scrollToBottom(force: true, animate: false);
   }
 
   void _deleteConversation(String id) {
@@ -304,25 +427,22 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     unawaited(ChatbotSettings.saveHistory(_history));
   }
 
-  bool _isUserNearBottom() {
-    if (!_chatScroll.hasClients) return true;
-    final double dist = _chatScroll.position.maxScrollExtent - _chatScroll.position.pixels;
-    return dist <= 96.0;
-  }
-
   void _scrollToBottom({bool force = false, bool animate = true}) {
-    if (!force && !_isUserNearBottom()) return;
+    if (!force) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_chatScroll.hasClients) return;
-      if (!force && !_isUserNearBottom()) return;
+      if (!mounted || !_chatScroll.hasClients) return;
       final double maxExt = _chatScroll.position.maxScrollExtent;
       if (animate) {
-        _chatScroll.animateTo(
-          maxExt,
-          duration: ChatbotMotion.microDuration,
-          curve: ChatbotMotion.smooth,
-        );
+        _programmaticScrollActive = true;
+        _chatScroll
+            .animateTo(
+              maxExt,
+              duration: ChatbotMotion.microDuration,
+              curve: ChatbotMotion.smooth,
+            )
+            .whenComplete(() => _programmaticScrollActive = false);
       } else {
+        _programmaticScrollActive = false;
         _chatScroll.jumpTo(maxExt);
       }
     });
@@ -558,13 +678,337 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
 
   // ---------------- Chat Streaming + Voz Expressiva Adaptativa ----------------
 
-  void _stopGeneration() {
-    _streamFlushTimer?.cancel();
-    _streamFlushTimer = null;
+  void _ensureStreamTickerRunning() {
+    final Ticker? t = _streamTicker;
+    if (t != null && !t.isActive) {
+      t.start();
+    }
+  }
+
+  void _onStreamTick(Duration _) {
+    _flushPendingStream(immediate: false);
+  }
+
+  void _flushPendingStream({required bool immediate}) {
+    final ChatMessage? target = _activeRunMsg;
+    if (!mounted || target == null) {
+      _pendingThinkBuf.clear();
+      _pendingTextQueue = '';
+      if (_streamTicker?.isActive ?? false) _streamTicker?.stop();
+      return;
+    }
+
+    final String thChunk = _pendingThinkBuf.toString();
     _pendingThinkBuf.clear();
-    _pendingTextBuf.clear();
+
+    String txChunk = '';
+    if (_pendingTextQueue.isNotEmpty) {
+      if (immediate || _pendingTextQueue.length <= 4) {
+        txChunk = _pendingTextQueue;
+        _pendingTextQueue = '';
+      } else {
+        // Ritmo fluido 120 Hz: suaviza rajadas do servidor em ~80ms sem adicionar latência perceptível
+        int take = math.max(2, (_pendingTextQueue.length / 4).ceil());
+        if (take > _pendingTextQueue.length) take = _pendingTextQueue.length;
+        // Evita quebrar par substituto UTF-16 (emojis) no meio
+        if (take < _pendingTextQueue.length &&
+            (_pendingTextQueue.codeUnitAt(take - 1) & 0xFC00) == 0xD800) {
+          take += 1;
+        }
+        txChunk = _pendingTextQueue.substring(0, take);
+        _pendingTextQueue = _pendingTextQueue.substring(take);
+      }
+    }
+
+    if (thChunk.isEmpty && txChunk.isEmpty) {
+      if (_streamTicker?.isActive ?? false) _streamTicker?.stop();
+      return;
+    }
+
+    final int elapsedMs = _activeRunWatch?.elapsedMilliseconds ?? target.thinkingMs;
+    setState(() {
+      _cloudOnline = true;
+      if (thChunk.isNotEmpty) {
+        target.statusText = '';
+        target.thinking += thChunk;
+        target.thinkingMs = elapsedMs;
+      }
+      if (txChunk.isNotEmpty) {
+        target.statusText = '';
+        if (!_activeRunLockedThink && target.thinking.isNotEmpty) {
+          target.thinkingMs = elapsedMs;
+          _activeRunLockedThink = true;
+        }
+        target.text += txChunk;
+      }
+    });
+    // Atualiza o botão ↓ flutuante sem NUNCA forçar a tela para baixo!
+    _syncScrollToBottomButton();
+
+    if (_pendingThinkBuf.isEmpty && _pendingTextQueue.isEmpty && (_streamTicker?.isActive ?? false)) {
+      _streamTicker?.stop();
+    }
+  }
+
+  void _clearActiveRunState({bool clearStorage = true}) {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     _chatSub?.cancel();
     _chatSub = null;
+    _activeRunId = null;
+    _activeRunLastSeq = 0;
+    _activeRunSawDone = false;
+    _activeRunSawServerRun = false;
+    _activeRunAutoSpeak = false;
+    _activeRunLockedThink = false;
+    _resumePending = false;
+    _reconnectAttempts = 0;
+    _activeRunMsg = null;
+    _activeRunWatch = null;
+    if (clearStorage) {
+      unawaited(ChatbotSettings.clearPendingRun());
+    }
+  }
+
+  void _completeActiveRun({String? errorMessage}) {
+    _flushPendingStream(immediate: true);
+    final ChatMessage? target = _activeRunMsg;
+    final bool autoSpeak = _activeRunAutoSpeak;
+    _clearActiveRunState(clearStorage: true);
+    if (!mounted) return;
+    if (errorMessage != null && autoSpeak) {
+      _stopSpeaking();
+    } else if (autoSpeak && _autoSpeakActive) {
+      _finishAutoSpeakStream();
+    }
+    setState(() {
+      if (target != null) {
+        target.isStreaming = false;
+        target.statusText = '';
+        if (target.text.trim().isEmpty) {
+          target.text = errorMessage ??
+              'Sem resposta do servidor. Toque em Regenerar para tentar novamente.';
+        }
+      }
+      _isSending = false;
+    });
+    _saveActiveChatToHistory();
+    _syncScrollToBottomButton();
+  }
+
+  void _handleRecoverableStreamDrop() {
+    _chatSub?.cancel();
+    _chatSub = null;
+    final String? runId = _activeRunId;
+    final ChatMessage? target = _activeRunMsg;
+    if (!mounted || runId == null || target == null) return;
+
+    _flushPendingStream(immediate: true);
+    _saveActiveChatToHistory();
+    unawaited(ChatbotSettings.savePendingRun(
+      runId: runId,
+      conversationId: _activeChat.id,
+      messageId: target.id,
+      lastSeq: _activeRunLastSeq,
+    ));
+
+    // Se o usuário saiu para o WhatsApp / bloqueou a tela, aguarda silenciosamente:
+    // o servidor continua gerando tudo e retomamos instantaneamente ao voltar!
+    if (_appLifecycle != AppLifecycleState.resumed) {
+      _resumePending = true;
+      return;
+    }
+
+    _scheduleForegroundReconnect();
+  }
+
+  void _scheduleForegroundReconnect() {
+    final String? runId = _activeRunId;
+    if (!mounted || runId == null) return;
+    if (_reconnectAttempts >= 6) {
+      unawaited(_catchUpAndResumeActiveRun(finalAttempt: true));
+      return;
+    }
+    final int attempt = _reconnectAttempts;
+    _reconnectAttempts += 1;
+    final int delayMs = (350 + attempt * 500).clamp(350, 3000);
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(Duration(milliseconds: delayMs), () {
+      if (!mounted || _activeRunId != runId) return;
+      if (_appLifecycle != AppLifecycleState.resumed) {
+        _resumePending = true;
+        return;
+      }
+      unawaited(_catchUpAndResumeActiveRun());
+    });
+  }
+
+  Future<void> _catchUpAndResumeActiveRun({bool finalAttempt = false}) async {
+    final String? runId = _activeRunId;
+    final ChatMessage? target = _activeRunMsg;
+    if (!mounted || runId == null || target == null) return;
+
+    final ChatRunSnapshot? snap = await ChatbotApiClient.fetchChatRunSnapshot(
+      serverUrl: _settings.serverUrl,
+      runId: runId,
+    );
+    if (!mounted || _activeRunId != runId) return;
+
+    if (snap != null) {
+      _pendingThinkBuf.clear();
+      _pendingTextQueue = '';
+      final String prevText = target.text;
+      setState(() {
+        _cloudOnline = true;
+        if (snap.thinking.isNotEmpty) target.thinking = snap.thinking;
+        if (snap.sources.isNotEmpty) target.sources = snap.sources;
+        if (snap.content.isNotEmpty) {
+          target.text = snap.content;
+          if (!_activeRunLockedThink && target.thinking.isNotEmpty) {
+            target.thinkingMs = _activeRunWatch?.elapsedMilliseconds ?? target.thinkingMs;
+            _activeRunLockedThink = true;
+          }
+        }
+        target.statusText = snap.done
+            ? ''
+            : (snap.content.isEmpty
+                ? (snap.status.isNotEmpty ? snap.status : target.statusText)
+                : '');
+      });
+      if (_activeRunAutoSpeak && _autoSpeakActive && snap.content.length > prevText.length) {
+        _enqueueAutoSpeakDelta(snap.content.substring(prevText.length));
+      }
+      _activeRunLastSeq = math.max(_activeRunLastSeq, snap.lastSeq);
+      _syncScrollToBottomButton();
+
+      if (snap.done) {
+        _completeActiveRun(errorMessage: snap.error.isNotEmpty ? snap.error : null);
+        return;
+      }
+      _attachRunStream(isResume: true);
+      return;
+    }
+
+    if (finalAttempt) {
+      _completeActiveRun(
+        errorMessage: 'Conexão perdida ao retomar a resposta. Toque em Regenerar para continuar.',
+      );
+      return;
+    }
+    _attachRunStream(isResume: true);
+  }
+
+  void _attachRunStream({
+    required bool isResume,
+    Stream<ChatStreamEvent>? initialStream,
+  }) {
+    final String? runId = _activeRunId;
+    final ChatMessage? target = _activeRunMsg;
+    if (!mounted || runId == null || target == null) return;
+
+    _chatSub?.cancel();
+    final Stream<ChatStreamEvent> stream = initialStream ??
+        ChatbotApiClient.resumeChatRun(
+          serverUrl: _settings.serverUrl,
+          runId: runId,
+          afterSeq: _activeRunLastSeq,
+        );
+
+    _chatSub = stream.listen(
+      (ChatStreamEvent evt) {
+        if (!mounted || _activeRunId != runId) return;
+        _reconnectAttempts = 0;
+        if (evt.seq > _activeRunLastSeq) {
+          _activeRunLastSeq = evt.seq;
+        }
+        if (evt.type == 'run') {
+          _activeRunSawServerRun = true;
+          if (evt.runId.isNotEmpty) {
+            _activeRunId = evt.runId;
+            unawaited(ChatbotSettings.savePendingRun(
+              runId: evt.runId,
+              conversationId: _activeChat.id,
+              messageId: target.id,
+              lastSeq: _activeRunLastSeq,
+            ));
+          }
+          return;
+        }
+        if (evt.type == 'done') {
+          _activeRunSawDone = true;
+          _completeActiveRun();
+          return;
+        }
+        if (evt.type == 'status') {
+          setState(() {
+            _cloudOnline = true;
+            target.statusText = evt.delta.isNotEmpty ? evt.delta : 'Pesquisando na web...';
+          });
+          return;
+        }
+        if (evt.type == 'sources') {
+          setState(() {
+            _cloudOnline = true;
+            target.sources = evt.sources;
+            if (target.text.isEmpty) {
+              target.statusText = 'Sintetizando ${evt.sources.length} fontes...';
+            }
+          });
+          _syncScrollToBottomButton();
+          return;
+        }
+        if (evt.type == 'thinking') {
+          _pendingThinkBuf.write(evt.delta);
+          _ensureStreamTickerRunning();
+        } else if (evt.type == 'content') {
+          _pendingTextQueue += evt.delta;
+          _ensureStreamTickerRunning();
+          if (_activeRunAutoSpeak && _autoSpeakActive) {
+            _enqueueAutoSpeakDelta(evt.delta);
+          }
+        }
+      },
+      onError: (Object err) {
+        if (!mounted || _activeRunId != runId) return;
+        final String errStr = '$err';
+        if (errStr.contains('RUN_NOT_FOUND')) {
+          _completeActiveRun(
+            errorMessage: target.text.trim().isNotEmpty
+                ? null
+                : 'A execução expirou no servidor. Toque em Regenerar.',
+          );
+          return;
+        }
+        if (ChatbotApiClient.isRecoverableStreamError(err)) {
+          _handleRecoverableStreamDrop();
+          return;
+        }
+        _completeActiveRun(errorMessage: ChatbotApiClient.explainError(err));
+      },
+      onDone: () {
+        if (!mounted || _activeRunId != runId) return;
+        if (_activeRunSawDone || !_activeRunSawServerRun) {
+          _completeActiveRun();
+        } else {
+          // Stream fechou antes de receber `done` (ex: Android suspendeu o socket em segundo plano)
+          _handleRecoverableStreamDrop();
+        }
+      },
+    );
+  }
+
+  void _stopGeneration() {
+    final String? runIdToCancel = _activeRunId;
+    if (_streamTicker?.isActive ?? false) _streamTicker?.stop();
+    _pendingThinkBuf.clear();
+    _pendingTextQueue = '';
+    _clearActiveRunState(clearStorage: true);
+    if (runIdToCancel != null && runIdToCancel.isNotEmpty) {
+      unawaited(ChatbotApiClient.cancelChatRun(
+        serverUrl: _settings.serverUrl,
+        runId: runIdToCancel,
+      ));
+    }
     if (!mounted) return;
     setState(() {
       for (final ChatMessage m in _activeChat.messages) {
@@ -614,8 +1058,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
         .toList();
     historyPayload.add(<String, String>{'role': 'user', 'content': effectivePrompt});
 
+    final int nowUs = DateTime.now().microsecondsSinceEpoch;
+    final String runId = 'r-$nowUs-${math.Random().nextInt(9000) + 1000}';
     final ChatMessage userMsg = ChatMessage(
-      id: 'u-${DateTime.now().microsecondsSinceEpoch}',
+      id: 'u-$nowUs',
       isUser: true,
       text: effectivePrompt,
       imageBytes: currentAtt?.imageBytes,
@@ -623,7 +1069,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     );
     final bool thinkingEnabled = _settings.mode == ChatMode.thinking;
     final ChatMessage assistantMsg = ChatMessage(
-      id: 'a-${DateTime.now().microsecondsSinceEpoch}',
+      id: 'a-$nowUs',
       isUser: false,
       text: '',
       statusText: _settings.webSearchEnabled
@@ -644,45 +1090,31 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       _activeChat.messages.add(userMsg);
       _activeChat.messages.add(assistantMsg);
     });
+    // Rola UMA única vez ao enviar; durante o streaming a tela fica 100% livre para subir/ler!
     _scrollToBottom(force: true, animate: true);
+    _saveActiveChatToHistory();
 
-    final Stopwatch watch = Stopwatch()..start();
-    bool lockedThinkingTime = false;
-    _streamFlushTimer?.cancel();
-    _streamFlushTimer = null;
     _pendingThinkBuf.clear();
-    _pendingTextBuf.clear();
+    _pendingTextQueue = '';
+    _activeRunId = runId;
+    _activeRunLastSeq = 0;
+    _activeRunSawDone = false;
+    _activeRunSawServerRun = false;
+    _activeRunAutoSpeak = autoSpeakTurn;
+    _activeRunLockedThink = false;
+    _resumePending = false;
+    _reconnectAttempts = 0;
+    _activeRunMsg = assistantMsg;
+    _activeRunWatch = Stopwatch()..start();
+    unawaited(ChatbotSettings.savePendingRun(
+      runId: runId,
+      conversationId: _activeChat.id,
+      messageId: assistantMsg.id,
+      lastSeq: 0,
+    ));
+
     if (autoSpeakTurn) {
       _startAutoSpeakFor(assistantMsg.id);
-    }
-
-    void flushPendingChunks() {
-      _streamFlushTimer?.cancel();
-      _streamFlushTimer = null;
-      if (!mounted) return;
-      final String thChunk = _pendingThinkBuf.toString();
-      final String txChunk = _pendingTextBuf.toString();
-      _pendingThinkBuf.clear();
-      _pendingTextBuf.clear();
-      if (thChunk.isEmpty && txChunk.isEmpty) return;
-      final bool pinBottom = _isUserNearBottom();
-      setState(() {
-        _cloudOnline = true;
-        if (thChunk.isNotEmpty) {
-          assistantMsg.statusText = '';
-          assistantMsg.thinking += thChunk;
-          assistantMsg.thinkingMs = watch.elapsedMilliseconds;
-        }
-        if (txChunk.isNotEmpty) {
-          assistantMsg.statusText = '';
-          if (!lockedThinkingTime && assistantMsg.thinking.isNotEmpty) {
-            assistantMsg.thinkingMs = watch.elapsedMilliseconds;
-            lockedThinkingTime = true;
-          }
-          assistantMsg.text += txChunk;
-        }
-      });
-      if (pinBottom) _scrollToBottom(force: false, animate: false);
     }
 
     final Stream<ChatStreamEvent> stream = ChatbotApiClient.streamChat(
@@ -695,73 +1127,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       fileName: currentAtt?.fileName,
       fileText: currentAtt?.fileText,
       systemPrompt: _settings.customSystemPrompt,
+      runId: runId,
+      conversationId: _activeChat.id,
     );
-
-    _chatSub = stream.listen(
-      (ChatStreamEvent evt) {
-        if (!mounted) return;
-        if (evt.type == 'status') {
-          setState(() {
-            _cloudOnline = true;
-            assistantMsg.statusText = evt.delta.isNotEmpty ? evt.delta : 'Pesquisando na web...';
-          });
-          return;
-        }
-        if (evt.type == 'sources') {
-          final bool pinBottom = _isUserNearBottom();
-          setState(() {
-            _cloudOnline = true;
-            assistantMsg.sources = evt.sources;
-            if (assistantMsg.text.isEmpty) {
-              assistantMsg.statusText = 'Sintetizando ${evt.sources.length} fontes...';
-            }
-          });
-          if (pinBottom) _scrollToBottom(force: false, animate: false);
-          return;
-        }
-        if (evt.type == 'thinking') {
-          _pendingThinkBuf.write(evt.delta);
-        } else if (evt.type == 'content') {
-          _pendingTextBuf.write(evt.delta);
-          if (autoSpeakTurn && _autoSpeakActive) {
-            _enqueueAutoSpeakDelta(evt.delta);
-          }
-        }
-        if (_pendingThinkBuf.isNotEmpty || _pendingTextBuf.isNotEmpty) {
-          _streamFlushTimer ??= Timer(const Duration(milliseconds: 24), flushPendingChunks);
-        }
-      },
-      onError: (Object err) {
-        flushPendingChunks();
-        if (!mounted) return;
-        if (autoSpeakTurn) _stopSpeaking();
-        setState(() {
-          assistantMsg.isStreaming = false;
-          assistantMsg.statusText = '';
-          if (assistantMsg.text.trim().isEmpty) {
-            assistantMsg.text = ChatbotApiClient.explainError(err);
-          }
-          _isSending = false;
-        });
-        _saveActiveChatToHistory();
-      },
-      onDone: () {
-        flushPendingChunks();
-        if (!mounted) return;
-        if (autoSpeakTurn && _autoSpeakActive) _finishAutoSpeakStream();
-        final bool pinBottom = _isUserNearBottom();
-        setState(() {
-          assistantMsg.isStreaming = false;
-          assistantMsg.statusText = '';
-          if (assistantMsg.text.trim().isEmpty) {
-            assistantMsg.text = 'Sem resposta do servidor. Toque em Regenerar para tentar novamente.';
-          }
-          _isSending = false;
-        });
-        if (pinBottom) _scrollToBottom(force: false, animate: false);
-        _saveActiveChatToHistory();
-      },
-    );
+    _attachRunStream(isResume: false, initialStream: stream);
   }
 
   void _startAutoSpeakFor(String messageId) {
@@ -930,7 +1299,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     if (mounted && liveTurns != null && liveTurns.isNotEmpty) {
       setState(() => _activeChat.messages.addAll(liveTurns));
       _saveActiveChatToHistory();
-      _scrollToBottom();
+      _scrollToBottom(force: true, animate: true);
     }
   }
 
@@ -1485,26 +1854,34 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   }
 
   Widget _buildMessageList() {
-    return ListView.builder(
-      controller: _chatScroll,
-      physics: ChatbotMotion.scrollPhysics,
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-      itemCount: _activeChat.messages.length,
-      itemBuilder: (BuildContext context, int index) {
-        final ChatMessage msg = _activeChat.messages[index];
-        final bool isLastAssistant = !msg.isUser && index == _activeChat.messages.length - 1;
-        return ChatMessageBubble(
-          key: ValueKey<String>(msg.id),
-          message: msg,
-          isSpeakingThis: _speakingMessageId == msg.id,
-          onSpeakTap: msg.isUser ? null : () => _toggleSpeakMessage(msg),
-          onOpenSourceUrl: msg.isUser ? null : (String url) => unawaited(_openSourceUrl(url)),
-          onRegenerateTap:
-              (isLastAssistant && !msg.isStreaming && !_isSending)
-                  ? () => _regenerateAssistantAt(index)
-                  : null,
-        );
-      },
+    return SelectionArea(
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (_) => _cancelProgrammaticScroll(),
+        child: ListView.builder(
+          key: const ValueKey<String>('chat-message-list'),
+          controller: _chatScroll,
+          physics: ChatbotMotion.scrollPhysics,
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+          itemCount: _activeChat.messages.length,
+          itemBuilder: (BuildContext context, int index) {
+            final ChatMessage msg = _activeChat.messages[index];
+            final bool isLastAssistant = !msg.isUser && index == _activeChat.messages.length - 1;
+            return ChatMessageBubble(
+              key: ValueKey<String>(msg.id),
+              message: msg,
+              isSpeakingThis: _speakingMessageId == msg.id,
+              onSpeakTap: msg.isUser ? null : () => _toggleSpeakMessage(msg),
+              onOpenSourceUrl: msg.isUser ? null : (String url) => unawaited(_openSourceUrl(url)),
+              onRegenerateTap:
+                  (isLastAssistant && !msg.isStreaming && !_isSending)
+                      ? () => _regenerateAssistantAt(index)
+                      : null,
+            );
+          },
+        ),
+      ),
     );
   }
 

@@ -185,6 +185,7 @@ class AppleSpringEntrance extends StatelessWidget {
       motion: motion,
       child: child,
       builder: (BuildContext ctx, double v, Widget? c) {
+        if ((v - 1.0).abs() < 0.001) return c!;
         final double opacity = v.clamp(0.0, 1.0);
         final double dy = offsetY * (1.0 - v);
         final double scale = beginScale + (1.0 - beginScale) * v;

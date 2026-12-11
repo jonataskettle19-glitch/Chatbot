@@ -124,7 +124,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                       const SizedBox(height: 8),
                     ],
                     if (m.text.isNotEmpty)
-                      SelectableText(
+                      Text(
                         m.text,
                         style: ChatbotType.body.copyWith(color: ChatbotColors.label),
                       ),
@@ -241,7 +241,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                               constraints: const BoxConstraints(maxHeight: 280),
                               child: SingleChildScrollView(
                                 physics: ChatbotMotion.scrollPhysics,
-                                child: SelectableText(
+                                child: Text(
                                   m.thinking.trim(),
                                   style: ChatbotType.footnote.copyWith(
                                     color: ChatbotColors.secondary,
@@ -273,22 +273,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
             const SizedBox(height: 10),
           ],
           if (m.text.isNotEmpty)
-            (m.isStreaming && m.text.length > 48 && !reduceMotion)
-                ? ShaderMask(
-                    blendMode: BlendMode.dstIn,
-                    shaderCallback: (Rect bounds) => const LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      stops: <double>[0.0, 0.84, 1.0],
-                      colors: <Color>[
-                        Colors.white,
-                        Colors.white,
-                        Color(0x70FFFFFF),
-                      ],
-                    ).createShader(bounds),
-                    child: _FormattedAssistantText(text: m.text),
-                  )
-                : _FormattedAssistantText(text: m.text)
+            _FormattedAssistantText(text: m.text, isStreaming: m.isStreaming)
           else if (m.isStreaming && !stillThinking)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 4),
@@ -627,23 +612,64 @@ class _QuietActionPill extends StatelessWidget {
 }
 
 class _FormattedAssistantText extends StatelessWidget {
-  const _FormattedAssistantText({required this.text});
+  const _FormattedAssistantText({
+    required this.text,
+    this.isStreaming = false,
+  });
 
   final String text;
+  final bool isStreaming;
+
+  /// Evita que delimitadores Markdown incompletos (`**`, `*`, `` ` ``, `~~`, `###`)
+  /// pisquem crus na tela enquanto o modelo ainda está gerando a frase.
+  static String sanitizeStreamingProse(String raw) {
+    if (raw.isEmpty) return raw;
+    String s = raw.replaceAll('\r\n', '\n');
+    // Remove linhas finais contendo apenas marcadores vazios de Markdown (ex: "\n\n**" ou "\n### ")
+    while (true) {
+      final String next = s.replaceFirst(
+        RegExp(r'(\n|\A)[ \t]*(?:\*{1,3}|_{1,3}|~{1,2}|`{1,2}|#{1,3})[ \t]*$'),
+        '',
+      );
+      if (next == s) break;
+      s = next;
+    }
+    // Remove marcadores soltos pendentes na ponta da linha atual (ex: "texto **")
+    s = s.replaceFirst(RegExp(r'(?:^|\s)(?:\*\*|\*|~~|`)$'), '');
+
+    final List<String> lines = s.split('\n');
+    final List<String> out = <String>[];
+    for (String line in lines) {
+      if (RegExp(r'\*\*').allMatches(line).length.isOdd) {
+        line = '$line**';
+      }
+      if (RegExp(r'~~').allMatches(line).length.isOdd) {
+        line = '$line~~';
+      }
+      if (RegExp(r'`').allMatches(line).length.isOdd) {
+        line = '$line`';
+      }
+      out.add(line);
+    }
+    return out.join('\n');
+  }
 
   @override
   Widget build(BuildContext context) {
     final List<_MdSegment> segments = _splitCodeFences(text);
     final List<Widget> blocks = <Widget>[];
-    for (final _MdSegment seg in segments) {
+    for (int i = 0; i < segments.length; i++) {
+      final _MdSegment seg = segments[i];
       if (seg.isCode) {
         blocks.add(_CodeBlockCard(language: seg.language, code: seg.content));
       } else {
-        blocks.addAll(_buildProseBlocks(seg.content));
+        final bool isTailProse = isStreaming && i == segments.length - 1;
+        final String prose = isTailProse ? sanitizeStreamingProse(seg.content) : seg.content;
+        blocks.addAll(_buildProseBlocks(prose));
       }
     }
     if (blocks.isEmpty) {
-      return SelectableText.rich(TextSpan(style: ChatbotType.body, text: text));
+      return Text.rich(TextSpan(style: ChatbotType.body, text: text));
     }
     if (blocks.length == 1) return blocks.first;
     return Column(
@@ -704,7 +730,7 @@ class _FormattedAssistantText extends StatelessWidget {
       paraBuf.clear();
       if (joined.isEmpty) return;
       widgets.add(
-        SelectableText.rich(
+        Text.rich(
           TextSpan(style: ChatbotType.body, children: _parseInline(joined)),
         ),
       );
@@ -745,7 +771,7 @@ class _FormattedAssistantText extends StatelessWidget {
         widgets.add(
           Padding(
             padding: const EdgeInsets.only(top: 4),
-            child: SelectableText.rich(
+            child: Text.rich(
               TextSpan(style: style, children: _parseInline(headingText, baseStyle: style)),
             ),
           ),
@@ -766,7 +792,7 @@ class _FormattedAssistantText extends StatelessWidget {
                 left: BorderSide(color: ChatbotColors.systemBlue, width: 2.5),
               ),
             ),
-            child: SelectableText.rich(
+            child: Text.rich(
               TextSpan(
                 style: ChatbotType.body.copyWith(color: ChatbotColors.secondary, fontStyle: FontStyle.italic),
                 children: _parseInline(qt),
@@ -797,7 +823,7 @@ class _FormattedAssistantText extends StatelessWidget {
                   ),
                 ),
                 Expanded(
-                  child: SelectableText.rich(
+                  child: Text.rich(
                     TextSpan(style: ChatbotType.body, children: _parseInline(bm.group(1)!.trim())),
                   ),
                 ),
@@ -828,7 +854,7 @@ class _FormattedAssistantText extends StatelessWidget {
                   ),
                 ),
                 Expanded(
-                  child: SelectableText.rich(
+                  child: Text.rich(
                     TextSpan(style: ChatbotType.body, children: _parseInline(nm.group(2)!.trim())),
                   ),
                 ),
@@ -909,6 +935,13 @@ class _CodeBlockCard extends StatefulWidget {
 
 class _CodeBlockCardState extends State<_CodeBlockCard> {
   bool _copied = false;
+  Timer? _copiedTimer;
+
+  @override
+  void dispose() {
+    _copiedTimer?.cancel();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -934,7 +967,8 @@ class _CodeBlockCardState extends State<_CodeBlockCard> {
                   onTap: () {
                     Clipboard.setData(ClipboardData(text: widget.code));
                     setState(() => _copied = true);
-                    Future<void>.delayed(const Duration(seconds: 2), () {
+                    _copiedTimer?.cancel();
+                    _copiedTimer = Timer(const Duration(seconds: 2), () {
                       if (mounted) setState(() => _copied = false);
                     });
                   },
@@ -956,7 +990,7 @@ class _CodeBlockCardState extends State<_CodeBlockCard> {
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.all(12),
-            child: SelectableText(widget.code, style: ChatbotType.mono),
+            child: Text(widget.code, style: ChatbotType.mono),
           ),
         ],
       ),

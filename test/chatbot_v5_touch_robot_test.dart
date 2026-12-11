@@ -587,5 +587,196 @@ void main() {
       expect(find.textContaining('Acknowledge the greeting'), findsNothing);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('Zero SelectableText cortado + streaming não pisca ** cru',
+        (WidgetTester tester) async {
+      final ChatMessage streamMsg = ChatMessage(
+        id: 'st-1',
+        isUser: false,
+        text: 'Aqui estão os pontos principais:\n\n**Economia forte\n\n**',
+        isStreaming: true,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: Scaffold(
+            body: SelectionArea(
+              child: SingleChildScrollView(
+                child: ChatMessageBubble(message: streamMsg),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Garante ZERO SelectableText interno (que cortava linhas no meio e roubava o scroll)
+      expect(find.byType(SelectableText), findsNothing);
+      // Garante que ** aberto/solto durante streaming NUNCA aparece cru na tela
+      expect(find.textContaining('**'), findsNothing);
+      expect(find.textContaining('Economia forte'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Scroll livre durante streaming (não puxa como mola para baixo) + retomada após queda em segundo plano',
+        (WidgetTester tester) async {
+      final HttpOverrides? prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+
+      String activeRunId = '';
+      int snapshotCalls = 0;
+      final List<String> seenPaths = <String>[];
+
+      final HttpServer srv = await tester.runAsync<HttpServer>(
+        () => HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+      ) as HttpServer;
+      addTearDown(() => srv.close(force: true));
+
+      srv.listen((HttpRequest req) async {
+        seenPaths.add('${req.method} ${req.uri.path}');
+        req.response.persistentConnection = false;
+        if (req.uri.path == '/chat/stream') {
+          final String body = await utf8.decoder.bind(req).join();
+          final Map<String, dynamic> decoded = (jsonDecode(body) as Map).cast<String, dynamic>();
+          activeRunId = '${decoded['run_id'] ?? 'r-sim-1'}';
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.set('content-type', 'text/event-stream; charset=utf-8');
+          req.response.write('data: ${jsonEncode(<String, Object?>{'type': 'run', 'run_id': activeRunId, 'seq': 0})}\n\n');
+          req.response.write('data: ${jsonEncode(<String, Object?>{'type': 'content', 'run_id': activeRunId, 'seq': 1, 'delta': 'Parágrafo inicial visível antes de sair para o WhatsApp.'})}\n\n');
+          await req.response.flush();
+          await Future<void>.delayed(const Duration(milliseconds: 140));
+          // Simula Android matando o socket TCP no meio da geração (sem enviar `done`)!
+          await req.response.close();
+        } else if (req.uri.path.startsWith('/chat/runs/') && !req.uri.path.endsWith('/stream')) {
+          snapshotCalls++;
+          final String reqRunId = req.uri.path.substring('/chat/runs/'.length);
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode(<String, Object?>{
+            'run_id': reqRunId,
+            'done': true,
+            'cancelled': false,
+            'error': '',
+            'status': '',
+            'sources': <Object?>[],
+            'thinking': 'Pensamento concluído na nuvem.',
+            'content': 'Parágrafo inicial visível antes de sair para o WhatsApp.\n\nResposta 100% concluída em segundo plano sem nenhum erro de conexão!',
+            'last_seq': 3,
+          }));
+          await req.response.close();
+        } else {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.write('{"status":"ok","active":true}');
+          await req.response.close();
+        }
+      });
+
+      // Pré-carrega conversa longa para validar que rolar para cima NUNCA é puxado de volta
+      final String longText = List<String>.generate(
+        26,
+        (int i) => 'Parágrafo longo ${i + 1}: análise detalhada de arquitetura sem cortes e com rolagem 100% livre.',
+      ).join('\n\n');
+      final List<ChatConversation> history = <ChatConversation>[
+        ChatConversation(
+          id: 'c-long',
+          title: 'Conversa longa',
+          messages: <ChatMessage>[
+            ChatMessage(id: 'u0', isUser: true, text: 'Análise completa'),
+            ChatMessage(id: 'a0', isUser: false, text: longText),
+          ],
+        ),
+      ];
+
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: ChatbotHomeScreen(
+            initialSettings: ChatbotSettings(
+              serverUrl: 'http://127.0.0.1:${srv.port}',
+              voice: 'fem',
+              mode: ChatMode.fast,
+            ),
+            initialHistory: history,
+            autoCheckCloud: false,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 1. Envia pergunta normalmente -> logo em seguida usuário sai para o WhatsApp (paused)
+      await tester.enterText(
+        find.byKey(const ValueKey<String>('composer-text-field')),
+        'Explique em segundo plano',
+      );
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+      await tester.pump();
+      // Transição real de ciclo de vida Android/iOS ao trocar para o WhatsApp
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+      });
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // ZERO mensagem de erro "Connection closed while receiving data"!
+      expect(find.textContaining('Connection closed'), findsNothing);
+
+      // 2. Usuário volta do WhatsApp (paused -> hidden -> inactive -> resumed) -> retoma instantaneamente!
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 40));
+          await tester.pump();
+          if (find.textContaining('Resposta 100% concluída em segundo plano').evaluate().isNotEmpty) {
+            break;
+          }
+        }
+      });
+      await tester.pumpAndSettle();
+
+      expect(snapshotCalls, greaterThanOrEqualTo(1), reason: 'seenPaths=$seenPaths activeRunId=$activeRunId');
+      expect(find.textContaining('Connection closed'), findsNothing);
+      expect(find.textContaining('Resposta 100% concluída em segundo plano'), findsOneWidget);
+
+      // 3. Abre conversa longa e arrasta para cima -> permanece lá em cima (zero mola puxando para baixo)
+      await tester.tap(find.byTooltip('Menu e histórico'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Conversa longa'));
+      await tester.pumpAndSettle();
+
+      final ScrollableState listScrollable = tester.state<ScrollableState>(
+        find.descendant(
+          of: find.byKey(const ValueKey<String>('chat-message-list')),
+          matching: find.byType(Scrollable),
+        ),
+      );
+      expect(listScrollable.position.maxScrollExtent, greaterThan(400.0));
+
+      // Rola para baixo até o meio/fim e depois puxa para cima -> deve permanecer onde o usuário soltou!
+      await tester.drag(find.byKey(const ValueKey<String>('chat-message-list')), const Offset(0, -520));
+      await tester.pumpAndSettle();
+      final double afterDown = listScrollable.position.pixels;
+      expect(afterDown, greaterThan(200.0));
+
+      await tester.drag(find.byKey(const ValueKey<String>('chat-message-list')), const Offset(0, 420));
+      await tester.pumpAndSettle();
+      expect(listScrollable.position.pixels, lessThan(afterDown - 150.0));
+
+      ChatbotApiClient.closeSharedClient();
+      expect(tester.takeException(), isNull);
+    });
   });
 }

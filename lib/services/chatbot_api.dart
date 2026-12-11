@@ -11,11 +11,39 @@ class ChatStreamEvent {
     required this.type,
     this.delta = '',
     this.sources = const <WebSource>[],
+    this.runId = '',
+    this.seq = 0,
   });
 
-  final String type; // 'status' | 'sources' | 'thinking' | 'content' | 'done' | 'error'
+  final String type; // 'run' | 'status' | 'sources' | 'thinking' | 'content' | 'done' | 'error'
   final String delta;
   final List<WebSource> sources;
+  final String runId;
+  final int seq;
+}
+
+class ChatRunSnapshot {
+  const ChatRunSnapshot({
+    required this.runId,
+    required this.done,
+    required this.cancelled,
+    required this.error,
+    required this.status,
+    required this.sources,
+    required this.thinking,
+    required this.content,
+    required this.lastSeq,
+  });
+
+  final String runId;
+  final bool done;
+  final bool cancelled;
+  final String error;
+  final String status;
+  final List<WebSource> sources;
+  final String thinking;
+  final String content;
+  final int lastSeq;
 }
 
 class ChatbotCloudStatus {
@@ -161,14 +189,35 @@ class ChatbotApiClient {
   }
 
   static String explainError(Object err) {
-    if (err is HttpException) return err.message;
+    if (err is HttpException) {
+      final String low = err.message.toLowerCase();
+      if (low.contains('connection closed') || low.contains('before full header')) {
+        return 'Conexão interrompida momentaneamente. Toque em Regenerar se precisar tentar de novo.';
+      }
+      return err.message;
+    }
     if (err is TimeoutException) {
       return 'Tempo esgotado aguardando o servidor na nuvem. Tente novamente.';
     }
     if (err is SocketException) {
       return 'Sem conexão com o servidor na nuvem. Verifique sua internet.';
     }
-    return '$err';
+    final String raw = '$err';
+    if (raw.toLowerCase().contains('connection closed while receiving data')) {
+      return 'Conexão interrompida momentaneamente. A resposta continua sendo processada na nuvem.';
+    }
+    return raw;
+  }
+
+  static bool isRecoverableStreamError(Object err) {
+    if (err is SocketException || err is TimeoutException) return true;
+    final String low = '$err'.toLowerCase();
+    return low.contains('connection closed') ||
+        low.contains('connection reset') ||
+        low.contains('broken pipe') ||
+        low.contains('before full header') ||
+        low.contains('software caused connection abort') ||
+        low.contains('network is unreachable');
   }
 
   static Future<ChatbotCloudStatus> checkStatus(
@@ -205,6 +254,45 @@ class ChatbotApiClient {
     }
   }
 
+  static Stream<ChatStreamEvent> _parseSseResponse(HttpClientResponse res) async* {
+    final Stream<String> lines = res.transform(utf8.decoder).transform(const LineSplitter());
+    await for (final String line in lines) {
+      if (!line.startsWith('data:')) continue;
+      final String raw = line.substring(5).trim();
+      if (raw.isEmpty || raw == '[DONE]') continue;
+      try {
+        final Object? parsed = jsonDecode(raw);
+        if (parsed is! Map) continue;
+        final String type = '${parsed['type'] ?? ''}';
+        final String delta = '${parsed['delta'] ?? ''}';
+        final String runId = '${parsed['run_id'] ?? ''}'.trim();
+        final int seq = (parsed['seq'] as num?)?.toInt() ?? 0;
+        if (type == 'error') {
+          throw HttpException(delta.isNotEmpty ? delta : 'Erro retornado pelo servidor.');
+        }
+        if (type == 'sources') {
+          final List<dynamic> rawSources = (parsed['sources'] as List<dynamic>?) ?? <dynamic>[];
+          final List<WebSource> sources = rawSources
+              .whereType<Map>()
+              .map((Map m) => WebSource.fromJson(m.cast<String, dynamic>()))
+              .where((WebSource s) => s.url.isNotEmpty)
+              .toList();
+          if (sources.isNotEmpty) {
+            yield ChatStreamEvent(type: 'sources', sources: sources, runId: runId, seq: seq);
+          }
+        } else if (type == 'run' ||
+            type == 'status' ||
+            type == 'thinking' ||
+            type == 'content' ||
+            type == 'done') {
+          yield ChatStreamEvent(type: type, delta: delta, runId: runId, seq: seq);
+        }
+      } catch (err) {
+        if (err is HttpException) rethrow;
+      }
+    }
+  }
+
   static Stream<ChatStreamEvent> streamChat({
     required String serverUrl,
     required List<Map<String, String>> messages,
@@ -215,6 +303,8 @@ class ChatbotApiClient {
     String? fileName,
     String? fileText,
     String systemPrompt = '',
+    String? runId,
+    String? conversationId,
   }) async* {
     if (!isConfiguredUrl(serverUrl)) {
       throw const HttpException('URL do servidor não configurada.');
@@ -227,6 +317,9 @@ class ChatbotApiClient {
       'messages': messages,
       'thinking': thinking,
       'web_search': webSearch,
+      if (runId != null && runId.trim().isNotEmpty) 'run_id': runId.trim(),
+      if (conversationId != null && conversationId.trim().isNotEmpty)
+        'conversation_id': conversationId.trim(),
       if (systemPrompt.trim().isNotEmpty) 'system_prompt': systemPrompt.trim(),
       if (imageBytes != null && imageBytes.isNotEmpty) 'image_b64': base64Encode(imageBytes),
       if (imageBytes != null && imageBytes.isNotEmpty) 'image_mime': imageMime,
@@ -240,36 +333,98 @@ class ChatbotApiClient {
       throw HttpException(explainHttpStatus(res.statusCode, errBody));
     }
 
-    final Stream<String> lines = res.transform(utf8.decoder).transform(const LineSplitter());
-    await for (final String line in lines) {
-      if (!line.startsWith('data:')) continue;
-      final String raw = line.substring(5).trim();
-      if (raw.isEmpty || raw == '[DONE]') continue;
-      try {
-        final Object? parsed = jsonDecode(raw);
-        if (parsed is! Map) continue;
-        final String type = '${parsed['type'] ?? ''}';
-        final String delta = '${parsed['delta'] ?? ''}';
-        if (type == 'error') {
-          throw HttpException(delta.isNotEmpty ? delta : 'Erro retornado pelo servidor.');
-        }
-        if (type == 'sources') {
-          final List<dynamic> rawSources = (parsed['sources'] as List<dynamic>?) ?? <dynamic>[];
-          final List<WebSource> sources = rawSources
-              .whereType<Map>()
-              .map((Map m) => WebSource.fromJson(m.cast<String, dynamic>()))
-              .where((WebSource s) => s.url.isNotEmpty)
-              .toList();
-          if (sources.isNotEmpty) {
-            yield ChatStreamEvent(type: 'sources', sources: sources);
-          }
-        } else if (type == 'status' || type == 'thinking' || type == 'content' || type == 'done') {
-          yield ChatStreamEvent(type: type, delta: delta);
-        }
-      } catch (err) {
-        if (err is HttpException) rethrow;
-      }
+    yield* _parseSseResponse(res);
+  }
+
+  /// Reconecta em uma execução que continuou rodando na nuvem enquanto o usuário foi para outro app.
+  static Stream<ChatStreamEvent> resumeChatRun({
+    required String serverUrl,
+    required String runId,
+    int afterSeq = 0,
+  }) async* {
+    if (!isConfiguredUrl(serverUrl) || runId.trim().isEmpty) return;
+    final Uri base = buildEndpointUri(
+      serverUrl,
+      websocket: false,
+      httpPath: '/chat/runs/${Uri.encodeComponent(runId.trim())}/stream',
+    );
+    final Uri uri = base.replace(queryParameters: <String, String>{'after': '${afterSeq < 0 ? 0 : afterSeq}'});
+    final HttpClientRequest req = await _http().getUrl(uri);
+    req.headers.set(HttpHeaders.connectionHeader, 'keep-alive');
+    req.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
+    final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 120));
+    if (res.statusCode == 404) {
+      throw const HttpException('RUN_NOT_FOUND');
     }
+    if (res.statusCode != 200) {
+      final String errBody = await utf8.decodeStream(res).catchError((_) => '');
+      throw HttpException(explainHttpStatus(res.statusCode, errBody));
+    }
+    yield* _parseSseResponse(res);
+  }
+
+  /// Obtém snapshot consolidado da execução em segundo plano (fallback instantâneo).
+  static Future<ChatRunSnapshot?> fetchChatRunSnapshot({
+    required String serverUrl,
+    required String runId,
+  }) async {
+    if (!isConfiguredUrl(serverUrl) || runId.trim().isEmpty) return null;
+    try {
+      final Uri uri = buildEndpointUri(
+        serverUrl,
+        websocket: false,
+        httpPath: '/chat/runs/${Uri.encodeComponent(runId.trim())}',
+      );
+      final HttpClientRequest req = await _http().getUrl(uri);
+      req.headers.set(HttpHeaders.connectionHeader, 'keep-alive');
+      final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 12));
+      if (res.statusCode != 200) {
+        await res.drain<void>();
+        return null;
+      }
+      final String body = await utf8.decodeStream(res).timeout(const Duration(seconds: 8));
+      final Object? parsed = jsonDecode(body);
+      if (parsed is! Map) return null;
+      final Map<String, dynamic> map = parsed.cast<String, dynamic>();
+      final List<dynamic> rawSources = (map['sources'] as List<dynamic>?) ?? <dynamic>[];
+      return ChatRunSnapshot(
+        runId: '${map['run_id'] ?? runId}',
+        done: map['done'] == true,
+        cancelled: map['cancelled'] == true,
+        error: '${map['error'] ?? ''}',
+        status: '${map['status'] ?? ''}',
+        sources: rawSources
+            .whereType<Map>()
+            .map((Map m) => WebSource.fromJson(m.cast<String, dynamic>()))
+            .where((WebSource s) => s.url.isNotEmpty)
+            .toList(),
+        thinking: '${map['thinking'] ?? ''}',
+        content: '${map['content'] ?? ''}',
+        lastSeq: (map['last_seq'] as num?)?.toInt() ?? 0,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Cancela no servidor uma execução em andamento quando o usuário toca no botão Parar.
+  static Future<void> cancelChatRun({
+    required String serverUrl,
+    required String runId,
+  }) async {
+    if (!isConfiguredUrl(serverUrl) || runId.trim().isEmpty) return;
+    try {
+      final Uri uri = buildEndpointUri(
+        serverUrl,
+        websocket: false,
+        httpPath: '/chat/runs/${Uri.encodeComponent(runId.trim())}/cancel',
+      );
+      final HttpClientRequest req = await _http().postUrl(uri);
+      req.headers.set(HttpHeaders.connectionHeader, 'keep-alive');
+      req.contentLength = 0;
+      final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 6));
+      await res.drain<void>();
+    } catch (_) {}
   }
 
   static Future<({String text, String errorReason})> transcribePcm16({

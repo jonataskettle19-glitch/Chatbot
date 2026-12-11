@@ -74,9 +74,10 @@ def test_chat_transcribe_synthesize_routes(monkeypatch: pytest.MonkeyPatch) -> N
 
     h = client.get("/health")
     assert h.status_code == 200
-    assert h.json()["version"] == "5.6.0"
+    assert h.json()["version"] == "5.7.0"
     assert h.json()["web_research"] is True
     assert h.json()["streaming_tts"] is True
+    assert h.json()["background_runs"] is True
     assert h.json()["active"] is True
     assert "sk-nano-test" not in h.text
 
@@ -242,3 +243,83 @@ def test_web_research_distillation_and_sse_integration(monkeypatch: pytest.Monke
     assert "uscis.gov" in resp.text
     assert captured.get("system_prompt") == "PROMPT PURO"
     assert "Matter of Dhanasar" in str(captured.get("web_context") or "")
+
+
+def test_detached_background_run_resume_and_web_spam_filter(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import web_research
+
+    # 1. Filtro de relevância descarta lixo tipo H-E-B numa busca sobre NVIDIA (mesmo com erro de digitação)
+    q, lang = web_research.distill_search_query(
+        "faça uma busca na web sobre as notícias do fundadodoe da nvidia"
+    )
+    assert lang == "pt"
+    assert "faça" not in q.lower()
+    assert "nvidia" in q.lower()
+    assert web_research._broaden_query(q).lower() == "nvidia"
+
+    q_terms = q.split()
+    anchors = web_research._extract_anchor_terms(q)
+    spam = web_research.WebSource(
+        title="Tower Point Market H-E-B | College Station",
+        url="https://www.heb.com/heb-store/US/tx/college-station",
+        domain="heb.com",
+        snippet="Grocery store hours in Texas.",
+    )
+    good = web_research.WebSource(
+        title="Jensen Huang, fundador da NVIDIA, anuncia novos chips Rubin",
+        url="https://techcrunch.com/nvidia-jensen-huang-rubin",
+        domain="techcrunch.com",
+        snippet="CEO da NVIDIA falou sobre IA.",
+    )
+    assert web_research._is_source_relevant(spam, q_terms, anchors) is False
+    assert web_research._is_source_relevant(good, q_terms, anchors) is True
+
+    # 2. Execução desacoplada continua após saída do cliente e retoma exatamente do seq perdido
+    monkeypatch.setenv("LLM_PROVIDER", "nanogpt")
+    monkeypatch.setenv("NANOGPT_API_KEY", "sk-nano-test")
+
+    async def _slow_stream(
+        cfg: instant_pool.PoolConfig, body: Dict[str, Any], *, voice_mode: bool = False
+    ) -> AsyncIterator[Dict[str, Any]]:
+        assert cfg.model == "Gemma-4-31B-Gembrain-uncensored-heretic"
+        yield {"type": "thinking", "delta": "Pensamento interno 31B."}
+        await asyncio.sleep(0.02)
+        yield {"type": "content", "delta": "Parte 1 "}
+        await asyncio.sleep(0.02)
+        yield {"type": "content", "delta": "Parte 2 completa em segundo plano."}
+        yield {"type": "done"}
+
+    monkeypatch.setattr(render_proxy, "stream_instant_pool_chat", _slow_stream)
+    app = render_proxy.create_render_app(store=SupabaseStore(supabase_url="", supabase_key=""))
+    client = TestClient(app)
+
+    rid = "r-test-bg-001"
+    r1 = client.post(
+        "/chat/stream",
+        json={"run_id": rid, "messages": [{"role": "user", "content": "teste bg"}], "thinking": True},
+    )
+    assert r1.status_code == 200
+    assert r1.headers.get("x-chat-run-id") == rid
+    assert '"type": "run"' in r1.text
+    assert "Parte 2 completa em segundo plano." in r1.text
+
+    # Reconexão com after=2 entrega apenas os eventos perdidos (Parte 2 + done), sem duplicar!
+    r_resume = client.get(f"/chat/runs/{rid}/stream", params={"after": 2})
+    assert r_resume.status_code == 200
+    assert "Parte 1 " not in r_resume.text
+    assert "Parte 2 completa em segundo plano." in r_resume.text
+    assert '"type": "done"' in r_resume.text
+
+    # Snapshot JSON devolve o estado consolidado para recuperação instantânea
+    snap = client.get(f"/chat/runs/{rid}")
+    assert snap.status_code == 200
+    data = snap.json()
+    assert data["done"] is True
+    assert data["thinking"] == "Pensamento interno 31B."
+    assert data["content"] == "Parte 1 Parte 2 completa em segundo plano."
+
+    # Cancelamento responde ok mesmo em run já finalizado
+    canc = client.post(f"/chat/runs/{rid}/cancel")
+    assert canc.status_code == 200
+    assert canc.json()["ok"] is True

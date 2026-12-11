@@ -339,11 +339,11 @@ async def stream_instant_pool_chat(
     has_image = bool(str(body.get("image_b64") or "").strip())
     max_tokens = body.get("max_tokens")
     if not isinstance(max_tokens, int) or max_tokens <= 0:
-        max_tokens = 2400 if thinking else (420 if voice_mode else 1536)
+        max_tokens = 3200 if thinking else (420 if voice_mode else 2048)
 
-    # Obedece estritamente o modelo configurado:
-    # - Chat normal: Gemma-4-31B-Gembrain-uncensored-heretic (31B Heretic 100% sem troca silenciosa)
-    # - Modo Ao Vivo: gemma-4-26b-a4b-it-chimeraxheretic (26B-A4B MoE rápido + Visão)
+    # Obedece estritamente o modelo configurado (ZERO troca silenciosa, ZERO RLHF censurado):
+    # - Chat normal (Rápido e Pensar): Gemma-4-31B-Gembrain-uncensored-heretic (31B Heretic 100%)
+    # - Modo Ao Vivo: gemma-4-26b-a4b-it-chimeraxheretic (26B-A4B MoE rápido sem censura + Visão)
     chosen_model = cfg.model
     fallback_model = ""
     if cfg.provider == "nanogpt" and has_image and chosen_model.startswith("TEE/"):

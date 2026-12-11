@@ -20,6 +20,7 @@ import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -65,12 +66,21 @@ _STOPWORDS = {
     "mano", "cara", "tipo", "entendeu", "entao", "então", "beleza", "blz", "favor",
     "pfv", "diga", "responda", "responde", "fala", "fale", "pesquise", "pesquisa",
     "pesquisar", "busca", "buscar", "busque", "procure", "procurar", "navega", "navegar",
+    "faça", "faca", "faz", "fazer", "fez", "ver", "veja", "olhe", "olha", "mostre",
+    "mostra", "traga", "traz", "dê", "ultimas", "últimas", "ultima", "última",
+    "recente", "recentes", "atual", "atuais", "novidade", "novidades",
     "internet", "web", "world", "wide", "site", "sites", "agora", "hoje", "realmente",
-    "muito", "mais", "melhor", "exatamente", "favor", "ajude", "ajuda", "concorda",
+    "muito", "mais", "melhor", "exatamente", "ajude", "ajuda", "concorda",
     "comigo", "verdade", "mentira", "saber", "entender", "explica", "explique",
     "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "what",
     "how", "why", "who", "please", "tell", "search", "online", "find", "about", "of",
-    "in", "on", "to", "at", "by", "is", "it", "be", "or", "an", "as",
+    "in", "on", "to", "at", "by", "is", "it", "be", "or", "an", "as", "latest", "recent",
+}
+
+_GENERIC_SEARCH_WORDS = {
+    "noticia", "notícia", "noticias", "notícias", "news", "info", "informacao",
+    "informação", "informacoes", "informações", "artigo", "artigos", "dado", "dados",
+    "resumo", "detalhes", "historia", "história", "mundo", "hoje", "agora",
 }
 
 _PT_HINT_WORDS = {
@@ -82,9 +92,11 @@ _PT_HINT_WORDS = {
 }
 
 _EN_GLOBAL_TERMS = re.compile(
-    r"\b(uscis|eb-?2|niw|dhanasar|aao|rfe|green\s+card|h-?1b|o-?1|rtx|nvidia|sglang|vllm|"
-    r"cuda|pytorch|flutter|apple|hig|stanford|mit|openai|anthropic|deepseek|gemma|nanogpt|"
-    r"arxiv|github|hugging\s*face|llm|gpu|api|sdk|startup|saas|y\s+combinator)\b",
+    r"\b(uscis|eb-?2|niw|dhanasar|aao|rfe|green\s+card|h-?1b|o-?1|rtx|nvidia|jensen|huang|"
+    r"amd|intel|tsmc|apple|google|microsoft|meta|amazon|tesla|spacex|openai|anthropic|"
+    r"deepseek|gemma|nanogpt|grok|xai|claude|gemini|sglang|vllm|cuda|pytorch|flutter|"
+    r"hig|stanford|mit|arxiv|github|hugging\s*face|llm|gpu|api|sdk|startup|saas|"
+    r"bitcoin|ethereum|nasdaq|fed|trump|pentagon|uap|ufo|y\s+combinator)\b",
     re.IGNORECASE,
 )
 
@@ -214,6 +226,52 @@ def detect_query_language(raw: str) -> str:
     return "pt" if pt_hits >= 1 else "en"
 
 
+def _ascii_fold(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", (text or "").lower())
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+def _extract_anchor_terms(query: str) -> List[str]:
+    """Extrai entidades/termos-âncora mais confiáveis (imunes a erros de digitação adjacentes)."""
+    tokens = re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9._+-]*", query or "")
+    anchors: List[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        fold = _ascii_fold(tok)
+        if fold in _STOPWORDS or fold in _GENERIC_SEARCH_WORDS or len(fold) < 2:
+            continue
+        if _EN_GLOBAL_TERMS.fullmatch(tok) or re.search(r"[A-Z].*[A-Z0-9]|[-]", tok):
+            if fold not in seen:
+                seen.add(fold)
+                anchors.append(tok)
+    return anchors
+
+
+def _is_source_relevant(src: WebSource, query_terms: List[str], anchor_terms: List[str]) -> bool:
+    """Rejeita spam fora do assunto (ex: supermercados H-E-B numa busca sobre NVIDIA)."""
+    if not query_terms:
+        return True
+    hay = _ascii_fold(f"{src.title} {src.snippet} {src.domain} {src.url}")
+
+    def _matches(term: str) -> bool:
+        f = _ascii_fold(term)
+        if len(f) < 2:
+            return False
+        if f in hay:
+            return True
+        # Tolerância leve a erro de digitação no final da palavra (ex: "fundadodoe" -> prefixo "fundad")
+        if len(f) >= 6 and f[:5] in hay:
+            return True
+        return False
+
+    if anchor_terms:
+        return any(_matches(a) for a in anchor_terms)
+    meaningful = [t for t in query_terms if _ascii_fold(t) not in _GENERIC_SEARCH_WORDS and len(_ascii_fold(t)) >= 3]
+    if not meaningful:
+        return True
+    return any(_matches(t) for t in meaningful)
+
+
 def distill_search_query(raw_prompt: str, *, max_terms: int = 5) -> Tuple[str, str]:
     """Destila prompts longos/ditados em uma consulta enxuta de alta precisão (<1 ms)."""
     clean = re.sub(r"https?://\S+", " ", raw_prompt or "")
@@ -231,7 +289,7 @@ def distill_search_query(raw_prompt: str, *, max_terms: int = 5) -> Tuple[str, s
     stripped = _AUTO_SEARCH_RE.sub(" ", clean)
     tokens = re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9._+-]*", stripped)
 
-    # Prioriza entidades, siglas (EB-2, NIW, USCIS, RTX, 5090), nomes próprios e termos específicos
+    # Prioriza entidades reconhecidas, siglas (EB-2, NIW, USCIS, RTX, NVIDIA), nomes próprios e termos específicos
     candidates: List[Tuple[int, int, str]] = []
     seen_low: set[str] = set()
     for pos, tok in enumerate(tokens):
@@ -244,12 +302,16 @@ def distill_search_query(raw_prompt: str, *, max_terms: int = 5) -> Tuple[str, s
             continue
         seen_low.add(low)
         score = 0
-        if re.search(r"[A-Z].*[A-Z0-9]|[-]", tok):  # siglas/códigos: EB-2, NIW, USCIS, RTX
+        if _EN_GLOBAL_TERMS.fullmatch(tok):
+            score += 5
+        elif re.search(r"[A-Z].*[A-Z0-9]|[-]", tok):  # siglas/códigos: EB-2, NIW, USCIS, RTX
             score += 4
         elif tok.isdigit() and not tok.startswith(("19", "20")):  # modelos numéricos: 5090, 4090, 31B
             score += 4
         elif tok[0].isupper() and pos > 0:  # nome próprio: Dhanasar, Matter, Brasil, Apple
             score += 3
+        elif low in _GENERIC_SEARCH_WORDS:
+            score += 1
         elif tok.isdigit() and len(tok) == 4:  # anos (2025/2026) úteis mas secundários
             score += 1
         elif len(tok) >= 5:
@@ -267,15 +329,21 @@ def distill_search_query(raw_prompt: str, *, max_terms: int = 5) -> Tuple[str, s
 
 
 def _broaden_query(query: str) -> str:
-    """Reduz uma consulta muito restrita para os 3 termos mais fortes (fallback rápido)."""
-    tokens = [t for t in query.split() if not (t.isdigit() and len(t) == 4)]
-    if len(tokens) <= 3:
+    """Reduz uma consulta muito restrita para os termos-âncora mais fortes (fallback rápido)."""
+    anchors = _extract_anchor_terms(query)
+    if anchors:
+        return " ".join(anchors[:3])
+    tokens = [
+        t for t in query.split()
+        if not (t.isdigit() and len(t) == 4) and _ascii_fold(t) not in _GENERIC_SEARCH_WORDS
+    ]
+    if len(tokens) <= 2:
         return " ".join(tokens)
     scored = []
     for i, t in enumerate(tokens):
         w = 3 if re.search(r"[A-Z0-9-]", t) else (2 if len(t) >= 5 else 1)
         scored.append((w, i, t))
-    best = sorted(scored, key=lambda x: (-x[0], x[1]))[:3]
+    best = sorted(scored, key=lambda x: (-x[0], x[1]))[:2]
     return " ".join(t for _, _, t in sorted(best, key=lambda x: x[1]))
 
 
@@ -509,7 +577,8 @@ async def run_web_research(
         follow_redirects=True,
         headers=_HEADERS,
     ) as client:
-        has_global_en_terms = bool(_EN_GLOBAL_TERMS.search(query))
+        query_terms = re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9._+-]*", query)
+        anchor_terms = _extract_anchor_terms(query)
         broad_q = _broaden_query(query)
 
         async def _fanout(q_text: str, q_lang: str) -> Tuple[List[WebSource], List[Dict[str, str]], List[WebSource]]:
@@ -537,19 +606,26 @@ async def run_web_research(
             return d_src, x_snip, o_src
 
         ddgs_sources, extra_snippets, other_sources = await _fanout(query, lang)
+        ddgs_sources = [s for s in ddgs_sources if _is_source_relevant(s, query_terms, anchor_terms)]
+        other_sources = [s for s in other_sources if _is_source_relevant(s, query_terms, anchor_terms)]
 
-        # Fallback ultra-rápido (sem ddgs): se a consulta foi restrita (<2 fontes), amplia via GNews+Wiki (~0.8s)
+        # Recuperação rápida para erros de digitação/consultas restritas (ex: "fundadodoe da nvidia" -> "nvidia")
         if len(ddgs_sources) + len(other_sources) < 2 and broad_q and broad_q != query:
             fb_lang = "en" if has_global_en_terms else lang
-            fb_tasks = [
+            fb_tasks: List[Any] = [
                 _search_google_news_rss(client, broad_q, lang=fb_lang, limit=4),
                 _search_wikipedia(client, broad_q, lang=fb_lang, limit=2),
             ]
             if fb_lang != "pt" and lang == "pt":
-                fb_tasks.append(_search_google_news_rss(client, broad_q, lang="pt", limit=2))
-            for item in await asyncio.gather(*fb_tasks, return_exceptions=True):
+                fb_tasks.append(_search_google_news_rss(client, broad_q, lang="pt", limit=3))
+            fb_res = await asyncio.gather(*fb_tasks, return_exceptions=True)
+            broad_terms = re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9._+-]*", broad_q)
+            broad_anchors = _extract_anchor_terms(broad_q)
+            for item in fb_res:
                 if isinstance(item, list):
-                    other_sources.extend(item)
+                    other_sources.extend(
+                        s for s in item if _is_source_relevant(s, broad_terms, broad_anchors)
+                    )
 
         # Intercala fontes dando prioridade aos links web diretos + notícias frescas + Wikipedia/HN
         merged: List[WebSource] = []

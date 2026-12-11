@@ -264,7 +264,28 @@ function renderProseBlock(raw) {
   return html;
 }
 
-function renderMarkdownInto(el, rawText) {
+function sanitizeStreamingProse(raw) {
+  if (!raw) return '';
+  let s = String(raw).replace(/\r\n/g, '\n');
+  while (true) {
+    const next = s.replace(/(?:^|\n)[ \t]*(?:\*{1,3}|_{1,3}|~{1,2}|`{1,2}|#{1,3})[ \t]*$/, '');
+    if (next === s) break;
+    s = next;
+  }
+  s = s.replace(/(?:^|\s)(?:\*\*|\*|~~|`)$/, '');
+  return s
+    .split('\n')
+    .map((line) => {
+      let l = line;
+      if (((l.match(/\*\*/g) || []).length % 2) === 1) l += '**';
+      if (((l.match(/~~/g) || []).length % 2) === 1) l += '~~';
+      if (((l.match(/`/g) || []).length % 2) === 1) l += '`';
+      return l;
+    })
+    .join('\n');
+}
+
+function renderMarkdownInto(el, rawText, isStreaming = false) {
   const parts = [];
   const fence = /```([a-zA-Z0-9_+#.-]*)\n?([\s\S]*?)```/g;
   let last = 0;
@@ -286,12 +307,14 @@ function renderMarkdownInto(el, rawText) {
   }
 
   let html = '';
-  for (const p of parts) {
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
     if (p.code) {
       const lang = escapeHtml(p.lang || 'código');
       html += `<div class="code-card"><div class="code-card-head"><span>${lang}</span><button class="code-copy-btn" type="button">Copiar</button></div><pre><code>${escapeHtml(p.text)}</code></pre></div>`;
     } else if (p.text.trim()) {
-      html += renderProseBlock(p.text);
+      const prose = isStreaming && i === parts.length - 1 ? sanitizeStreamingProse(p.text) : p.text;
+      html += renderProseBlock(prose);
     }
   }
   el.innerHTML = html || '';
@@ -581,10 +604,8 @@ function appendBubble(role, text = '', imageDataUrl = '') {
       bubble.rafPending = true;
       requestAnimationFrame(() => {
         bubble.rafPending = false;
-        const pinned = isNearBottom();
-        replyDiv.classList.toggle('streaming-fade', bubble.rawText.length > 48);
-        renderMarkdownInto(replyDiv, bubble.rawText);
-        if (pinned) els.chatStream.scrollTop = els.chatStream.scrollHeight;
+        replyDiv.classList.remove('streaming-fade');
+        renderMarkdownInto(replyDiv, bubble.rawText, true);
       });
     },
     finalize() {
@@ -592,7 +613,7 @@ function appendBubble(role, text = '', imageDataUrl = '') {
       bubble.finishThinking();
       bubble.setStatus('');
       replyDiv.classList.remove('streaming-fade');
-      renderMarkdownInto(replyDiv, bubble.rawText);
+      renderMarkdownInto(replyDiv, bubble.rawText, false);
       if (bubble.rawText.trim()) actions.classList.remove('hidden');
       copyBtn.onclick = () => {
         navigator.clipboard?.writeText(bubble.rawText).catch(() => {});
@@ -817,7 +838,12 @@ async function sendTextMessage(overrideText = null) {
   const assistant = appendBubble('assistant', '');
   assistant.setStatus(state.webSearch ? 'Pesquisando na web...' : 'Respondendo...');
 
+  const runId = `r-${Date.now()}-${Math.floor(Math.random() * 9000 + 1000)}`;
+  let lastSeq = 0;
+  let sawDone = false;
+
   const payload = {
+    run_id: runId,
     conversation_id: state.conversationId,
     messages: state.messages.slice(-24),
     thinking: state.mode === 'thinking',
@@ -829,14 +855,7 @@ async function sendTextMessage(overrideText = null) {
     payload.image_mime = imgMime;
   }
 
-  try {
-    const resp = await fetch('/chat/stream', {
-      method: 'POST',
-      signal: state.textAbort.signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
+  const consumeSse = async (resp) => {
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -847,8 +866,16 @@ async function sendTextMessage(overrideText = null) {
       const lines = buf.split('\n');
       buf = lines.pop() || '';
       for (const line of lines) {
-        if (!line.startsWith('data: ')) continue;
-        const ev = JSON.parse(line.slice(6));
+        if (!line.startsWith('data:')) continue;
+        const raw = line.slice(5).trim();
+        if (!raw || raw === '[DONE]') continue;
+        const ev = JSON.parse(raw);
+        if (typeof ev.seq === 'number' && ev.seq > lastSeq) lastSeq = ev.seq;
+        if (ev.type === 'run') continue;
+        if (ev.type === 'done') {
+          sawDone = true;
+          return;
+        }
         if (ev.type === 'status') {
           assistant.setStatus(ev.delta || 'Pesquisando na web...');
         } else if (ev.type === 'sources') {
@@ -856,7 +883,6 @@ async function sendTextMessage(overrideText = null) {
           if (!assistant.rawText) {
             assistant.setStatus(`Sintetizando ${(ev.sources || []).length} fontes...`);
           }
-          scrollToBottomIfPinned(false);
         } else if (ev.type === 'thinking') {
           assistant.setStatus('');
           assistant.appendThinking(ev.delta || '');
@@ -870,8 +896,69 @@ async function sendTextMessage(overrideText = null) {
         }
       }
     }
+  };
+
+  try {
+    let attempt = 0;
+    while (!sawDone && attempt < 6) {
+      try {
+        const resp = attempt === 0
+          ? await fetch('/chat/stream', {
+              method: 'POST',
+              signal: state.textAbort.signal,
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            })
+          : await fetch(`/chat/runs/${encodeURIComponent(runId)}/stream?after=${lastSeq}`, {
+              method: 'GET',
+              signal: state.textAbort.signal,
+            });
+        if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
+        await consumeSse(resp);
+        if (sawDone) break;
+      } catch (innerErr) {
+        if (innerErr?.name === 'AbortError' || String(innerErr?.message || '').startsWith('HTTP 4')) {
+          throw innerErr;
+        }
+      }
+      attempt += 1;
+      if (!sawDone) {
+        if (document.visibilityState === 'hidden') {
+          await new Promise((resolve) => {
+            const onVis = () => {
+              if (document.visibilityState === 'visible') {
+                document.removeEventListener('visibilitychange', onVis);
+                resolve();
+              }
+            };
+            document.addEventListener('visibilitychange', onVis);
+          });
+        } else {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+        }
+        try {
+          const snapResp = await fetch(`/chat/runs/${encodeURIComponent(runId)}`);
+          if (snapResp.ok) {
+            const snap = await snapResp.json();
+            if (snap.sources?.length) assistant.setSources(snap.sources);
+            if (snap.thinking) {
+              assistant.details.classList.remove('hidden');
+              assistant.thinkPre.textContent = snap.thinking;
+            }
+            if (snap.content) {
+              assistant.rawText = snap.content;
+              assistant.scheduleRender();
+            }
+            if (typeof snap.last_seq === 'number') lastSeq = Math.max(lastSeq, snap.last_seq);
+            if (snap.done) {
+              sawDone = true;
+              break;
+            }
+          }
+        } catch {}
+      }
+    }
     assistant.finalize();
-    scrollToBottomIfPinned(false);
     if (assistant.rawText.trim()) {
       state.messages.push({ role: 'assistant', content: assistant.rawText });
     }

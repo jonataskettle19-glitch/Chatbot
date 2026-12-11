@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
@@ -51,10 +52,149 @@ PWA_DIR = _ROOT / "pwa"
 _ORIG_SYNTH_FN = synthesize_instant_pool_pcm24k
 
 
+class _ChatRun:
+    """Execução desacoplada no servidor: continua gerando mesmo se o usuário sair do app (WhatsApp/tela bloqueada)."""
+
+    def __init__(self, run_id: str) -> None:
+        self.run_id = run_id
+        self.events: List[Dict[str, Any]] = []
+        self.cond = asyncio.Condition()
+        self.done = False
+        self.cancelled = False
+        self.error = ""
+        self.status_text = ""
+        self.sources: List[Dict[str, str]] = []
+        self.thinking_parts: List[str] = []
+        self.content_parts: List[str] = []
+        self.task: Optional[asyncio.Task[None]] = None
+        self.created_at = time.monotonic()
+        self.finished_at = 0.0
+
+    async def emit(self, ev: Dict[str, Any]) -> None:
+        item = dict(ev)
+        item["run_id"] = self.run_id
+        et = str(item.get("type") or "")
+        async with self.cond:
+            item["seq"] = len(self.events) + 1
+            self.events.append(item)
+            if et == "status":
+                self.status_text = str(item.get("delta") or "")
+            elif et == "sources":
+                raw_src = item.get("sources")
+                if isinstance(raw_src, list):
+                    self.sources = [s for s in raw_src if isinstance(s, dict)]
+            elif et == "thinking":
+                self.thinking_parts.append(str(item.get("delta") or ""))
+            elif et == "content":
+                self.content_parts.append(str(item.get("delta") or ""))
+            elif et == "error":
+                self.error = str(item.get("delta") or "Erro na geração.")
+                self.done = True
+                self.finished_at = time.monotonic()
+            elif et == "done":
+                self.done = True
+                self.finished_at = time.monotonic()
+            self.cond.notify_all()
+
+    async def mark_finished(self) -> None:
+        async with self.cond:
+            if not self.done:
+                self.done = True
+                self.finished_at = time.monotonic()
+            self.cond.notify_all()
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
+
+    def snapshot(self) -> Dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "done": self.done,
+            "cancelled": self.cancelled,
+            "error": self.error,
+            "status": self.status_text,
+            "sources": list(self.sources),
+            "thinking": "".join(self.thinking_parts),
+            "content": "".join(self.content_parts),
+            "last_seq": len(self.events),
+        }
+
+    async def subscribe(self, *, after_seq: int = 0) -> AsyncIterator[bytes]:
+        if after_seq <= 0:
+            head = {"type": "run", "run_id": self.run_id, "seq": 0}
+            yield f"data: {json.dumps(head, ensure_ascii=False)}\n\n".encode("utf-8")
+        idx = max(0, int(after_seq))
+        while True:
+            batch: List[Dict[str, Any]] = []
+            is_done = False
+            async with self.cond:
+                if idx < len(self.events):
+                    batch = self.events[idx:]
+                    idx = len(self.events)
+                    is_done = self.done
+                elif self.done:
+                    return
+                else:
+                    try:
+                        await asyncio.wait_for(self.cond.wait(), timeout=8.0)
+                    except asyncio.TimeoutError:
+                        # Heartbeat SSE mantém o socket vivo em redes móveis / Render proxy
+                        yield b": ping\n\n"
+                        continue
+                    if idx < len(self.events):
+                        batch = self.events[idx:]
+                        idx = len(self.events)
+                    is_done = self.done
+
+            for ev in batch:
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                if ev.get("type") in ("done", "error"):
+                    return
+            if is_done and idx >= len(self.events):
+                return
+
+
+class _ChatRunRegistry:
+    """Mantém execuções em segundo plano na memória (até 30 min após conclusão) para reconexão instantânea."""
+
+    def __init__(self, *, ttl_seconds: float = 1800.0, max_runs: int = 160) -> None:
+        self._runs: Dict[str, _ChatRun] = {}
+        self._ttl = ttl_seconds
+        self._max_runs = max_runs
+
+    def prune(self) -> None:
+        now = time.monotonic()
+        expired = [
+            rid
+            for rid, r in self._runs.items()
+            if r.done and r.finished_at > 0 and (now - r.finished_at) > self._ttl
+        ]
+        for rid in expired:
+            self._runs.pop(rid, None)
+        if len(self._runs) > self._max_runs:
+            finished = sorted(
+                ((r.finished_at, rid) for rid, r in self._runs.items() if r.done),
+                key=lambda x: x[0],
+            )
+            for _, rid in finished[: max(0, len(self._runs) - self._max_runs)]:
+                self._runs.pop(rid, None)
+
+    def get(self, run_id: str) -> Optional[_ChatRun]:
+        self.prune()
+        return self._runs.get((run_id or "").strip())
+
+    def put(self, run: _ChatRun) -> None:
+        self.prune()
+        self._runs[run.run_id] = run
+
+
 def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
-    app = FastAPI(title="Chatbot Cloud API", version="5.6.0")
+    app = FastAPI(title="Chatbot Cloud API", version="5.7.0")
     db = store or SupabaseStore()
     pool = InstantPoolManager()
+    runs = _ChatRunRegistry()
     last_prewarm_at: List[float] = [0.0]
 
     def _resolve_pool(
@@ -115,12 +255,13 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
             background_tasks.add_task(prewarm_upstream_connection, cfg)
         return JSONResponse({
             "status": "ok",
-            "version": "5.6.0",
+            "version": "5.7.0",
             "role": "chatbot-cloud-api",
             "provider": f"instant-pool-{cfg.provider}" if cfg.active else "unconfigured",
             "active": cfg.active,
             "web_research": True,
             "streaming_tts": True,
+            "background_runs": True,
             "instant_pool": cfg.public_dict(),
             "turns_served": pool.turns_served,
         })
@@ -209,68 +350,127 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
         pool.turns_served += 1
         return JSONResponse(resp.json(), status_code=resp.status_code)
 
-    @app.post("/chat/stream")
-    async def chat_stream(request: Request, background_tasks: BackgroundTasks) -> Any:
-        body = await request.json()
-        cfg = _resolve_pool(request, body)
-        if not cfg.active:
-            return JSONResponse({"detail": "Chave de API não configurada no servidor."}, status_code=503)
+    def _start_detached_chat_run(
+        run_id: str,
+        cfg: PoolConfig,
+        body: Dict[str, Any],
+    ) -> _ChatRun:
+        existing = runs.get(run_id)
+        if existing is not None:
+            return existing
 
         conv_id = str(body.get("conversation_id") or "default")
         messages = body.get("messages") or []
         last_user = str(messages[-1].get("content", "")) if messages else ""
         web_search_flag = body.get("web_search", "auto")
         do_web_search = should_trigger_web_search(web_search_flag, last_user)
-        reply_acc: List[str] = []
-        think_acc: List[str] = []
 
-        async def _sse() -> AsyncIterator[bytes]:
+        run = _ChatRun(run_id)
+        runs.put(run)
+
+        async def _worker() -> None:
+            emitted_done = False
             try:
                 effective_body = dict(body)
                 if do_web_search and last_user.strip():
-                    yield f"data: {json.dumps({'type': 'status', 'delta': 'Pesquisando na web...'}, ensure_ascii=False)}\n\n".encode("utf-8")
+                    await run.emit({"type": "status", "delta": "Pesquisando na web..."})
                     research = await run_web_research(last_user, max_results=6, read_pages=2)
                     pub_sources = research.public_sources()
                     if pub_sources:
-                        yield f"data: {json.dumps({'type': 'sources', 'query': research.query, 'elapsed_ms': research.elapsed_ms, 'sources': pub_sources}, ensure_ascii=False)}\n\n".encode("utf-8")
+                        await run.emit({
+                            "type": "sources",
+                            "query": research.query,
+                            "elapsed_ms": research.elapsed_ms,
+                            "sources": pub_sources,
+                        })
                     ctx_block = research.format_context_block()
                     if ctx_block:
                         effective_body["web_context"] = ctx_block
 
                 async for ev in stream_instant_pool_chat(cfg, effective_body, voice_mode=False):
-                    et = ev.get("type")
-                    if et == "thinking":
-                        think_acc.append(str(ev.get("delta") or ""))
-                    elif et == "content":
-                        reply_acc.append(str(ev.get("delta") or ""))
-                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                    if run.cancelled:
+                        break
+                    et = str(ev.get("type") or "")
+                    if et == "done":
+                        emitted_done = True
+                    await run.emit(ev)
+                if not emitted_done and not run.cancelled:
+                    await run.emit({"type": "done"})
+            except asyncio.CancelledError:
+                run.cancelled = True
+                await run.mark_finished()
             except Exception as exc:
-                yield f"data: {json.dumps({'type': 'error', 'delta': str(exc)}, ensure_ascii=False)}\n\n".encode("utf-8")
+                await run.emit({"type": "error", "delta": str(exc)})
             finally:
+                await run.mark_finished()
                 pool.turns_served += 1
+                full_reply = "".join(run.content_parts)
+                if db.configured and full_reply:
+                    with suppress(Exception):
+                        await db.persist_turn(
+                            conversation_id=conv_id,
+                            user_text=last_user,
+                            assistant_reply=full_reply,
+                            thinking_text="".join(run.thinking_parts),
+                            source="text",
+                        )
 
-        async def _persist() -> None:
-            if not db.configured or not reply_acc:
-                return
-            with suppress(Exception):
-                await db.persist_turn(
-                    conversation_id=conv_id,
-                    user_text=last_user,
-                    assistant_reply="".join(reply_acc),
-                    thinking_text="".join(think_acc),
-                    source="text",
-                )
+        run.task = asyncio.create_task(_worker())
+        return run
 
-        background_tasks.add_task(_persist)
+    @app.post("/chat/stream")
+    async def chat_stream(request: Request) -> Any:
+        body = await request.json()
+        cfg = _resolve_pool(request, body)
+        if not cfg.active:
+            return JSONResponse({"detail": "Chave de API não configurada no servidor."}, status_code=503)
+
+        raw_rid = str(body.get("run_id") or "").strip()
+        run_id = raw_rid if (raw_rid and len(raw_rid) <= 80) else f"r-{uuid.uuid4().hex[:16]}"
+        after_seq = int(body.get("after_seq") or 0)
+        run = _start_detached_chat_run(run_id, cfg, body)
+
         return StreamingResponse(
-            _sse(),
+            run.subscribe(after_seq=after_seq),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
                 "X-Accel-Buffering": "no",
+                "X-Chat-Run-Id": run.run_id,
                 "Connection": "keep-alive",
             },
         )
+
+    @app.get("/chat/runs/{run_id}/stream")
+    async def resume_chat_run_stream(run_id: str, after: int = 0) -> Any:
+        run = runs.get(run_id)
+        if run is None:
+            return JSONResponse({"detail": "Execução não encontrada ou expirada."}, status_code=404)
+        return StreamingResponse(
+            run.subscribe(after_seq=max(0, after)),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "X-Chat-Run-Id": run.run_id,
+                "Connection": "keep-alive",
+            },
+        )
+
+    @app.get("/chat/runs/{run_id}")
+    async def get_chat_run_snapshot(run_id: str) -> JSONResponse:
+        run = runs.get(run_id)
+        if run is None:
+            return JSONResponse({"detail": "Execução não encontrada ou expirada."}, status_code=404)
+        return JSONResponse(run.snapshot())
+
+    @app.post("/chat/runs/{run_id}/cancel")
+    async def cancel_chat_run(run_id: str) -> JSONResponse:
+        run = runs.get(run_id)
+        if run is None:
+            return JSONResponse({"ok": True, "found": False})
+        run.cancel()
+        return JSONResponse({"ok": True, "found": True, "run_id": run.run_id})
 
     @app.post("/transcribe")
     async def transcribe(request: Request) -> JSONResponse:

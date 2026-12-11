@@ -237,4 +237,48 @@ class ChatbotSettings {
     final String encoded = jsonEncode(history.take(30).map((c) => c.toJson()).toList());
     await prefs.setString('chatbot_history_v1', encoded);
   }
+
+  static Future<void> savePendingRun({
+    required String runId,
+    required String conversationId,
+    required String messageId,
+    required int lastSeq,
+  }) async {
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'chatbot_pending_run_v1',
+      jsonEncode(<String, Object?>{
+        'runId': runId,
+        'conversationId': conversationId,
+        'messageId': messageId,
+        'lastSeq': lastSeq,
+        'savedAt': DateTime.now().millisecondsSinceEpoch,
+      }),
+    );
+  }
+
+  static Future<Map<String, dynamic>?> loadPendingRun() async {
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    final String? raw = prefs.getString('chatbot_pending_run_v1');
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final Object? parsed = jsonDecode(raw);
+      if (parsed is Map) {
+        final Map<String, dynamic> map = parsed.cast<String, dynamic>();
+        final int savedAt = (map['savedAt'] as num?)?.toInt() ?? 0;
+        // Expira após 25 minutos
+        if (DateTime.now().millisecondsSinceEpoch - savedAt > 25 * 60 * 1000) {
+          await prefs.remove('chatbot_pending_run_v1');
+          return null;
+        }
+        return map;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<void> clearPendingRun() async {
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    await prefs.remove('chatbot_pending_run_v1');
+  }
 }
