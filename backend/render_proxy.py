@@ -490,14 +490,14 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
                             while True:
                                 cut = -1
                                 if clause_idx == 0:
-                                    # 1ª cláusula dispara ultra-cedo (vírgula/ponto >= 12 chars ou espaço >= 38 chars)
+                                    # 1ª cláusula ultra-rápida (pontuação >= 8 chars ou espaço >= 26 chars)
                                     for m in fast_first_re.finditer(tts_buf):
                                         cand = tts_buf[: m.end()].strip()
-                                        if len(cand) >= 12 or "\n" in m.group(1):
+                                        if len(cand) >= 8 or "\n" in m.group(1):
                                             cut = m.end()
                                             break
-                                    if cut < 0 and len(tts_buf.strip()) >= 42:
-                                        sp = tts_buf.rfind(" ", 20, 44)
+                                    if cut < 0 and len(tts_buf.strip()) >= 28:
+                                        sp = tts_buf.rfind(" ", 14, 30)
                                         if sp > 0:
                                             cut = sp + 1
                                 else:

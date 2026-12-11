@@ -474,6 +474,36 @@ def pcm16_rms(pcm_bytes: bytes) -> float:
     return math.sqrt(sum((s / 32768.0) ** 2 for s in samples) / n)
 
 
+def trim_pcm16_silence(
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int = 16_000,
+    threshold: float = 0.014,
+    margin_ms: int = 70,
+) -> bytes:
+    """Remove silêncio morto nas pontas do PCM16 antes do STT (reduz payload e tempo no Whisper)."""
+    frame_bytes = max(320, int(sample_rate * 0.02) * 2)  # janelas de 20 ms
+    total = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    if total <= frame_bytes * 4:
+        return pcm_bytes[:total]
+    first_active = -1
+    last_active = -1
+    for off in range(0, total, frame_bytes):
+        seg = pcm_bytes[off : min(total, off + frame_bytes)]
+        if pcm16_rms(seg) >= threshold:
+            if first_active < 0:
+                first_active = off
+            last_active = min(total, off + frame_bytes)
+    if first_active < 0:
+        return pcm_bytes[:total]
+    margin = int(sample_rate * (margin_ms / 1000.0)) * 2
+    start = max(0, first_active - margin)
+    end = min(total, last_active + margin)
+    start -= start % 2
+    end -= end % 2
+    return pcm_bytes[start:end] if (end - start) >= 1600 else pcm_bytes[:total]
+
+
 def pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16_000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -496,9 +526,10 @@ async def transcribe_instant_pool_pcm16(
     """Transcreve PCM16 100% na nuvem com baixa latência (Wizper/Whisper-Large-V3)."""
     if not pcm_bytes or len(pcm_bytes) < 1600 or not cfg.active:
         return ""
-    wav_bytes = pcm16_to_wav_bytes(pcm_bytes, sample_rate=sample_rate)
+    trimmed = trim_pcm16_silence(pcm_bytes, sample_rate=sample_rate)
+    wav_bytes = pcm16_to_wav_bytes(trimmed, sample_rate=sample_rate)
     stt_url = f"{cfg.api_base}/audio/transcriptions"
-    default_stt = "Whisper-Large-V3" if cfg.provider == "nanogpt" else "whisper-1"
+    default_stt = "whisper-1"
     model_name = stt_model.strip() or os.environ.get("LLM_STT_MODEL", default_stt).strip() or default_stt
     headers = {"Authorization": f"Bearer {cfg.api_key}"}
     files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
@@ -591,8 +622,9 @@ async def stream_nanogpt_expressive_pcm24k(
         pcm_buf = bytearray()
         inspected_header = False
         is_pcm_stream = not ct_encoded
+        first_chunk_sent = False
 
-        async for chunk in resp.aiter_bytes(chunk_size=4800):
+        async for chunk in resp.aiter_bytes(chunk_size=1920):
             if not chunk:
                 continue
             if not inspected_header:
@@ -601,10 +633,13 @@ async def stream_nanogpt_expressive_pcm24k(
                     is_pcm_stream = False
             if is_pcm_stream:
                 pcm_buf.extend(chunk)
-                # Emite blocos alinhados em 2 bytes (int16) de 4.800 bytes (~100 ms) imediatamente!
-                while len(pcm_buf) >= 4800:
-                    yield bytes(pcm_buf[:4800])
-                    del pcm_buf[:4800]
+                # 1º frame em 1.920 bytes (~40 ms) para TTFA mínimo; próximos em 4.800 bytes (~100 ms)
+                target_sz = 1920 if not first_chunk_sent else 4800
+                while len(pcm_buf) >= target_sz:
+                    yield bytes(pcm_buf[:target_sz])
+                    del pcm_buf[:target_sz]
+                    first_chunk_sent = True
+                    target_sz = 4800
             else:
                 encoded_buf.extend(chunk)
 
