@@ -1,5 +1,7 @@
 package com.chatbot.chatbot
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.Display
@@ -88,6 +90,28 @@ class MainActivity : FlutterActivity() {
                     }
                 } catch (e: Exception) {
                     result.error("hifi_audio_error", e.message, null)
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.chatbot/browser")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "openUrl") {
+                    val rawUrl = (call.argument<String>("url") ?: "").trim()
+                    if (rawUrl.startsWith("https://") || rawUrl.startsWith("http://")) {
+                        try {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl)).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(intent)
+                            result.success(true)
+                        } catch (_: Throwable) {
+                            result.success(false)
+                        }
+                    } else {
+                        result.success(false)
+                    }
+                } else {
+                    result.notImplemented()
                 }
             }
     }

@@ -42,12 +42,13 @@ from instant_pool import (  # noqa: E402
     transcribe_instant_pool_pcm16,
 )
 from supabase_store import SupabaseStore  # noqa: E402
+from web_research import run_web_research, should_trigger_web_search  # noqa: E402
 
 PWA_DIR = _ROOT / "pwa"
 
 
 def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
-    app = FastAPI(title="Chatbot Cloud API", version="5.0.0")
+    app = FastAPI(title="Chatbot Cloud API", version="5.4.0")
     db = store or SupabaseStore()
     pool = InstantPoolManager()
 
@@ -105,10 +106,11 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
         cfg = _resolve_pool(request)
         return JSONResponse({
             "status": "ok",
-            "version": "5.0.0",
+            "version": "5.4.0",
             "role": "chatbot-cloud-api",
             "provider": f"instant-pool-{cfg.provider}" if cfg.active else "unconfigured",
             "active": cfg.active,
+            "web_research": True,
             "instant_pool": cfg.public_dict(),
             "turns_served": pool.turns_served,
         })
@@ -145,6 +147,19 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
         if conversation_id:
             return JSONResponse({"messages": await db.fetch_messages(conversation_id)})
         return JSONResponse({"conversations": await db.fetch_history()})
+
+    @app.get("/search")
+    async def web_search_endpoint(q: str = "", limit: int = 6) -> JSONResponse:
+        clean_q = (q or "").strip()
+        if not clean_q:
+            return JSONResponse({"query": "", "sources": [], "elapsed_ms": 0})
+        res = await run_web_research(clean_q, max_results=max(1, min(limit, 8)), read_pages=2)
+        return JSONResponse({
+            "query": res.query,
+            "lang": res.lang,
+            "elapsed_ms": res.elapsed_ms,
+            "sources": res.public_sources(),
+        })
 
     # ---------------- Inferência Texto + Visão + Voz ----------------
 
@@ -187,12 +202,25 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
         conv_id = str(body.get("conversation_id") or "default")
         messages = body.get("messages") or []
         last_user = str(messages[-1].get("content", "")) if messages else ""
+        web_search_flag = body.get("web_search", "auto")
+        do_web_search = should_trigger_web_search(web_search_flag, last_user)
         reply_acc: List[str] = []
         think_acc: List[str] = []
 
         async def _sse() -> AsyncIterator[bytes]:
             try:
-                async for ev in stream_instant_pool_chat(cfg, body, voice_mode=False):
+                effective_body = dict(body)
+                if do_web_search and last_user.strip():
+                    yield f"data: {json.dumps({'type': 'status', 'delta': 'Pesquisando na web...'}, ensure_ascii=False)}\n\n".encode("utf-8")
+                    research = await run_web_research(last_user, max_results=6, read_pages=3)
+                    pub_sources = research.public_sources()
+                    if pub_sources:
+                        yield f"data: {json.dumps({'type': 'sources', 'query': research.query, 'elapsed_ms': research.elapsed_ms, 'sources': pub_sources}, ensure_ascii=False)}\n\n".encode("utf-8")
+                    ctx_block = research.format_context_block()
+                    if ctx_block:
+                        effective_body["web_context"] = ctx_block
+
+                async for ev in stream_instant_pool_chat(cfg, effective_body, voice_mode=False):
                     et = ev.get("type")
                     if et == "thinking":
                         think_acc.append(str(ev.get("delta") or ""))
@@ -217,7 +245,15 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
                 )
 
         background_tasks.add_task(_persist)
-        return StreamingResponse(_sse(), media_type="text/event-stream")
+        return StreamingResponse(
+            _sse(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
 
     @app.post("/transcribe")
     async def transcribe(request: Request) -> JSONResponse:
@@ -330,6 +366,15 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
                 "image_b64": image_b64,
                 "system_prompt": custom_system_prompt,
             }
+            if should_trigger_web_search("auto", user_text):
+                await _send({"type": "status", "text": "Pesquisando na web..."})
+                live_research = await run_web_research(user_text, max_results=4, read_pages=2)
+                live_ctx = live_research.format_context_block(max_chars=3200)
+                if live_ctx:
+                    req_body["web_context"] = live_ctx
+                pub_live = live_research.public_sources()
+                if pub_live:
+                    await _send({"type": "sources", "turn_id": tid, "sources": pub_live})
             think_acc = ""
             reply_acc = ""
             tts_buf = ""

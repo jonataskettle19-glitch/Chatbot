@@ -1,8 +1,12 @@
-// Chatbot PWA v5.3.0 — 100% Nuvem (Gemma 4 Heretic + gpt-4o-mini-tts + Whisper-Large-V3)
+// Chatbot PWA v5.4.0 — 100% Nuvem (Gemma 4 Turbo Sem Censura + Pesquisa Web $0 + gpt-4o-mini-tts + Whisper-Large-V3)
 const SVG_BOLT =
   '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6.5L9.5 22 20 10h-6.5L13 2z"/></svg>';
 const SVG_BRAIN =
   '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg>';
+const SVG_GLOBE =
+  '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>';
+const SVG_ARROW_NE =
+  '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"/><path d="M7 7h10v10"/></svg>';
 const SVG_COPY =
   '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 const SVG_CHECK =
@@ -15,6 +19,7 @@ const SVG_STOP_SM =
 const state = {
   conversationId: `conv-${Date.now()}`,
   mode: localStorage.getItem('chatbot_mode') || 'fast',
+  webSearch: localStorage.getItem('chatbot_web_search') === '1',
   voice: localStorage.getItem('chatbot_voice') || 'fem',
   systemPrompt: localStorage.getItem('chatbot_system_prompt') || '',
   messages: [],
@@ -66,6 +71,8 @@ const els = {
   modeBtn: document.getElementById('mode-btn'),
   modeIcon: document.getElementById('mode-icon'),
   modeLabel: document.getElementById('mode-label'),
+  webBtn: document.getElementById('web-btn'),
+  webCloseX: document.getElementById('web-close-x'),
   micBtn: document.getElementById('mic-btn'),
   stopLoopBtn: document.getElementById('stop-loop-btn'),
   sendBtn: document.getElementById('send-btn'),
@@ -76,6 +83,7 @@ const els = {
   syspromptInput: document.getElementById('sysprompt-input'),
   syspromptClear: document.getElementById('sysprompt-clear'),
   syspromptSave: document.getElementById('sysprompt-save'),
+  chipWeb: document.getElementById('chip-web'),
   chipPhoto: document.getElementById('chip-photo'),
   chipLive: document.getElementById('chip-live'),
 };
@@ -398,23 +406,56 @@ async function speakTextViaCloud(text, btn) {
   }
 }
 
+function isNearBottom() {
+  if (!els.chatStream) return true;
+  return els.chatStream.scrollHeight - els.chatStream.scrollTop - els.chatStream.clientHeight <= 96;
+}
+
+function scrollToBottomIfPinned(force = false) {
+  if (!els.chatStream) return;
+  if (force || isNearBottom()) {
+    els.chatStream.scrollTop = els.chatStream.scrollHeight;
+  }
+}
+
 function appendBubble(role, text = '', imageDataUrl = '') {
   els.emptyState?.classList.add('hidden');
   const wrap = document.createElement('div');
   wrap.className = `msg ${role}`;
   if (role === 'user') {
+    const card = document.createElement('div');
+    card.className = 'msg-user-card';
     if (imageDataUrl) {
       const img = document.createElement('img');
       img.className = 'msg-photo';
       img.src = imageDataUrl;
       img.alt = 'Foto enviada';
-      wrap.appendChild(img);
+      card.appendChild(img);
     }
     const txtSpan = document.createElement('span');
     txtSpan.textContent = text;
-    wrap.appendChild(txtSpan);
+    card.appendChild(txtSpan);
+    wrap.appendChild(card);
+
+    if (text.trim()) {
+      const copyUserBtn = document.createElement('button');
+      copyUserBtn.type = 'button';
+      copyUserBtn.className = 'quiet-pill compact user-copy-btn';
+      copyUserBtn.innerHTML = `${SVG_COPY}<span>Copiar</span>`;
+      copyUserBtn.onclick = () => {
+        navigator.clipboard?.writeText(text).catch(() => {});
+        copyUserBtn.classList.add('active');
+        copyUserBtn.innerHTML = `${SVG_CHECK}<span>Copiado</span>`;
+        setTimeout(() => {
+          copyUserBtn.classList.remove('active');
+          copyUserBtn.innerHTML = `${SVG_COPY}<span>Copiar</span>`;
+        }, 1800);
+      };
+      wrap.appendChild(copyUserBtn);
+    }
+
     els.chatStream.appendChild(wrap);
-    els.chatStream.scrollTop = els.chatStream.scrollHeight;
+    scrollToBottomIfPinned(true);
     return { wrap };
   }
 
@@ -426,9 +467,15 @@ function appendBubble(role, text = '', imageDataUrl = '') {
   details.appendChild(summary);
   details.appendChild(thinkPre);
 
+  const statusDiv = document.createElement('div');
+  statusDiv.className = 'stream-status hidden';
+
   const replyDiv = document.createElement('div');
   replyDiv.className = 'md-body';
   if (text) renderMarkdownInto(replyDiv, text);
+
+  const sourcesWrap = document.createElement('div');
+  sourcesWrap.className = 'sources-wrap hidden';
 
   const actions = document.createElement('div');
   actions.className = 'msg-actions hidden';
@@ -450,10 +497,53 @@ function appendBubble(role, text = '', imageDataUrl = '') {
     wrap,
     details,
     thinkPre,
+    statusDiv,
     replyDiv,
+    sourcesWrap,
     actions,
     rawText: text,
+    rafPending: false,
+    setStatus(msg) {
+      if (!msg) {
+        statusDiv.classList.add('hidden');
+        statusDiv.innerHTML = '';
+        return;
+      }
+      const isWeb = msg.toLowerCase().includes('web') || msg.toLowerCase().includes('fonte');
+      statusDiv.className = `stream-status${isWeb ? ' web' : ''}`;
+      statusDiv.innerHTML = `<span class="stream-spinner" aria-hidden="true"></span><span>${escapeHtml(msg)}</span>`;
+    },
+    setSources(list) {
+      const valid = (Array.isArray(list) ? list : []).filter((s) => s && s.url);
+      if (!valid.length) return;
+      sourcesWrap.innerHTML =
+        `<div class="sources-label">${SVG_GLOBE}<span>Fontes na web (${valid.length})</span></div>` +
+        `<div class="sources-row">${valid
+          .map(
+            (s, i) =>
+              `<a class="source-chip" href="${escapeHtml(s.url)}" target="_blank" rel="noopener noreferrer">` +
+              `<span class="source-chip-head"><span class="source-badge">${i + 1}</span>` +
+              `<span class="source-domain">${escapeHtml(s.domain || 'web')}</span>${SVG_ARROW_NE}</span>` +
+              `<span class="source-title">${escapeHtml(s.title || s.url)}</span></a>`
+          )
+          .join('')}</div>`;
+      sourcesWrap.classList.remove('hidden');
+    },
+    scheduleRender() {
+      if (bubble.rafPending) return;
+      bubble.rafPending = true;
+      requestAnimationFrame(() => {
+        bubble.rafPending = false;
+        const pinned = isNearBottom();
+        replyDiv.classList.toggle('streaming-fade', bubble.rawText.length > 48);
+        renderMarkdownInto(replyDiv, bubble.rawText);
+        if (pinned) els.chatStream.scrollTop = els.chatStream.scrollHeight;
+      });
+    },
     finalize() {
+      bubble.rafPending = false;
+      bubble.setStatus('');
+      replyDiv.classList.remove('streaming-fade');
       renderMarkdownInto(replyDiv, bubble.rawText);
       if (bubble.rawText.trim()) actions.classList.remove('hidden');
       copyBtn.onclick = () => {
@@ -472,10 +562,12 @@ function appendBubble(role, text = '', imageDataUrl = '') {
   if (text) bubble.finalize();
 
   wrap.appendChild(details);
+  wrap.appendChild(statusDiv);
   wrap.appendChild(replyDiv);
+  wrap.appendChild(sourcesWrap);
   wrap.appendChild(actions);
   els.chatStream.appendChild(wrap);
-  els.chatStream.scrollTop = els.chatStream.scrollHeight;
+  scrollToBottomIfPinned(true);
   return bubble;
 }
 
@@ -675,15 +767,17 @@ async function sendTextMessage(overrideText = null) {
   }
   appendBubble('user', text, imgPreviewUrl);
   const assistant = appendBubble('assistant', '');
+  assistant.setStatus(state.webSearch ? 'Pesquisando na web...' : 'Respondendo...');
 
   const payload = {
     conversation_id: state.conversationId,
     messages: state.messages.slice(-24),
     thinking: state.mode === 'thinking',
+    web_search: state.webSearch ? true : 'auto',
   };
   if (state.systemPrompt.trim()) payload.system_prompt = state.systemPrompt.trim();
   if (imgB64) {
-    payload.image_base64 = imgB64;
+    payload.image_b64 = imgB64;
     payload.image_mime = imgMime;
   }
 
@@ -707,19 +801,29 @@ async function sendTextMessage(overrideText = null) {
       for (const line of lines) {
         if (!line.startsWith('data: ')) continue;
         const ev = JSON.parse(line.slice(6));
-        if (ev.type === 'thinking') {
+        if (ev.type === 'status') {
+          assistant.setStatus(ev.delta || 'Pesquisando na web...');
+        } else if (ev.type === 'sources') {
+          assistant.setSources(ev.sources || []);
+          if (!assistant.rawText) {
+            assistant.setStatus(`Sintetizando ${(ev.sources || []).length} fontes...`);
+          }
+          scrollToBottomIfPinned(false);
+        } else if (ev.type === 'thinking') {
+          assistant.setStatus('');
           assistant.details.classList.remove('hidden');
           assistant.thinkPre.textContent += ev.delta || '';
         } else if (ev.type === 'content') {
+          assistant.setStatus('');
           assistant.rawText += ev.delta || '';
-          renderMarkdownInto(assistant.replyDiv, assistant.rawText);
-          els.chatStream.scrollTop = els.chatStream.scrollHeight;
+          assistant.scheduleRender();
         } else if (ev.type === 'error') {
           throw new Error(ev.delta || 'Erro na resposta.');
         }
       }
     }
     assistant.finalize();
+    scrollToBottomIfPinned(false);
     if (assistant.rawText.trim()) {
       state.messages.push({ role: 'assistant', content: assistant.rawText });
     }
@@ -804,6 +908,13 @@ function syncModeUi() {
   els.modeLabel.textContent = th ? 'Pensar' : 'Rápido';
 }
 
+function syncWebUi() {
+  if (!els.webBtn) return;
+  els.webBtn.classList.toggle('active', state.webSearch);
+  els.webBtn.setAttribute('aria-pressed', state.webSearch ? 'true' : 'false');
+  els.webCloseX?.classList.toggle('hidden', !state.webSearch);
+}
+
 function syncVoiceUi() {
   els.voiceFem.classList.toggle('active', state.voice === 'fem');
   els.voiceMale.classList.toggle('active', state.voice === 'male');
@@ -844,8 +955,19 @@ els.modeBtn.onclick = () => {
   localStorage.setItem('chatbot_mode', state.mode);
   syncModeUi();
 };
+els.webBtn?.addEventListener('click', () => {
+  state.webSearch = !state.webSearch;
+  localStorage.setItem('chatbot_web_search', state.webSearch ? '1' : '0');
+  syncWebUi();
+});
 
 els.attachBtn?.addEventListener('click', () => els.imageFileInput?.click());
+els.chipWeb?.addEventListener('click', () => {
+  state.webSearch = true;
+  localStorage.setItem('chatbot_web_search', '1');
+  syncWebUi();
+  els.promptInput?.focus();
+});
 els.chipPhoto?.addEventListener('click', () => els.imageFileInput?.click());
 els.chipLive?.addEventListener('click', () => startHandsFreeLoop());
 els.attachClear?.addEventListener('click', clearPendingImage);
@@ -880,6 +1002,7 @@ document.querySelectorAll('.chip-btn[data-prompt]').forEach((btn) => {
 });
 
 syncModeUi();
+syncWebUi();
 syncVoiceUi();
 syncSysPromptSub();
 refreshHealth();

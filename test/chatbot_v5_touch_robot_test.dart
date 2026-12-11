@@ -54,6 +54,10 @@ void _mockNativeChannels() {
     const MethodChannel('com.chatbot/hifi_audio'),
     (MethodCall call) async => null,
   );
+  messenger.setMockMethodCallHandler(
+    const MethodChannel('com.chatbot/browser'),
+    (MethodCall call) async => true,
+  );
 }
 
 void main() {
@@ -378,6 +382,162 @@ void main() {
       expect(find.textContaining('Citação Apple'), findsOneWidget);
       expect(find.text('dart'), findsOneWidget);
       expect(find.textContaining('final x = 42;'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Botão Web (estilo Claude) + fontes clicáveis + Copiar input do usuário + zero overflow em 320@2.0x',
+        (WidgetTester tester) async {
+      final HttpOverrides? prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+
+      Object? receivedWebSearch;
+      String openedUrl = '';
+      String copiedClipboard = '';
+
+      final TestDefaultBinaryMessenger messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('com.chatbot/browser'),
+        (MethodCall call) async {
+          if (call.method == 'openUrl') {
+            openedUrl = '${(call.arguments as Map)['url'] ?? ''}';
+            return true;
+          }
+          return false;
+        },
+      );
+      messenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (MethodCall call) async {
+          if (call.method == 'Clipboard.setData') {
+            copiedClipboard = '${(call.arguments as Map)['text'] ?? ''}';
+          }
+          return null;
+        },
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+      final HttpServer srv = await tester.runAsync<HttpServer>(
+        () => HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+      ) as HttpServer;
+      addTearDown(() => srv.close(force: true));
+
+      srv.listen((HttpRequest req) async {
+        if (req.uri.path == '/chat/stream') {
+          final String body = await utf8.decoder.bind(req).join();
+          final Map<String, dynamic> decoded = (jsonDecode(body) as Map).cast<String, dynamic>();
+          receivedWebSearch = decoded['web_search'];
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.set('content-type', 'text/event-stream; charset=utf-8');
+          req.response.write('data: ${jsonEncode(<String, Object?>{'type': 'status', 'delta': 'Pesquisando na web...'})}\n\n');
+          req.response.write('data: ${jsonEncode(<String, Object?>{
+            'type': 'sources',
+            'sources': <Map<String, String>>[
+              <String, String>{
+                'title': 'Matter of Dhanasar — USCIS Policy Manual',
+                'url': 'https://www.uscis.gov/policy-manual',
+                'domain': 'uscis.gov',
+                'snippet': 'Three prongs criteria.',
+              },
+            ],
+          })}\n\n');
+          req.response.write('data: ${jsonEncode(<String, Object?>{'type': 'content', 'delta': 'Os 3 prongs oficiais segundo [1].'})}\n\n');
+          req.response.write('data: ${jsonEncode(<String, Object?>{'type': 'done'})}\n\n');
+        } else {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.write('{"status":"ok","active":true}');
+        }
+        await req.response.close();
+      });
+
+      // 1. Verifica zero overflow com Web pill ATIVO na menor tela (320x640 @ 2.0x)
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: MediaQuery(
+            data: const MediaQueryData(size: Size(320, 640), textScaler: TextScaler.linear(2.0)),
+            child: ChatbotHomeScreen(
+              initialSettings: ChatbotSettings(
+                serverUrl: 'http://127.0.0.1:${srv.port}',
+                voice: 'fem',
+                mode: ChatMode.fast,
+                webSearchEnabled: true,
+              ),
+              initialHistory: const <ChatConversation>[],
+              autoCheckCloud: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byKey(const ValueKey<String>('web-search-pill')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // 2. Testa fluxo completo em 412x915 (Galaxy A36): liga Web -> envia -> abre fonte -> copia input do usuário!
+      tester.view.physicalSize = const Size(412, 915);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: ChatbotHomeScreen(
+            initialSettings: ChatbotSettings(
+              serverUrl: 'http://127.0.0.1:${srv.port}',
+              voice: 'fem',
+              mode: ChatMode.fast,
+              webSearchEnabled: false,
+            ),
+            initialHistory: const <ChatConversation>[],
+            autoCheckCloud: false,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.byKey(const ValueKey<String>('web-search-pill')));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const ValueKey<String>('composer-text-field')),
+        'Meu prompt exato sobre Matter of Dhanasar',
+      );
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+      await tester.pump();
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 40));
+          await tester.pump();
+          if (find.textContaining('Os 3 prongs oficiais').evaluate().isNotEmpty &&
+              find.byKey(const ValueKey<String>('web-source-chip-0')).evaluate().isNotEmpty) {
+            break;
+          }
+        }
+      });
+      await tester.pumpAndSettle();
+
+      expect(receivedWebSearch, isTrue);
+      expect(find.text('Fontes na web (1)'), findsOneWidget);
+      expect(find.text('uscis.gov'), findsOneWidget);
+
+      // Toca na fonte -> chama browser nativo com URL exata
+      await tester.tap(find.byKey(const ValueKey<String>('web-source-chip-0')));
+      await tester.pump();
+      expect(openedUrl, 'https://www.uscis.gov/policy-manual');
+
+      // Copia o INPUT do próprio usuário (1º botão Copiar = bolha do usuário!)
+      final Finder userCopyFinder = find.byWidgetPredicate(
+        (Widget w) => w.key is ValueKey<String> && (w.key! as ValueKey<String>).value.startsWith('copy-user-'),
+      );
+      expect(userCopyFinder, findsOneWidget);
+      await tester.tap(userCopyFinder);
+      await tester.pump();
+      expect(copiedClipboard, 'Meu prompt exato sobre Matter of Dhanasar');
       expect(tester.takeException(), isNull);
     });
   });

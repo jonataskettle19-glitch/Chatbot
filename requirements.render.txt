@@ -5,3 +5,4 @@ websockets>=13.0
 pydantic>=2.9.0
 edge-tts>=7.0.0
 miniaudio>=1.61
+ddgs>=9.0.0

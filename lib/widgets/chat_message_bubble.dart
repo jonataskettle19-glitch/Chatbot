@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/cupertino.dart' show CupertinoActivityIndicator;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -19,12 +21,14 @@ class ChatMessageBubble extends StatefulWidget {
     this.isSpeakingThis = false,
     this.onSpeakTap,
     this.onRegenerateTap,
+    this.onOpenSourceUrl,
   });
 
   final ChatMessage message;
   final bool isSpeakingThis;
   final VoidCallback? onSpeakTap;
   final VoidCallback? onRegenerateTap;
+  final ValueChanged<String>? onOpenSourceUrl;
 
   @override
   State<ChatMessageBubble> createState() => _ChatMessageBubbleState();
@@ -33,6 +37,24 @@ class ChatMessageBubble extends StatefulWidget {
 class _ChatMessageBubbleState extends State<ChatMessageBubble> {
   bool _thoughtExpanded = false;
   bool _copied = false;
+  Timer? _copiedResetTimer;
+
+  @override
+  void dispose() {
+    _copiedResetTimer?.cancel();
+    super.dispose();
+  }
+
+  void _copyText(String text) {
+    if (text.trim().isEmpty) return;
+    HapticFeedback.selectionClick();
+    Clipboard.setData(ClipboardData(text: text));
+    setState(() => _copied = true);
+    _copiedResetTimer?.cancel();
+    _copiedResetTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -48,61 +70,80 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
 
   Widget _buildUserBubble() {
     final ChatMessage m = widget.message;
-    return Align(
-      alignment: Alignment.centerRight,
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.80),
-        child: Container(
-          margin: const EdgeInsets.only(bottom: 18),
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-          decoration: BoxDecoration(
-            color: ChatbotColors.userBubble,
-            borderRadius: BorderRadius.circular(22),
-            border: Border.all(color: ChatbotColors.hairline, width: 0.5),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              if (m.imageBytes != null) ...<Widget>[
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(14),
-                  child: Image.memory(m.imageBytes!, height: 180, fit: BoxFit.cover),
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.80),
+            child: GestureDetector(
+              onLongPress: m.text.trim().isNotEmpty ? () => _copyText(m.text) : null,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+                decoration: BoxDecoration(
+                  color: ChatbotColors.userBubble,
+                  borderRadius: BorderRadius.circular(22),
+                  border: Border.all(color: ChatbotColors.hairline, width: 0.5),
                 ),
-                const SizedBox(height: 8),
-              ],
-              if (m.fileName != null && m.fileName!.isNotEmpty) ...<Widget>[
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: ChatbotColors.surfaceElevated,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      const Icon(Icons.description_outlined, size: 15, color: ChatbotColors.secondary),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: Text(
-                          m.fileName!,
-                          overflow: TextOverflow.ellipsis,
-                          style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (m.imageBytes != null) ...<Widget>[
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(14),
+                        child: Image.memory(m.imageBytes!, height: 180, fit: BoxFit.cover),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    if (m.fileName != null && m.fileName!.isNotEmpty) ...<Widget>[
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: ChatbotColors.surfaceElevated,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            const Icon(Icons.description_outlined, size: 15, color: ChatbotColors.secondary),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                m.fileName!,
+                                overflow: TextOverflow.ellipsis,
+                                style: ChatbotType.caption.copyWith(color: ChatbotColors.label),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
+                      const SizedBox(height: 8),
                     ],
-                  ),
+                    if (m.text.isNotEmpty)
+                      SelectableText(
+                        m.text,
+                        style: ChatbotType.body.copyWith(color: ChatbotColors.label),
+                      ),
+                  ],
                 ),
-                const SizedBox(height: 8),
-              ],
-              if (m.text.isNotEmpty)
-                Text(
-                  m.text,
-                  style: ChatbotType.body.copyWith(color: ChatbotColors.label),
-                ),
-            ],
+              ),
+            ),
           ),
-        ),
+          if (m.text.trim().isNotEmpty) ...<Widget>[
+            const SizedBox(height: 5),
+            _QuietActionPill(
+              key: ValueKey<String>('copy-user-${m.id}'),
+              icon: _copied ? Icons.check_rounded : Icons.copy_rounded,
+              label: _copied ? 'Copiado' : 'Copiar',
+              active: _copied,
+              compact: true,
+              onTap: () => _copyText(m.text),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -204,27 +245,68 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
             ),
             const SizedBox(height: 10),
           ],
+          if (m.sources.isNotEmpty && m.isStreaming && m.text.isEmpty) ...<Widget>[
+            _WebSourcesStrip(
+              sources: m.sources,
+              onOpenUrl: widget.onOpenSourceUrl,
+            ),
+            const SizedBox(height: 10),
+          ],
           if (m.text.isNotEmpty)
-            _FormattedAssistantText(text: m.text)
+            (m.isStreaming && m.text.length > 48 && !reduceMotion)
+                ? ShaderMask(
+                    blendMode: BlendMode.dstIn,
+                    shaderCallback: (Rect bounds) => const LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      stops: <double>[0.0, 0.84, 1.0],
+                      colors: <Color>[
+                        Colors.white,
+                        Colors.white,
+                        Color(0x70FFFFFF),
+                      ],
+                    ).createShader(bounds),
+                    child: _FormattedAssistantText(text: m.text),
+                  )
+                : _FormattedAssistantText(text: m.text)
           else if (m.isStreaming && !stillThinking)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 4),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  const CupertinoActivityIndicator(radius: 7, color: ChatbotColors.secondary),
+                  CupertinoActivityIndicator(
+                    radius: 7,
+                    color: m.statusText.toLowerCase().contains('web')
+                        ? ChatbotColors.systemBlue
+                        : ChatbotColors.secondary,
+                  ),
                   const SizedBox(width: 9),
                   Flexible(
                     child: Text(
                       m.statusText.isNotEmpty ? m.statusText : 'Respondendo...',
-                      style: ChatbotType.footnote,
+                      style: ChatbotType.footnote.copyWith(
+                        color: m.statusText.toLowerCase().contains('web')
+                            ? ChatbotColors.systemBlue
+                            : ChatbotColors.secondary,
+                        fontWeight: m.statusText.toLowerCase().contains('web')
+                            ? FontWeight.w500
+                            : FontWeight.w400,
+                      ),
                     ),
                   ),
                 ],
               ),
             ),
+          if (m.sources.isNotEmpty && (!m.isStreaming || m.text.isNotEmpty)) ...<Widget>[
+            const SizedBox(height: 12),
+            _WebSourcesStrip(
+              sources: m.sources,
+              onOpenUrl: widget.onOpenSourceUrl,
+            ),
+          ],
           if (!m.isStreaming && m.text.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 6),
+            const SizedBox(height: 8),
             Wrap(
               spacing: 6,
               runSpacing: 4,
@@ -233,13 +315,7 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
                   icon: _copied ? Icons.check_rounded : Icons.copy_rounded,
                   label: _copied ? 'Copiado' : 'Copiar',
                   active: _copied,
-                  onTap: () {
-                    Clipboard.setData(ClipboardData(text: m.text));
-                    setState(() => _copied = true);
-                    Future<void>.delayed(const Duration(seconds: 2), () {
-                      if (mounted) setState(() => _copied = false);
-                    });
-                  },
+                  onTap: () => _copyText(m.text),
                 ),
                 if (widget.onSpeakTap != null)
                   _QuietActionPill(
@@ -265,18 +341,138 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
   }
 }
 
+class _WebSourcesStrip extends StatelessWidget {
+  const _WebSourcesStrip({
+    required this.sources,
+    this.onOpenUrl,
+  });
+
+  final List<WebSource> sources;
+  final ValueChanged<String>? onOpenUrl;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            const Icon(Icons.public_rounded, size: 13, color: ChatbotColors.systemBlue),
+            const SizedBox(width: 5),
+            Text(
+              'Fontes na web (${sources.length})',
+              style: ChatbotType.caption.copyWith(
+                color: ChatbotColors.secondary,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 7),
+        SizedBox(
+          height: 58,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            physics: ChatbotMotion.scrollPhysics,
+            itemCount: sources.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
+            itemBuilder: (BuildContext ctx, int idx) {
+              final WebSource src = sources[idx];
+              return SpringPressable(
+                key: ValueKey<String>('web-source-chip-$idx'),
+                onTap: () => onOpenUrl?.call(src.url),
+                pressedScale: 0.97,
+                hapticStyle: HigHaptic.selection,
+                semanticLabel: 'Abrir fonte ${src.domain}',
+                child: Container(
+                  width: 204,
+                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: ChatbotColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: ChatbotColors.hairline, width: 0.5),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          Container(
+                            width: 17,
+                            height: 17,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: ChatbotColors.systemBlue.withAlpha(32),
+                              shape: BoxShape.circle,
+                            ),
+                            child: Text(
+                              '${idx + 1}',
+                              style: const TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                color: ChatbotColors.systemBlue,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              src.domain,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ChatbotType.caption.copyWith(
+                                color: ChatbotColors.secondary,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          const Icon(
+                            Icons.north_east_rounded,
+                            size: 12,
+                            color: ChatbotColors.tertiary,
+                          ),
+                        ],
+                      ),
+                      Text(
+                        src.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ChatbotType.footnote.copyWith(
+                          color: ChatbotColors.label,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _QuietActionPill extends StatelessWidget {
   const _QuietActionPill({
+    super.key,
     required this.icon,
     required this.label,
     required this.onTap,
     this.active = false,
+    this.compact = false,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
   final bool active;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -285,8 +481,8 @@ class _QuietActionPill extends StatelessWidget {
       onTap: onTap,
       hapticStyle: HigHaptic.selection,
       child: Container(
-        height: 32,
-        padding: const EdgeInsets.symmetric(horizontal: 11),
+        height: compact ? 28 : 32,
+        padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 11),
         decoration: BoxDecoration(
           color: active ? ChatbotColors.systemBlue.withAlpha(24) : ChatbotColors.surfaceElevated,
           borderRadius: BorderRadius.circular(16),
@@ -298,7 +494,7 @@ class _QuietActionPill extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Icon(icon, size: 14, color: tint),
+            Icon(icon, size: compact ? 13 : 14, color: tint),
             const SizedBox(width: 5),
             Text(
               label,

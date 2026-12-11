@@ -37,6 +37,8 @@ class GrokComposer extends StatefulWidget {
     this.dictationSeconds = 0,
     this.voiceReplyArmed = false,
     this.onToggleVoiceReplyArmed,
+    this.webSearchEnabled = false,
+    this.onToggleWebSearch,
   });
 
   final TextEditingController controller;
@@ -48,6 +50,8 @@ class GrokComposer extends StatefulWidget {
   final int dictationSeconds;
   final bool voiceReplyArmed;
   final VoidCallback? onToggleVoiceReplyArmed;
+  final bool webSearchEnabled;
+  final VoidCallback? onToggleWebSearch;
   final String dictationPreview;
   final double dictationLevel;
   final ValueChanged<ChatMode> onModeChanged;
@@ -312,6 +316,13 @@ class _GrokComposerState extends State<GrokComposer> {
                               widget.mode == ChatMode.fast ? ChatMode.thinking : ChatMode.fast,
                             ),
                           ),
+                          if (widget.onToggleWebSearch != null) ...<Widget>[
+                            const SizedBox(width: 6),
+                            _WebSearchPill(
+                              active: widget.webSearchEnabled,
+                              onTap: widget.onToggleWebSearch!,
+                            ),
+                          ],
                           if (widget.voiceReplyArmed && _hasInput) ...<Widget>[
                             const SizedBox(width: 6),
                             Tooltip(
@@ -776,6 +787,71 @@ class _ModeSelectorPill extends StatelessWidget {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _WebSearchPill extends StatelessWidget {
+  const _WebSearchPill({required this.active, required this.onTap});
+
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    return Tooltip(
+      message: active ? 'Pesquisa na web ativa — toque para desativar' : 'Pesquisar na web em tempo real',
+      child: SpringPressable(
+        key: const ValueKey<String>('web-search-pill'),
+        onTap: onTap,
+        semanticLabel: active ? 'Desativar pesquisa na web' : 'Ativar pesquisa na web',
+        hapticStyle: HigHaptic.selection,
+        child: AnimatedContainer(
+          duration: reduceMotion ? Duration.zero : ChatbotMotion.layoutDuration,
+          curve: ChatbotMotion.smooth,
+          height: 40,
+          padding: EdgeInsets.symmetric(horizontal: active ? 11 : 12),
+          decoration: BoxDecoration(
+            color: active
+                ? ChatbotColors.systemBlue.withAlpha(38)
+                : ChatbotColors.surfaceTertiary,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+              color: active
+                  ? ChatbotColors.systemBlue.withAlpha(165)
+                  : ChatbotColors.hairline,
+              width: 0.6,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                Icons.public_rounded,
+                size: 16,
+                color: active ? ChatbotColors.systemBlue : ChatbotColors.secondary,
+              ),
+              const SizedBox(width: 5),
+              Text(
+                'Web',
+                style: ChatbotType.subhead.copyWith(
+                  color: active ? ChatbotColors.systemBlue : ChatbotColors.label,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                ),
+              ),
+              if (active) ...<Widget>[
+                const SizedBox(width: 4),
+                const Icon(
+                  Icons.close_rounded,
+                  size: 14,
+                  color: ChatbotColors.systemBlue,
+                ),
+              ],
+            ],
+          ),
         ),
       ),
     );

@@ -101,6 +101,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   StreamSubscription<Uint8List>? _dictationMicSub;
   Timer? _dictationClockTimer;
   Timer? _speakCompleteTimer;
+  Timer? _streamFlushTimer;
+  final StringBuffer _pendingThinkBuf = StringBuffer();
+  final StringBuffer _pendingTextBuf = StringBuffer();
   final BytesBuilder _dictationPcm = BytesBuilder(copy: false);
 
   @override
@@ -159,6 +162,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _dictationMicSub?.cancel();
     _dictationClockTimer?.cancel();
     _speakCompleteTimer?.cancel();
+    _streamFlushTimer?.cancel();
     unawaited(_dictationRecorder.dispose());
     unawaited(_ttsPlayer.dispose());
     _controller.dispose();
@@ -291,15 +295,36 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     unawaited(ChatbotSettings.saveHistory(_history));
   }
 
-  void _scrollToBottom() {
+  bool _isUserNearBottom() {
+    if (!_chatScroll.hasClients) return true;
+    final double dist = _chatScroll.position.maxScrollExtent - _chatScroll.position.pixels;
+    return dist <= 96.0;
+  }
+
+  void _scrollToBottom({bool force = false, bool animate = true}) {
+    if (!force && !_isUserNearBottom()) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_chatScroll.hasClients) return;
-      _chatScroll.animateTo(
-        _chatScroll.position.maxScrollExtent,
-        duration: ChatbotMotion.microDuration,
-        curve: ChatbotMotion.smooth,
-      );
+      if (!force && !_isUserNearBottom()) return;
+      final double maxExt = _chatScroll.position.maxScrollExtent;
+      if (animate) {
+        _chatScroll.animateTo(
+          maxExt,
+          duration: ChatbotMotion.microDuration,
+          curve: ChatbotMotion.smooth,
+        );
+      } else {
+        _chatScroll.jumpTo(maxExt);
+      }
     });
+  }
+
+  Future<void> _openSourceUrl(String url) async {
+    final bool opened = await ChatbotApiClient.openExternalUrl(url);
+    if (!opened && mounted) {
+      await Clipboard.setData(ClipboardData(text: url));
+      _showNotice('Link copiado para a área de transferência.');
+    }
   }
 
   void _showNotice(String text) {
@@ -525,6 +550,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   // ---------------- Chat Streaming + Voz Expressiva Adaptativa ----------------
 
   void _stopGeneration() {
+    _streamFlushTimer?.cancel();
+    _streamFlushTimer = null;
+    _pendingThinkBuf.clear();
+    _pendingTextBuf.clear();
     _chatSub?.cancel();
     _chatSub = null;
     if (!mounted) return;
@@ -587,7 +616,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       id: 'a-${DateTime.now().microsecondsSinceEpoch}',
       isUser: false,
       text: '',
-      statusText: 'Respondendo...',
+      statusText: _settings.webSearchEnabled ? 'Pesquisando na web...' : 'Respondendo...',
       isStreaming: true,
     );
 
@@ -598,19 +627,53 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       _activeChat.messages.add(userMsg);
       _activeChat.messages.add(assistantMsg);
     });
-    _scrollToBottom();
+    _scrollToBottom(force: true, animate: true);
 
     final bool thinkingEnabled = _settings.mode == ChatMode.thinking;
     final Stopwatch watch = Stopwatch()..start();
     bool lockedThinkingTime = false;
+    _streamFlushTimer?.cancel();
+    _streamFlushTimer = null;
+    _pendingThinkBuf.clear();
+    _pendingTextBuf.clear();
     if (autoSpeakTurn) {
       _startAutoSpeakFor(assistantMsg.id);
+    }
+
+    void flushPendingChunks() {
+      _streamFlushTimer?.cancel();
+      _streamFlushTimer = null;
+      if (!mounted) return;
+      final String thChunk = _pendingThinkBuf.toString();
+      final String txChunk = _pendingTextBuf.toString();
+      _pendingThinkBuf.clear();
+      _pendingTextBuf.clear();
+      if (thChunk.isEmpty && txChunk.isEmpty) return;
+      final bool pinBottom = _isUserNearBottom();
+      setState(() {
+        _cloudOnline = true;
+        if (thChunk.isNotEmpty) {
+          assistantMsg.statusText = '';
+          assistantMsg.thinking += thChunk;
+          assistantMsg.thinkingMs = watch.elapsedMilliseconds;
+        }
+        if (txChunk.isNotEmpty) {
+          assistantMsg.statusText = '';
+          if (!lockedThinkingTime && assistantMsg.thinking.isNotEmpty) {
+            assistantMsg.thinkingMs = watch.elapsedMilliseconds;
+            lockedThinkingTime = true;
+          }
+          assistantMsg.text += txChunk;
+        }
+      });
+      if (pinBottom) _scrollToBottom(force: false, animate: false);
     }
 
     final Stream<ChatStreamEvent> stream = ChatbotApiClient.streamChat(
       serverUrl: _settings.serverUrl,
       messages: historyPayload,
       thinking: thinkingEnabled,
+      webSearch: _settings.webSearchEnabled ? true : 'auto',
       imageBytes: currentAtt?.imageBytes,
       imageMime: currentAtt?.imageMime ?? 'image/jpeg',
       fileName: currentAtt?.fileName,
@@ -621,27 +684,39 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _chatSub = stream.listen(
       (ChatStreamEvent evt) {
         if (!mounted) return;
-        setState(() {
-          _cloudOnline = true;
-          if (evt.type == 'thinking') {
-            assistantMsg.statusText = '';
-            assistantMsg.thinking += evt.delta;
-            assistantMsg.thinkingMs = watch.elapsedMilliseconds;
-          } else if (evt.type == 'content') {
-            assistantMsg.statusText = '';
-            if (!lockedThinkingTime && assistantMsg.thinking.isNotEmpty) {
-              assistantMsg.thinkingMs = watch.elapsedMilliseconds;
-              lockedThinkingTime = true;
+        if (evt.type == 'status') {
+          setState(() {
+            _cloudOnline = true;
+            assistantMsg.statusText = evt.delta.isNotEmpty ? evt.delta : 'Pesquisando na web...';
+          });
+          return;
+        }
+        if (evt.type == 'sources') {
+          final bool pinBottom = _isUserNearBottom();
+          setState(() {
+            _cloudOnline = true;
+            assistantMsg.sources = evt.sources;
+            if (assistantMsg.text.isEmpty) {
+              assistantMsg.statusText = 'Sintetizando ${evt.sources.length} fontes...';
             }
-            assistantMsg.text += evt.delta;
-            if (autoSpeakTurn && _autoSpeakActive) {
-              _enqueueAutoSpeakDelta(evt.delta);
-            }
+          });
+          if (pinBottom) _scrollToBottom(force: false, animate: false);
+          return;
+        }
+        if (evt.type == 'thinking') {
+          _pendingThinkBuf.write(evt.delta);
+        } else if (evt.type == 'content') {
+          _pendingTextBuf.write(evt.delta);
+          if (autoSpeakTurn && _autoSpeakActive) {
+            _enqueueAutoSpeakDelta(evt.delta);
           }
-        });
-        _scrollToBottom();
+        }
+        if (_pendingThinkBuf.isNotEmpty || _pendingTextBuf.isNotEmpty) {
+          _streamFlushTimer ??= Timer(const Duration(milliseconds: 24), flushPendingChunks);
+        }
       },
       onError: (Object err) {
+        flushPendingChunks();
         if (!mounted) return;
         if (autoSpeakTurn) _stopSpeaking();
         setState(() {
@@ -655,8 +730,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
         _saveActiveChatToHistory();
       },
       onDone: () {
+        flushPendingChunks();
         if (!mounted) return;
         if (autoSpeakTurn && _autoSpeakActive) _finishAutoSpeakStream();
+        final bool pinBottom = _isUserNearBottom();
         setState(() {
           assistantMsg.isStreaming = false;
           assistantMsg.statusText = '';
@@ -665,6 +742,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
           }
           _isSending = false;
         });
+        if (pinBottom) _scrollToBottom(force: false, animate: false);
         _saveActiveChatToHistory();
       },
     );
@@ -1125,7 +1203,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
                         );
                       },
                       child: SpringPressable(
-                        onTap: _scrollToBottom,
+                        onTap: () => _scrollToBottom(force: true, animate: true),
                         semanticLabel: 'Ir para o final',
                         child: Container(
                           width: 38,
@@ -1159,6 +1237,10 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
             dictationSeconds: _dictationSeconds,
             voiceReplyArmed: _nextPromptFromVoice,
             onToggleVoiceReplyArmed: () => setState(() => _nextPromptFromVoice = false),
+            webSearchEnabled: _settings.webSearchEnabled,
+            onToggleWebSearch: () => _updateSettings(
+              _settings.copyWith(webSearchEnabled: !_settings.webSearchEnabled),
+            ),
             dictationPreview: '',
             dictationLevel: _dictationLevel,
             onModeChanged: (ChatMode mode) => _updateSettings(_settings.copyWith(mode: mode)),
@@ -1268,12 +1350,16 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
         final bool useGrid = constraints.maxWidth >= 340 && textScale <= 1.35;
         final List<Widget> starters = <Widget>[
           _StarterCard(
-            icon: Icons.auto_awesome_rounded,
-            label: 'Explorar uma ideia',
-            subtitle: 'Sem filtros ou sermões',
+            icon: Icons.public_rounded,
+            label: 'Pesquisar na web',
+            subtitle: 'Fontes ao vivo na internet',
             accent: ChatbotColors.systemBlue,
             stacked: useGrid,
-            onTap: () => unawaited(_sendMessage('Me ajude a explorar uma ideia profunda de forma direta.')),
+            onTap: () {
+              _updateSettings(_settings.copyWith(webSearchEnabled: true));
+              _controller.text = '';
+              _showNotice('Pesquisa na web ativada — digite sua pergunta.');
+            },
           ),
           _StarterCard(
             icon: Icons.psychology_outlined,
@@ -1385,6 +1471,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
           message: msg,
           isSpeakingThis: _speakingMessageId == msg.id,
           onSpeakTap: msg.isUser ? null : () => _toggleSpeakMessage(msg),
+          onOpenSourceUrl: msg.isUser ? null : (String url) => unawaited(_openSourceUrl(url)),
           onRegenerateTap:
               (isLastAssistant && !msg.isStreaming && !_isSending)
                   ? () => _regenerateAssistantAt(index)

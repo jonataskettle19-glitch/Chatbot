@@ -27,11 +27,12 @@ import httpx
 INSTANT_POOL_PRESETS: Dict[str, Dict[str, Any]] = {
     "nanogpt": {
         "id": "nanogpt",
-        "label": "NanoGPT · Gemma 4 Heretic",
-        "short_label": "Gemma 4 Heretic",
+        "label": "NanoGPT · Gemma 4 Turbo Sem Censura",
+        "short_label": "Gemma 4 Turbo",
         "api_base": "https://nano-gpt.com/api/v1",
-        "model": "Gemma-4-31B-Gembrain-uncensored-heretic",
+        "model": "TEE/gemma-4-26b-a4b-uncensored",
         "live_model": "gemma-4-26b-a4b-it-chimeraxheretic",
+        "vision_model": "gemma-4-26b-a4b-it-chimeraxheretic",
         "env_key": "NANOGPT_API_KEY",
         "uncensored": True,
         "signup_url": "https://nano-gpt.com",
@@ -64,6 +65,22 @@ _AUTO_DETECT_ORDER: Tuple[str, ...] = ("nanogpt", "chutes")
 _MARKDOWN_CLEAN_RE = re.compile(r"[*`#_~]+")
 _THOUGHT_TAG_OPEN = ("<|channel>thought", "<think>")
 _THOUGHT_TAG_CLOSE = ("<channel|>", "</think>")
+_NANOGPT_VISION_FALLBACK = "gemma-4-26b-a4b-it-chimeraxheretic"
+
+# Pool HTTP persistente (keep-alive) para eliminar 300-600 ms de handshake TLS a cada turno
+_SHARED_CLIENTS: Dict[int, httpx.AsyncClient] = {}
+
+
+def _get_shared_http_client() -> httpx.AsyncClient:
+    loop_id = id(asyncio.get_running_loop())
+    client = _SHARED_CLIENTS.get(loop_id)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(120.0, connect=15.0, read=120.0),
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=40, keepalive_expiry=90.0),
+        )
+        _SHARED_CLIENTS[loop_id] = client
+    return client
 
 
 @dataclass(frozen=True)
@@ -258,6 +275,7 @@ def build_openai_messages(body: Dict[str, Any], *, voice_mode: bool = False) -> 
     image_mime = str(body.get("image_mime") or "image/jpeg").strip() or "image/jpeg"
     file_text = str(body.get("file_text") or "").strip()
     file_name = str(body.get("file_name") or "documento").strip()
+    web_context = str(body.get("web_context") or "").strip()
 
     out: List[Dict[str, Any]] = []
     if sys_prompt:
@@ -276,6 +294,8 @@ def build_openai_messages(body: Dict[str, Any], *, voice_mode: bool = False) -> 
             txt = content if isinstance(content, str) else ""
             if file_text:
                 txt = f"[Arquivo anexado: {file_name}]\n{file_text[:120000]}\n\n{txt}".strip()
+            if web_context:
+                txt = f"{web_context}\n\n[Pergunta do usuário]\n{txt}".strip()
             if image_b64:
                 data_url = image_b64 if image_b64.startswith("data:") else f"data:{image_mime};base64,{image_b64}"
                 prompt_txt = txt or "Analise esta imagem com clareza e objetividade."
@@ -299,22 +319,32 @@ async def stream_instant_pool_chat(
     *,
     voice_mode: bool = False,
 ) -> AsyncIterator[Dict[str, Any]]:
-    """Streaming SSE do modelo na nuvem (NanoGPT / OpenAI-compatível)."""
+    """Streaming SSE ultra-rápido (105-175 tok/s em texto; Vision automático em Chimerax Heretic)."""
     thinking = bool(body.get("thinking", False))
+    has_image = bool(str(body.get("image_b64") or "").strip())
     max_tokens = body.get("max_tokens")
     if not isinstance(max_tokens, int) or max_tokens <= 0:
-        max_tokens = 2048 if thinking else (420 if voice_mode else 1536)
+        max_tokens = 2400 if thinking else (420 if voice_mode else 1536)
+
+    # Seleciona modelo ótimo: TEE Turbo (105-175 tok/s) em texto; ChimeraX Heretic em imagens (Vision)
+    chosen_model = cfg.model
+    fallback_model = ""
+    if cfg.provider == "nanogpt":
+        force_31b = os.environ.get("LLM_FORCE_SLOW_31B", "").strip().lower() == "true"
+        is_legacy_slow = (
+            chosen_model == "Gemma-4-31B-Gembrain-uncensored-heretic"
+            and not str(body.get("api_model") or "").strip()
+            and not force_31b
+        )
+        if has_image and (chosen_model.startswith("TEE/") or is_legacy_slow):
+            chosen_model = cfg.effective_live_model or _NANOGPT_VISION_FALLBACK
+        elif not has_image and (is_legacy_slow or (voice_mode and chosen_model == _NANOGPT_VISION_FALLBACK)):
+            chosen_model = "TEE/gemma-4-26b-a4b-uncensored"
+            fallback_model = _NANOGPT_VISION_FALLBACK
+        elif chosen_model.startswith("TEE/"):
+            fallback_model = cfg.effective_live_model or _NANOGPT_VISION_FALLBACK
 
     oai_messages = build_openai_messages(body, voice_mode=voice_mode)
-    payload: Dict[str, Any] = {
-        "model": cfg.model,
-        "messages": oai_messages,
-        "stream": True,
-        "max_tokens": max_tokens,
-        "temperature": 0.75 if not thinking else 0.85,
-    }
-    if cfg.provider in ("nanogpt", "chutes"):
-        payload["chat_template_kwargs"] = {"enable_thinking": thinking}
 
     headers: Dict[str, str] = {
         "Authorization": f"Bearer {cfg.api_key}",
@@ -323,9 +353,20 @@ async def stream_instant_pool_chat(
     }
 
     endpoint = f"{cfg.api_base}/chat/completions"
-    in_thought_tag = False
+    client = _get_shared_http_client()
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0)) as client:
+    async def _run_model(target_model: str) -> AsyncIterator[Dict[str, Any]]:
+        payload: Dict[str, Any] = {
+            "model": target_model,
+            "messages": oai_messages,
+            "stream": True,
+            "max_tokens": max_tokens,
+            "temperature": 0.72 if not thinking else 0.80,
+        }
+        if cfg.provider in ("nanogpt", "chutes"):
+            payload["chat_template_kwargs"] = {"enable_thinking": thinking}
+
+        in_thought_tag = False
         async with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
             if resp.status_code != 200:
                 err_txt = (await resp.aread()).decode("utf-8", errors="replace")[:320]
@@ -382,6 +423,18 @@ async def stream_instant_pool_chat(
                 else:
                     yield {"type": "content", "delta": piece}
 
+    emitted_any = False
+    try:
+        async for ev in _run_model(chosen_model):
+            emitted_any = True
+            yield ev
+    except Exception:
+        if not emitted_any and fallback_model and fallback_model != chosen_model:
+            async for ev in _run_model(fallback_model):
+                yield ev
+        else:
+            raise
+
     yield {"type": "done"}
 
 
@@ -432,17 +485,17 @@ async def transcribe_instant_pool_pcm16(
     headers = {"Authorization": f"Bearer {cfg.api_key}"}
     files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
     data = {"model": model_name, "language": language}
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        resp = await client.post(stt_url, headers=headers, files=files, data=data)
-        if resp.status_code != 200:
-            if raise_on_error:
-                raise RuntimeError(f"STT {cfg.short_label} HTTP {resp.status_code}: {resp.text[:200]}")
-            return ""
-        try:
-            payload = resp.json()
-            return str(payload.get("text") or "").strip()
-        except Exception:
-            return resp.text.strip()
+    client = _get_shared_http_client()
+    resp = await client.post(stt_url, headers=headers, files=files, data=data, timeout=45.0)
+    if resp.status_code != 200:
+        if raise_on_error:
+            raise RuntimeError(f"STT {cfg.short_label} HTTP {resp.status_code}: {resp.text[:200]}")
+        return ""
+    try:
+        payload = resp.json()
+        return str(payload.get("text") or "").strip()
+    except Exception:
+        return resp.text.strip()
 
 
 def build_adaptive_voice_instructions(text: str) -> str:
@@ -502,23 +555,23 @@ async def synthesize_nanogpt_expressive_pcm24k(
         "speed": 1.0,
         "response_format": "pcm",
     }
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        resp = await client.post(url, headers=headers, json=payload)
-        if resp.status_code != 200:
-            raise RuntimeError(f"NanoGPT TTS HTTP {resp.status_code}: {resp.text[:200]}")
-        raw = resp.content
-        ct = (resp.headers.get("content-type") or "").lower()
-        if not raw:
-            return b""
-        if "pcm" in ct or (
-            "mpeg" not in ct
-            and "mp3" not in ct
-            and "wav" not in ct
-            and "ogg" not in ct
-            and not raw.startswith((b"ID3", b"\xff\xf3", b"\xff\xfb", b"RIFF"))
-        ):
-            return raw[: len(raw) - (len(raw) % 2)]
-        return await asyncio.to_thread(_decode_audio_to_pcm24k, raw)
+    client = _get_shared_http_client()
+    resp = await client.post(url, headers=headers, json=payload, timeout=45.0)
+    if resp.status_code != 200:
+        raise RuntimeError(f"NanoGPT TTS HTTP {resp.status_code}: {resp.text[:200]}")
+    raw = resp.content
+    ct = (resp.headers.get("content-type") or "").lower()
+    if not raw:
+        return b""
+    if "pcm" in ct or (
+        "mpeg" not in ct
+        and "mp3" not in ct
+        and "wav" not in ct
+        and "ogg" not in ct
+        and not raw.startswith((b"ID3", b"\xff\xf3", b"\xff\xfb", b"RIFF"))
+    ):
+        return raw[: len(raw) - (len(raw) % 2)]
+    return await asyncio.to_thread(_decode_audio_to_pcm24k, raw)
 
 
 async def synthesize_edge_fallback_pcm24k(text: str, voice: str = "fem") -> bytes:

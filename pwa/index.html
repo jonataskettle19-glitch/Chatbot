@@ -136,13 +136,13 @@
         </div>
 
         <div class="quick-chips">
-          <button class="chip-btn" type="button" data-prompt="Me ajude a explorar uma ideia profunda de forma direta.">
+          <button id="chip-web" class="chip-btn" type="button">
             <span class="chip-icon blue" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z"/></svg>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
             </span>
             <span class="chip-copy">
-              <span class="chip-title">Explorar uma ideia</span>
-              <span class="chip-sub">Sem filtros ou sermões</span>
+              <span class="chip-title">Pesquisar na web</span>
+              <span class="chip-sub">Fontes ao vivo na internet</span>
             </span>
           </button>
           <button class="chip-btn" type="button" data-prompt="Pense passo a passo sobre um problema complexo comigo.">
@@ -207,6 +207,16 @@
           <button id="mode-btn" class="mode-pill" type="button" data-mode="fast">
             <span id="mode-icon" aria-hidden="true"></span>
             <span id="mode-label">Rápido</span>
+          </button>
+
+          <button id="web-btn" class="web-pill" type="button" aria-pressed="false" title="Pesquisar na web em tempo real">
+            <span class="web-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+            </span>
+            <span id="web-label">Web</span>
+            <span id="web-close-x" class="web-close-x hidden" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </span>
           </button>
 
           <div class="spacer"></div>

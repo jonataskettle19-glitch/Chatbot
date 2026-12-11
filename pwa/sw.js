@@ -1,4 +1,4 @@
-const CACHE = 'chatbot-pwa-v5-3-0';
+const CACHE = 'chatbot-pwa-v5-4-0';
 const SHELL = ['/', '/styles.css', '/app.js', '/manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {
@@ -20,6 +20,7 @@ self.addEventListener('fetch', (e) => {
     e.request.method !== 'GET' ||
     url.pathname.startsWith('/ws') ||
     url.pathname.startsWith('/chat') ||
+    url.pathname.startsWith('/search') ||
     url.pathname.startsWith('/history') ||
     url.pathname.startsWith('/synthesize') ||
     url.pathname.startsWith('/transcribe') ||

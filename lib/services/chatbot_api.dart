@@ -1,16 +1,21 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
+
+import 'package:flutter/services.dart';
+
+import '../models/chat_models.dart';
 
 class ChatStreamEvent {
   const ChatStreamEvent({
     required this.type,
     this.delta = '',
+    this.sources = const <WebSource>[],
   });
 
-  final String type; // 'thinking' | 'content' | 'done' | 'error'
+  final String type; // 'status' | 'sources' | 'thinking' | 'content' | 'done' | 'error'
   final String delta;
+  final List<WebSource> sources;
 }
 
 class ChatbotCloudStatus {
@@ -28,7 +33,25 @@ class ChatbotCloudStatus {
 }
 
 class ChatbotApiClient {
+  static const MethodChannel _browserChannel = MethodChannel('com.chatbot/browser');
+
   static bool isConfiguredUrl(String rawUrl) => rawUrl.trim().isNotEmpty;
+
+  static Future<bool> openExternalUrl(String rawUrl) async {
+    final String clean = rawUrl.trim();
+    if (!clean.startsWith('https://') && !clean.startsWith('http://')) {
+      return false;
+    }
+    try {
+      final bool? ok = await _browserChannel.invokeMethod<bool>(
+        'openUrl',
+        <String, Object?>{'url': clean},
+      );
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
 
   static Uri buildEndpointUri(
     String rawServerUrl, {
@@ -158,6 +181,7 @@ class ChatbotApiClient {
     required String serverUrl,
     required List<Map<String, String>> messages,
     required bool thinking,
+    Object webSearch = 'auto',
     Uint8List? imageBytes,
     String imageMime = 'image/jpeg',
     String? fileName,
@@ -178,6 +202,7 @@ class ChatbotApiClient {
       _writeJson(req, <String, Object?>{
         'messages': messages,
         'thinking': thinking,
+        'web_search': webSearch,
         if (systemPrompt.trim().isNotEmpty) 'system_prompt': systemPrompt.trim(),
         if (imageBytes != null && imageBytes.isNotEmpty) 'image_b64': base64Encode(imageBytes),
         if (imageBytes != null && imageBytes.isNotEmpty) 'image_mime': imageMime,
@@ -204,7 +229,17 @@ class ChatbotApiClient {
           if (type == 'error') {
             throw HttpException(delta.isNotEmpty ? delta : 'Erro retornado pelo servidor.');
           }
-          if (type == 'thinking' || type == 'content' || type == 'done') {
+          if (type == 'sources') {
+            final List<dynamic> rawSources = (parsed['sources'] as List<dynamic>?) ?? <dynamic>[];
+            final List<WebSource> sources = rawSources
+                .whereType<Map>()
+                .map((Map m) => WebSource.fromJson(m.cast<String, dynamic>()))
+                .where((WebSource s) => s.url.isNotEmpty)
+                .toList();
+            if (sources.isNotEmpty) {
+              yield ChatStreamEvent(type: 'sources', sources: sources);
+            }
+          } else if (type == 'status' || type == 'thinking' || type == 'content' || type == 'done') {
             yield ChatStreamEvent(type: type, delta: delta);
           }
         } catch (err) {

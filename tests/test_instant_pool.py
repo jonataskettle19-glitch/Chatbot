@@ -48,7 +48,7 @@ def test_chat_transcribe_synthesize_routes(monkeypatch: pytest.MonkeyPatch) -> N
         cfg: instant_pool.PoolConfig, body: Dict[str, Any], *, voice_mode: bool = False
     ) -> AsyncIterator[Dict[str, Any]]:
         captured_body.update(body)
-        assert cfg.model == "Gemma-4-31B-Gembrain-uncensored-heretic"
+        assert cfg.model == "TEE/gemma-4-26b-a4b-uncensored"
         yield {"type": "thinking", "delta": "Analisando..."}
         yield {"type": "content", "delta": "Resposta limpa e sem censura."}
         yield {"type": "done"}
@@ -74,7 +74,8 @@ def test_chat_transcribe_synthesize_routes(monkeypatch: pytest.MonkeyPatch) -> N
 
     h = client.get("/health")
     assert h.status_code == 200
-    assert h.json()["version"] == "5.0.0"
+    assert h.json()["version"] == "5.4.0"
+    assert h.json()["web_research"] is True
     assert h.json()["active"] is True
     assert "sk-nano-test" not in h.text
 
@@ -158,3 +159,85 @@ def test_ws_live_and_voice_loop_full_protocol(monkeypatch: pytest.MonkeyPatch) -
 
         ws.send_text(json.dumps({"type": "stop"}))
         assert json.loads(ws.receive_text())["type"] == "live_stopped"
+
+
+def test_web_research_distillation_and_sse_integration(monkeypatch: pytest.MonkeyPatch) -> None:
+    import web_research
+
+    # 1. Destilação remove muletas de voz e preserva termos-chave
+    q, lang = web_research.distill_search_query(
+        "Mano, pesquisa na internet pra mim quais são os critérios do Matter of Dhanasar EB-2 NIW 2026, entendeu?"
+    )
+    assert lang == "pt"
+    assert "Matter" in q and "Dhanasar" in q and "EB-2" in q and "NIW" in q
+    assert "mano" not in q.lower() and "entendeu" not in q.lower()
+
+    # 2. Gatilho auto só dispara quando pedido explicitamente
+    assert web_research.should_trigger_web_search(True, "oi") is True
+    assert web_research.should_trigger_web_search(False, "pesquisa na internet dolar") is False
+    assert web_research.should_trigger_web_search("auto", "oi tudo bem") is False
+    assert web_research.should_trigger_web_search("auto", "pesquisa na internet criterios EB-2 NIW") is True
+
+    # 3. Contexto web nunca altera ou polui o system_prompt customizado do usuário
+    msgs = instant_pool.build_openai_messages({
+        "system_prompt": "MEU PROMPT PURO 100%",
+        "web_context": "[PESQUISA WEB AO VIVO]\n[1] Guia EB-2 NIW",
+        "messages": [{"role": "user", "content": "Quais os 3 prongs?"}],
+    })
+    assert msgs[0] == {"role": "system", "content": "MEU PROMPT PURO 100%"}
+    assert "[PESQUISA WEB AO VIVO]" in msgs[-1]["content"]
+    assert "Quais os 3 prongs?" in msgs[-1]["content"]
+
+    # 4. SSE /chat/stream emite status + sources e injeta web_context mantendo system_prompt puro
+    monkeypatch.setenv("LLM_PROVIDER", "nanogpt")
+    monkeypatch.setenv("NANOGPT_API_KEY", "sk-nano-test")
+    captured: Dict[str, Any] = {}
+
+    async def _fake_research(raw_prompt: str, *, max_results: int = 6, read_pages: int = 3) -> web_research.WebResearchResult:
+        return web_research.WebResearchResult(
+            query="EB-2 NIW Matter Dhanasar",
+            lang="pt",
+            elapsed_ms=420,
+            sources=[
+                web_research.WebSource(
+                    title="Matter of Dhanasar — USCIS Policy Manual",
+                    url="https://www.uscis.gov/policy-manual",
+                    domain="uscis.gov",
+                    snippet="Three prongs: substantial merit, well positioned, balance of factors.",
+                    excerpt="Under Matter of Dhanasar, petitioners must satisfy three prongs.",
+                )
+            ],
+        )
+
+    async def _fake_stream(
+        cfg: instant_pool.PoolConfig, body: Dict[str, Any], *, voice_mode: bool = False
+    ) -> AsyncIterator[Dict[str, Any]]:
+        captured.update(body)
+        yield {"type": "content", "delta": "Os 3 prongs segundo [1] são mérito substancial, bem posicionado e interesse nacional."}
+        yield {"type": "done"}
+
+    monkeypatch.setattr(render_proxy, "run_web_research", _fake_research)
+    monkeypatch.setattr(render_proxy, "stream_instant_pool_chat", _fake_stream)
+
+    app = render_proxy.create_render_app(store=SupabaseStore(supabase_url="", supabase_key=""))
+    client = TestClient(app)
+
+    sres = client.get("/search", params={"q": "Matter of Dhanasar EB-2 NIW"})
+    assert sres.status_code == 200
+    assert len(sres.json()["sources"]) == 1
+    assert sres.json()["sources"][0]["domain"] == "uscis.gov"
+
+    resp = client.post(
+        "/chat/stream",
+        json={
+            "messages": [{"role": "user", "content": "Explique Matter of Dhanasar"}],
+            "web_search": True,
+            "system_prompt": "PROMPT PURO",
+        },
+    )
+    assert resp.status_code == 200
+    assert '"type": "status"' in resp.text
+    assert '"type": "sources"' in resp.text
+    assert "uscis.gov" in resp.text
+    assert captured.get("system_prompt") == "PROMPT PURO"
+    assert "Matter of Dhanasar" in str(captured.get("web_context") or "")

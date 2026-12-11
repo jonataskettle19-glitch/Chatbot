@@ -152,6 +152,24 @@ final class HiFiPcmPlayerIOS {
           result(FlutterMethodNotImplemented)
         }
       }
+
+      let browserChannel = FlutterMethodChannel(name: "com.chatbot/browser", binaryMessenger: messenger)
+      browserChannel.setMethodCallHandler { call, result in
+        if call.method == "openUrl",
+           let args = call.arguments as? [String: Any],
+           let rawUrl = args["url"] as? String,
+           let url = URL(string: rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+           let scheme = url.scheme?.lowercased(),
+           (scheme == "https" || scheme == "http") {
+          DispatchQueue.main.async {
+            UIApplication.shared.open(url, options: [:]) { ok in
+              result(ok)
+            }
+          }
+        } else {
+          result(false)
+        }
+      }
     }
   }
 

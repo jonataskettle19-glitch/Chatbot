@@ -11,6 +11,34 @@ const String kDefaultChatbotUrl = String.fromEnvironment(
 
 enum ChatMode { fast, thinking }
 
+class WebSource {
+  const WebSource({
+    required this.title,
+    required this.url,
+    required this.domain,
+    this.snippet = '',
+  });
+
+  final String title;
+  final String url;
+  final String domain;
+  final String snippet;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'title': title,
+        'url': url,
+        'domain': domain,
+        'snippet': snippet,
+      };
+
+  factory WebSource.fromJson(Map<String, dynamic> json) => WebSource(
+        title: '${json['title'] ?? ''}'.trim(),
+        url: '${json['url'] ?? ''}'.trim(),
+        domain: '${json['domain'] ?? 'web'}'.trim(),
+        snippet: '${json['snippet'] ?? ''}'.trim(),
+      );
+}
+
 class ChatAttachment {
   const ChatAttachment({
     this.imageBytes,
@@ -38,8 +66,10 @@ class ChatMessage {
     this.isStreaming = false,
     this.imageBytes,
     this.fileName,
+    List<WebSource>? sources,
     DateTime? createdAt,
-  }) : createdAt = createdAt ?? DateTime.now();
+  })  : sources = sources ?? <WebSource>[],
+        createdAt = createdAt ?? DateTime.now();
 
   final String id;
   final bool isUser;
@@ -50,6 +80,7 @@ class ChatMessage {
   bool isStreaming;
   final Uint8List? imageBytes;
   final String? fileName;
+  List<WebSource> sources;
   final DateTime createdAt;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -59,18 +90,28 @@ class ChatMessage {
         'thinking': thinking,
         'thinkingMs': thinkingMs,
         'fileName': fileName,
+        if (sources.isNotEmpty)
+          'sources': sources.map((WebSource s) => s.toJson()).toList(),
         'createdAt': createdAt.toIso8601String(),
       };
 
-  factory ChatMessage.fromJson(Map<String, dynamic> json) => ChatMessage(
-        id: '${json['id'] ?? ''}',
-        isUser: json['isUser'] == true,
-        text: '${json['text'] ?? ''}',
-        thinking: '${json['thinking'] ?? ''}',
-        thinkingMs: (json['thinkingMs'] as num?)?.toInt() ?? 0,
-        fileName: json['fileName'] as String?,
-        createdAt: DateTime.tryParse('${json['createdAt'] ?? ''}') ?? DateTime.now(),
-      );
+  factory ChatMessage.fromJson(Map<String, dynamic> json) {
+    final List<dynamic> rawSources = (json['sources'] as List<dynamic>?) ?? <dynamic>[];
+    return ChatMessage(
+      id: '${json['id'] ?? ''}',
+      isUser: json['isUser'] == true,
+      text: '${json['text'] ?? ''}',
+      thinking: '${json['thinking'] ?? ''}',
+      thinkingMs: (json['thinkingMs'] as num?)?.toInt() ?? 0,
+      fileName: json['fileName'] as String?,
+      sources: rawSources
+          .whereType<Map<String, dynamic>>()
+          .map(WebSource.fromJson)
+          .where((WebSource s) => s.url.isNotEmpty)
+          .toList(),
+      createdAt: DateTime.tryParse('${json['createdAt'] ?? ''}') ?? DateTime.now(),
+    );
+  }
 }
 
 class ChatConversation {
@@ -112,6 +153,7 @@ class ChatbotSettings {
     required this.serverUrl,
     required this.voice,
     required this.mode,
+    this.webSearchEnabled = false,
     this.autoSpeakVoiceReplies = true,
     this.customSystemPrompt = '',
   });
@@ -120,6 +162,7 @@ class ChatbotSettings {
     serverUrl: kDefaultChatbotUrl,
     voice: 'fem',
     mode: ChatMode.fast,
+    webSearchEnabled: false,
     autoSpeakVoiceReplies: true,
     customSystemPrompt: '',
   );
@@ -127,6 +170,7 @@ class ChatbotSettings {
   final String serverUrl;
   final String voice; // 'fem' (Clara) ou 'male' (Lucas)
   final ChatMode mode;
+  final bool webSearchEnabled;
   final bool autoSpeakVoiceReplies;
   final String customSystemPrompt;
 
@@ -134,6 +178,7 @@ class ChatbotSettings {
     String? serverUrl,
     String? voice,
     ChatMode? mode,
+    bool? webSearchEnabled,
     bool? autoSpeakVoiceReplies,
     String? customSystemPrompt,
   }) =>
@@ -141,6 +186,7 @@ class ChatbotSettings {
         serverUrl: serverUrl ?? this.serverUrl,
         voice: voice ?? this.voice,
         mode: mode ?? this.mode,
+        webSearchEnabled: webSearchEnabled ?? this.webSearchEnabled,
         autoSpeakVoiceReplies: autoSpeakVoiceReplies ?? this.autoSpeakVoiceReplies,
         customSystemPrompt: customSystemPrompt ?? this.customSystemPrompt,
       );
@@ -158,6 +204,7 @@ class ChatbotSettings {
       serverUrl: effectiveUrl,
       voice: voice,
       mode: mode,
+      webSearchEnabled: prefs.getBool('chatbot_web_search_enabled') ?? false,
       autoSpeakVoiceReplies: prefs.getBool('chatbot_auto_speak_voice') ?? true,
       customSystemPrompt: (prefs.getString('chatbot_custom_system_prompt') ?? '').trim(),
     );
@@ -168,6 +215,7 @@ class ChatbotSettings {
     await prefs.setString('chatbot_server_url', serverUrl.trim());
     await prefs.setString('chatbot_voice', voice);
     await prefs.setString('chatbot_mode', mode == ChatMode.thinking ? 'thinking' : 'fast');
+    await prefs.setBool('chatbot_web_search_enabled', webSearchEnabled);
     await prefs.setBool('chatbot_auto_speak_voice', autoSpeakVoiceReplies);
     await prefs.setString('chatbot_custom_system_prompt', customSystemPrompt.trim());
   }
