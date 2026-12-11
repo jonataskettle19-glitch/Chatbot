@@ -48,7 +48,13 @@ def run_pwa_touch_robot() -> None:
 
     import web_research
 
-    async def _fake_research(raw_prompt: str, *, max_results: int = 6, read_pages: int = 3) -> web_research.WebResearchResult:
+    async def _fake_research(
+        raw_prompt: str,
+        *,
+        max_results: int = 12,
+        read_pages: int = 6,
+        history: Any = None,
+    ) -> web_research.WebResearchResult:
         return web_research.WebResearchResult(
             query="Matter of Dhanasar EB-2 NIW",
             lang="pt",

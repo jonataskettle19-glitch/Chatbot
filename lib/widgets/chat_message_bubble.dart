@@ -20,6 +20,7 @@ class ChatMessageBubble extends StatefulWidget {
     super.key,
     required this.message,
     this.isSpeakingThis = false,
+    this.animateEntrance = true,
     this.onSpeakTap,
     this.onRegenerateTap,
     this.onOpenSourceUrl,
@@ -27,6 +28,7 @@ class ChatMessageBubble extends StatefulWidget {
 
   final ChatMessage message;
   final bool isSpeakingThis;
+  final bool animateEntrance;
   final VoidCallback? onSpeakTap;
   final VoidCallback? onRegenerateTap;
   final ValueChanged<String>? onOpenSourceUrl;
@@ -59,12 +61,16 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
 
   @override
   Widget build(BuildContext context) {
+    final Widget content = widget.message.isUser ? _buildUserBubble() : _buildAssistantBlock();
+    if (!widget.animateEntrance) {
+      return RepaintBoundary(child: content);
+    }
     return RepaintBoundary(
       child: AppleSpringEntrance(
         offsetY: 12.0,
         beginScale: 0.975,
         motion: ChatbotMotion.appleTvTransition,
-        child: widget.message.isUser ? _buildUserBubble() : _buildAssistantBlock(),
+        child: content,
       ),
     );
   }
@@ -273,7 +279,11 @@ class _ChatMessageBubbleState extends State<ChatMessageBubble> {
             const SizedBox(height: 10),
           ],
           if (m.text.isNotEmpty)
-            _FormattedAssistantText(text: m.text, isStreaming: m.isStreaming)
+            m.isStreaming
+                ? _FormattedAssistantText(text: m.text, isStreaming: true)
+                : SelectionArea(
+                    child: _FormattedAssistantText(text: m.text, isStreaming: false),
+                  )
           else if (m.isStreaming && !stillThinking)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 4),

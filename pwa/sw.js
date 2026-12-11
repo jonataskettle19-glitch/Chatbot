@@ -1,4 +1,4 @@
-const CACHE = 'chatbot-pwa-v5-7-0';
+const CACHE = 'chatbot-pwa-v5-8-0';
 const SHELL = ['/', '/styles.css', '/app.js', '/manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {

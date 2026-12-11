@@ -64,17 +64,20 @@ _STOPWORDS = {
     "isso", "isto", "esse", "essa", "aqui", "ali", "la", "lá", "ser", "esta", "está",
     "estao", "estão", "foi", "sao", "são", "tem", "ter", "pode", "quero", "queria",
     "mano", "cara", "tipo", "entendeu", "entao", "então", "beleza", "blz", "favor",
-    "pfv", "diga", "responda", "responde", "fala", "fale", "pesquise", "pesquisa",
+    "pfv", "diga", "responda", "responde", "resposta", "respota", "cade", "cadê",
+    "ai", "aí", "ei", "oi", "ola", "olá", "fala", "fale", "pesquise", "pesquisa",
     "pesquisar", "busca", "buscar", "busque", "procure", "procurar", "navega", "navegar",
     "faça", "faca", "faz", "fazer", "fez", "ver", "veja", "olhe", "olha", "mostre",
     "mostra", "traga", "traz", "dê", "ultimas", "últimas", "ultima", "última",
     "recente", "recentes", "atual", "atuais", "novidade", "novidades",
+    "continua", "continue", "aprofunde", "aprofundar", "detalhe", "detalhes", "mais",
     "internet", "web", "world", "wide", "site", "sites", "agora", "hoje", "realmente",
-    "muito", "mais", "melhor", "exatamente", "ajude", "ajuda", "concorda",
+    "muito", "melhor", "exatamente", "ajude", "ajuda", "concorda",
     "comigo", "verdade", "mentira", "saber", "entender", "explica", "explique",
     "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "what",
     "how", "why", "who", "please", "tell", "search", "online", "find", "about", "of",
     "in", "on", "to", "at", "by", "is", "it", "be", "or", "an", "as", "latest", "recent",
+    "answer", "reply", "continue", "more",
 }
 
 _GENERIC_SEARCH_WORDS = {
@@ -141,26 +144,27 @@ class WebResearchResult:
     def public_sources(self) -> List[Dict[str, str]]:
         return [s.to_public_dict() for s in self.sources]
 
-    def format_context_block(self, *, max_chars: int = 5600) -> str:
+    def format_context_block(self, *, max_chars: int = 7000) -> str:
         if not self.sources and not self.extra_snippets:
             return ""
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         lines: List[str] = [
-            f"[PESQUISA WEB AO VIVO — DATA UTC: {today} — CONSULTA: \"{self.query}\"]",
-            "Use os dados factuais abaixo quando forem úteis para responder com precisão e cite as fontes como [1], [2], etc. Não invente URLs ou fatos fora das fontes.",
+            f"[PESQUISA WEB AO VIVO — DATA UTC: {today} — CONSULTA: \"{self.query}\" — {len(self.sources)} FONTES]",
+            "Sintetize os fatos abaixo com objetividade máxima e cite as fontes como [1], [2], etc. Não invente URLs nem fatos fora das fontes.",
             "",
         ]
         total = sum(len(x) for x in lines)
+        per_src_cap = 950 if len(self.sources) > 6 else 1300
         for idx, src in enumerate(self.sources, start=1):
             body = src.excerpt.strip() if src.excerpt.strip() else src.snippet.strip()
             block = (
                 f"[{idx}] {src.title} ({src.domain})\n"
                 f"URL: {src.url}\n"
-                f"Conteúdo: {body[:1300]}\n"
+                f"Conteúdo: {body[:per_src_cap]}\n"
             )
             if total + len(block) > max_chars:
-                rem = max(240, max_chars - total)
-                if rem >= 260:
+                rem = max(220, max_chars - total)
+                if rem >= 240:
                     lines.append(block[:rem].rstrip() + "…")
                 break
             lines.append(block)
@@ -175,6 +179,35 @@ class WebResearchResult:
 
         lines.append("[FIM DAS FONTES WEB]")
         return "\n".join(lines).strip()
+
+
+def resolve_contextual_query(
+    raw_prompt: str,
+    history: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[str, str]:
+    """Resolve perguntas de continuação ('e aí cadê a resposta?', 'aprofunde') usando o histórico recente."""
+    query, lang = distill_search_query(raw_prompt)
+    meaningful = [
+        t for t in re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9._+-]*", query)
+        if _ascii_fold(t) not in _STOPWORDS and _ascii_fold(t) not in _GENERIC_SEARCH_WORDS and len(t) >= 3
+    ]
+    if meaningful:
+        return query, lang
+    if history:
+        for msg in reversed(history[-8:]):
+            if not isinstance(msg, dict) or msg.get("role") != "user":
+                continue
+            prev_txt = str(msg.get("content") or "").strip()
+            if not prev_txt or prev_txt == raw_prompt:
+                continue
+            pq, plang = distill_search_query(prev_txt)
+            p_meaningful = [
+                t for t in re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9._+-]*", pq)
+                if _ascii_fold(t) not in _STOPWORDS and _ascii_fold(t) not in _GENERIC_SEARCH_WORDS and len(t) >= 3
+            ]
+            if p_meaningful:
+                return pq, plang
+    return query, lang
 
 
 class _CleanTextParser(HTMLParser):
@@ -387,7 +420,7 @@ async def _search_ddgs(query: str, lang: str, max_results: int = 6) -> Tuple[Lis
     def _blocking() -> List[Dict[str, Any]]:
         reg = "br-pt" if lang == "pt" else "us-en"
         try:
-            res = DDGS(timeout=2.4).text(query, region=reg, max_results=max_results, backend="auto")
+            res = DDGS(timeout=1.6).text(query, region=reg, max_results=max_results, backend="auto")
             if res:
                 return list(res)
         except Exception:
@@ -395,7 +428,7 @@ async def _search_ddgs(query: str, lang: str, max_results: int = 6) -> Tuple[Lis
         return []
 
     try:
-        rows = await asyncio.wait_for(asyncio.to_thread(_blocking), timeout=2.7)
+        rows = await asyncio.wait_for(asyncio.to_thread(_blocking), timeout=1.9)
     except Exception:
         return [], []
 
@@ -533,27 +566,143 @@ async def _search_hn(client: httpx.AsyncClient, query: str, limit: int = 2) -> L
         return []
 
 
-async def _fetch_clean_page_excerpt(client: httpx.AsyncClient, url: str, *, max_chars: int = 1400) -> str:
+async def _search_ddgs_news(query: str, lang: str, max_results: int = 6) -> List[WebSource]:
+    """Busca notícias com URLs diretas dos portais (BBC, G1, Reuters, CNBC, TechCrunch) para leitura real."""
+    if DDGS is None or not query:
+        return []
+
+    def _blocking() -> List[Dict[str, Any]]:
+        reg = "br-pt" if lang == "pt" else "us-en"
+        try:
+            res = DDGS(timeout=1.6).news(query, region=reg, max_results=max_results)
+            if res:
+                return list(res)
+        except Exception:
+            pass
+        return []
+
+    try:
+        rows = await asyncio.wait_for(asyncio.to_thread(_blocking), timeout=1.9)
+    except Exception:
+        return []
+
+    out: List[WebSource] = []
+    for r in rows:
+        title = str(r.get("title") or "").strip()
+        href = str(r.get("url") or r.get("href") or "").strip()
+        body = str(r.get("body") or r.get("snippet") or "").strip()
+        date_str = str(r.get("date") or "").strip()
+        if _is_valid_http_url(href) and title:
+            snip = f"{date_str} — {body}".strip(" —") if date_str else body
+            out.append(
+                WebSource(
+                    title=title,
+                    url=href,
+                    domain=_extract_domain(href),
+                    snippet=snip,
+                    origin="ddgs_news",
+                )
+            )
+    return out
+
+
+async def _search_reddit(client: httpx.AsyncClient, query: str, limit: int = 4) -> List[WebSource]:
+    """Discussões reais abertas no Reddit JSON público (pula silenciosamente em 403/429 sem contorno)."""
+    try:
+        resp = await client.get(
+            "https://www.reddit.com/search.json",
+            params={"q": query, "sort": "relevance", "t": "year", "limit": limit},
+            timeout=2.2,
+        )
+        if resp.status_code != 200:
+            return []
+        children = ((resp.json().get("data") or {}).get("children") or [])
+        out: List[WebSource] = []
+        for ch in children[:limit]:
+            d = ch.get("data") or {}
+            title = str(d.get("title") or "").strip()
+            perm = str(d.get("permalink") or "").strip()
+            selftext = re.sub(r"\s+", " ", str(d.get("selftext") or "")).strip()
+            sub = str(d.get("subreddit_name_prefixed") or "reddit").strip()
+            score = int(d.get("score") or 0)
+            url = f"https://www.reddit.com{perm}" if perm.startswith("/") else ""
+            if title and _is_valid_http_url(url):
+                snip = selftext[:240] if selftext else f"Discussão em {sub} ({score} upvotes)."
+                out.append(
+                    WebSource(
+                        title=f"{title} ({sub})",
+                        url=url,
+                        domain="reddit.com",
+                        snippet=snip,
+                        origin="reddit",
+                    )
+                )
+        return out
+    except Exception:
+        return []
+
+
+def _condense_excerpt(raw_text: str, query_terms: List[str], *, max_chars: int = 1100) -> str:
+    """Comprime páginas longas mantendo as frases de maior densidade factual (números, datas, entidades)."""
+    if len(raw_text) <= max_chars:
+        return raw_text
+    sents = re.split(r"(?<=[.!?])\s+", raw_text)
+    if len(sents) <= 4:
+        return raw_text[:max_chars]
+    q_fold = [_ascii_fold(t) for t in query_terms if len(_ascii_fold(t)) >= 3]
+    scored: List[Tuple[int, int, str]] = []
+    for idx, sent in enumerate(sents[:90]):
+        st = sent.strip()
+        if len(st) < 35 or len(st) > 420:
+            continue
+        low = _ascii_fold(st)
+        score = 0
+        if idx < 4:
+            score += 3  # lead jornalístico / resumo inicial
+        for qt in q_fold:
+            if qt in low:
+                score += 4
+        if re.search(r"\b(202[4-9]|\d+%|\$\d+|\d+\s*(bilh|milh|billion|million))\b", low):
+            score += 2
+        scored.append((score, idx, st))
+    if not scored:
+        return raw_text[:max_chars]
+    picked = sorted(scored, key=lambda x: (-x[0], x[1]))[:12]
+    ordered = [s for _, _, s in sorted(picked, key=lambda x: x[1])]
+    joined = " ".join(ordered)
+    return joined[:max_chars]
+
+
+async def _fetch_clean_page_excerpt(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    query_terms: Optional[List[str]] = None,
+    max_chars: int = 1100,
+) -> str:
     """Lê páginas públicas abertas (HTTP 200 HTML/text). Pula qualquer 403/429/challenge sem contornar."""
-    if not _is_valid_http_url(url) or "news.google.com/rss/" in url:
+    if not _is_valid_http_url(url) or "news.google.com/rss/" in url or "reddit.com" in url:
         return ""
     try:
-        resp = await client.get(url, timeout=1.8)
+        resp = await client.get(url, timeout=1.4)
         if resp.status_code != 200:
             return ""
         ct = (resp.headers.get("content-type") or "").lower()
         if "html" not in ct and "text/plain" not in ct:
             return ""
-        raw = resp.text[:140000]
+        raw = resp.text[:160000]
         head_low = raw[:3500].lower()
         if any(marker in head_low for marker in _ANTIBOT_MARKERS):
             return ""
         if "text/plain" in ct:
-            return re.sub(r"\s+", " ", raw).strip()[:max_chars]
+            clean = re.sub(r"\s+", " ", raw).strip()
+            return _condense_excerpt(clean, query_terms or [], max_chars=max_chars)
         parser = _CleanTextParser()
         parser.feed(raw)
         txt = parser.text()
-        return txt[:max_chars] if len(txt) >= 120 else ""
+        if len(txt) < 120:
+            return ""
+        return _condense_excerpt(txt, query_terms or [], max_chars=max_chars)
     except Exception:
         return ""
 
@@ -561,19 +710,20 @@ async def _fetch_clean_page_excerpt(client: httpx.AsyncClient, url: str, *, max_
 async def run_web_research(
     raw_prompt: str,
     *,
-    max_results: int = 6,
-    read_pages: int = 3,
+    max_results: int = 12,
+    read_pages: int = 6,
+    history: Optional[List[Dict[str, Any]]] = None,
 ) -> WebResearchResult:
-    """Executa pesquisa web rápida multi-fonte ($0,00) + leitura paralela de páginas abertas."""
+    """Agente de pesquisa web em tempo real ($0,00): fan-out em 6 motores + leitura paralela de até 6 páginas."""
     t0 = time.perf_counter()
-    query, lang = distill_search_query(raw_prompt)
+    query, lang = resolve_contextual_query(raw_prompt, history=history)
     if not query:
         return WebResearchResult(query="", lang=lang, elapsed_ms=0)
 
     has_global_en_terms = bool(_EN_GLOBAL_TERMS.search(query))
 
     async with httpx.AsyncClient(
-        timeout=httpx.Timeout(4.5, connect=2.5),
+        timeout=httpx.Timeout(4.5, connect=2.2),
         follow_redirects=True,
         headers=_HEADERS,
     ) as client:
@@ -583,15 +733,17 @@ async def run_web_research(
 
         async def _fanout(q_text: str, q_lang: str) -> Tuple[List[WebSource], List[Dict[str, str]], List[WebSource]]:
             tasks: List[Any] = [
-                _search_ddgs(q_text, q_lang, max_results=max_results),
-                _search_google_news_rss(client, q_text, lang=q_lang, limit=3),
-                _search_wikipedia(client, q_text, lang=q_lang, limit=2),
+                _search_ddgs(q_text, q_lang, max_results=max(8, max_results)),
+                _search_ddgs_news(q_text, q_lang, max_results=6),
+                _search_google_news_rss(client, q_text, lang=q_lang, limit=5),
+                _search_wikipedia(client, q_text, lang=q_lang, limit=3),
+                _search_reddit(client, q_text, limit=3),
             ]
             if q_lang == "pt" and has_global_en_terms:
-                tasks.append(_search_google_news_rss(client, q_text, lang="en", limit=3))
+                tasks.append(_search_google_news_rss(client, q_text, lang="en", limit=5))
                 tasks.append(_search_wikipedia(client, q_text, lang="en", limit=2))
             if has_global_en_terms or q_lang == "en":
-                tasks.append(_search_hn(client, q_text, limit=2))
+                tasks.append(_search_hn(client, q_text, limit=3))
 
             res_list = await asyncio.gather(*tasks, return_exceptions=True)
             d_src: List[WebSource] = []
@@ -610,14 +762,15 @@ async def run_web_research(
         other_sources = [s for s in other_sources if _is_source_relevant(s, query_terms, anchor_terms)]
 
         # Recuperação rápida para erros de digitação/consultas restritas (ex: "fundadodoe da nvidia" -> "nvidia")
-        if len(ddgs_sources) + len(other_sources) < 2 and broad_q and broad_q != query:
+        if len(ddgs_sources) + len(other_sources) < 3 and broad_q and broad_q != query:
             fb_lang = "en" if has_global_en_terms else lang
             fb_tasks: List[Any] = [
-                _search_google_news_rss(client, broad_q, lang=fb_lang, limit=4),
-                _search_wikipedia(client, broad_q, lang=fb_lang, limit=2),
+                _search_ddgs_news(broad_q, fb_lang, max_results=5),
+                _search_google_news_rss(client, broad_q, lang=fb_lang, limit=5),
+                _search_wikipedia(client, broad_q, lang=fb_lang, limit=3),
             ]
             if fb_lang != "pt" and lang == "pt":
-                fb_tasks.append(_search_google_news_rss(client, broad_q, lang="pt", limit=3))
+                fb_tasks.append(_search_google_news_rss(client, broad_q, lang="pt", limit=4))
             fb_res = await asyncio.gather(*fb_tasks, return_exceptions=True)
             broad_terms = re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9._+-]*", broad_q)
             broad_anchors = _extract_anchor_terms(broad_q)
@@ -627,7 +780,7 @@ async def run_web_research(
                         s for s in item if _is_source_relevant(s, broad_terms, broad_anchors)
                     )
 
-        # Intercala fontes dando prioridade aos links web diretos + notícias frescas + Wikipedia/HN
+        # Prioriza links diretos legíveis (ddgs_news + ddgs) + notícias frescas + Wikipedia/HN/Reddit
         merged: List[WebSource] = []
         seen_keys: set[str] = set()
 
@@ -640,20 +793,27 @@ async def run_web_research(
             seen_keys.add(key)
             merged.append(src)
 
-        for s in ddgs_sources[:4]:
+        direct_news = [s for s in other_sources if s.origin == "ddgs_news"]
+        rest_other = [s for s in other_sources if s.origin != "ddgs_news"]
+
+        for s in direct_news[:5]:
             _add(s)
-        for s in other_sources:
+        for s in ddgs_sources[:5]:
             _add(s)
-        for s in ddgs_sources[4:]:
+        for s in rest_other:
+            _add(s)
+        for s in ddgs_sources[5:]:
+            _add(s)
+        for s in direct_news[5:]:
             _add(s)
 
-        # Lê até `read_pages` páginas abertas em paralelo para dar substância real ao Gemma 4
+        # Lê até `read_pages` (6) páginas abertas em paralelo com compressão de densidade factual
         readable_targets = [
-            s for s in merged if s.origin != "gnews" and "wikipedia.org" not in s.domain
+            s for s in merged if s.origin != "gnews" and "reddit.com" not in s.domain
         ][:read_pages]
         if readable_targets:
             excerpts = await asyncio.gather(
-                *(_fetch_clean_page_excerpt(client, s.url) for s in readable_targets),
+                *(_fetch_clean_page_excerpt(client, s.url, query_terms=query_terms) for s in readable_targets),
                 return_exceptions=True,
             )
             for s, ex in zip(readable_targets, excerpts):

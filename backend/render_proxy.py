@@ -191,7 +191,7 @@ class _ChatRunRegistry:
 
 
 def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
-    app = FastAPI(title="Chatbot Cloud API", version="5.7.0")
+    app = FastAPI(title="Chatbot Cloud API", version="5.8.0")
     db = store or SupabaseStore()
     pool = InstantPoolManager()
     runs = _ChatRunRegistry()
@@ -255,7 +255,7 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
             background_tasks.add_task(prewarm_upstream_connection, cfg)
         return JSONResponse({
             "status": "ok",
-            "version": "5.7.0",
+            "version": "5.8.0",
             "role": "chatbot-cloud-api",
             "provider": f"instant-pool-{cfg.provider}" if cfg.active else "unconfigured",
             "active": cfg.active,
@@ -373,8 +373,13 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
             try:
                 effective_body = dict(body)
                 if do_web_search and last_user.strip():
-                    await run.emit({"type": "status", "delta": "Pesquisando na web..."})
-                    research = await run_web_research(last_user, max_results=6, read_pages=2)
+                    await run.emit({"type": "status", "delta": "Navegando na web em tempo real..."})
+                    research = await run_web_research(
+                        last_user,
+                        max_results=12,
+                        read_pages=6,
+                        history=messages[:-1],
+                    )
                     pub_sources = research.public_sources()
                     if pub_sources:
                         await run.emit({
@@ -383,7 +388,7 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
                             "elapsed_ms": research.elapsed_ms,
                             "sources": pub_sources,
                         })
-                    ctx_block = research.format_context_block()
+                    ctx_block = research.format_context_block(max_chars=7000)
                     if ctx_block:
                         effective_body["web_context"] = ctx_block
 

@@ -14,6 +14,7 @@ import 'package:record/record.dart';
 import '../audio/hifi_pcm_player.dart';
 import '../models/chat_models.dart';
 import '../services/chatbot_api.dart';
+import '../services/native_speech.dart';
 import '../theme/chatbot_motion.dart';
 import '../theme/chatbot_tokens.dart';
 import '../widgets/chat_message_bubble.dart';
@@ -86,6 +87,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   bool _isSending = false;
   bool _isDictating = false;
   bool _isTranscribing = false;
+  bool _usingNativeSpeech = false;
+  String _dictationPreview = '';
   int _dictationSeconds = 0;
   double _dictationLevel = 0.0;
   String? _speakingMessageId;
@@ -93,8 +96,9 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   bool _autoSpeakActive = false;
   bool _autoSpeakDraining = false;
   bool _autoSpeakStreamEnded = false;
+  int _autoSpeakGen = 0;
   String _autoSpeakBuf = '';
-  final List<String> _autoSpeakQueue = <String>[];
+  final List<_SpeechQueueItem> _autoSpeakQueue = <_SpeechQueueItem>[];
   String _drawerQuery = '';
   bool _showScrollToBottom = false;
   bool _programmaticScrollActive = false;
@@ -107,7 +111,6 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   bool _activeRunSawServerRun = false;
   bool _activeRunAutoSpeak = false;
   bool _activeRunLockedThink = false;
-  bool _resumePending = false;
   int _reconnectAttempts = 0;
   ChatMessage? _activeRunMsg;
   Stopwatch? _activeRunWatch;
@@ -115,6 +118,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   StreamSubscription<ChatStreamEvent>? _chatSub;
   StreamSubscription<Uint8List>? _ttsSub;
   StreamSubscription<Uint8List>? _dictationMicSub;
+  StreamSubscription<NativeSpeechEvent>? _nativeSpeechSub;
   Timer? _dictationClockTimer;
   Timer? _speakCompleteTimer;
   Timer? _reconnectTimer;
@@ -242,7 +246,6 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       // Ao voltar de outro app (ex: WhatsApp), SEMPRE sincroniza a execução ativa na nuvem,
       // mesmo que o socket TCP antigo tenha ficado meio-aberto (zumbi) no Android.
       if (_activeRunId != null && _activeRunMsg != null) {
-        _resumePending = false;
         _reconnectAttempts = 0;
         _reconnectTimer?.cancel();
         _chatSub?.cancel();
@@ -272,6 +275,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _chatSub?.cancel();
     _ttsSub?.cancel();
     _dictationMicSub?.cancel();
+    _nativeSpeechSub?.cancel();
+    unawaited(NativeSpeechClient.cancel());
     _dictationClockTimer?.cancel();
     _speakCompleteTimer?.cancel();
     _reconnectTimer?.cancel();
@@ -548,7 +553,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     }
   }
 
-  // ---------------- Microfone 100% na Nuvem (Whisper-Large-V3) ----------------
+  // ---------------- Microfone Nativo 0 ms (Android SpeechRecognizer) + Fallback Nuvem ----------------
 
   Future<void> _startDictation() async {
     if (_isDictating || _isTranscribing || _isSending) return;
@@ -567,16 +572,63 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _stopSpeaking();
     _dictationPcm.clear();
     _dictationClockTimer?.cancel();
+
+    // 1. Tenta reconhecimento nativo do Android (0 ms de upload, palavras em tempo real, $0,00)
+    final bool nativeAvail = await NativeSpeechClient.isAvailable();
+    if (!mounted) return;
+
     setState(() {
       _isDictating = true;
+      _usingNativeSpeech = false;
+      _dictationPreview = '';
       _dictationSeconds = 0;
-      _dictationLevel = 0.12;
+      _dictationLevel = 0.14;
     });
 
     _dictationClockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && _isDictating) setState(() => _dictationSeconds++);
     });
 
+    if (nativeAvail) {
+      await _nativeSpeechSub?.cancel();
+      _nativeSpeechSub = NativeSpeechClient.events().listen(
+        (NativeSpeechEvent ev) {
+          if (!mounted || !_isDictating || !_usingNativeSpeech) return;
+          if (ev.type == 'partial' && ev.text.trim().isNotEmpty) {
+            setState(() => _dictationPreview = ev.text.trim());
+          } else if (ev.type == 'rms') {
+            setState(() => _dictationLevel = ev.level.clamp(0.10, 1.0));
+          } else if (ev.type == 'error' && ev.fatal) {
+            // Falha fatal no motor nativo -> fallback transparente para gravação PCM na nuvem
+            unawaited(_fallbackDictationToCloud());
+          }
+        },
+        onError: (_) {},
+      );
+      final bool started = await NativeSpeechClient.start(language: 'pt-BR');
+      if (!mounted) return;
+      if (started) {
+        setState(() => _usingNativeSpeech = true);
+        return;
+      }
+      await _nativeSpeechSub?.cancel();
+      _nativeSpeechSub = null;
+    }
+
+    await _startCloudPcmDictation();
+  }
+
+  Future<void> _fallbackDictationToCloud() async {
+    if (!_isDictating || !_usingNativeSpeech) return;
+    await _nativeSpeechSub?.cancel();
+    _nativeSpeechSub = null;
+    await NativeSpeechClient.cancel();
+    if (!mounted) return;
+    setState(() => _usingNativeSpeech = false);
+    await _startCloudPcmDictation();
+  }
+
+  Future<void> _startCloudPcmDictation() async {
     try {
       final Stream<Uint8List> stream = await _dictationRecorder.startStream(
         const RecordConfig(
@@ -607,6 +659,12 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
 
   Future<void> _cancelDictation() async {
     _dictationClockTimer?.cancel();
+    final StreamSubscription<NativeSpeechEvent>? spSub = _nativeSpeechSub;
+    _nativeSpeechSub = null;
+    if (spSub != null) unawaited(spSub.cancel().catchError((_) {}));
+    if (_usingNativeSpeech) {
+      await NativeSpeechClient.cancel();
+    }
     await _dictationMicSub?.cancel();
     _dictationMicSub = null;
     try {
@@ -617,6 +675,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       setState(() {
         _isDictating = false;
         _isTranscribing = false;
+        _usingNativeSpeech = false;
+        _dictationPreview = '';
         _dictationSeconds = 0;
         _dictationLevel = 0.0;
       });
@@ -626,6 +686,37 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   Future<void> _confirmDictation() async {
     if (!_isDictating) return;
     _dictationClockTimer?.cancel();
+
+    // Caminho 0 ms (Android nativo): texto já está 100% transcrito em tempo real!
+    if (_usingNativeSpeech) {
+      final String previewBackup = _dictationPreview.trim();
+      final String nativeTxt = (await NativeSpeechClient.stop()).trim();
+      final StreamSubscription<NativeSpeechEvent>? spSub = _nativeSpeechSub;
+      _nativeSpeechSub = null;
+      if (spSub != null) unawaited(spSub.cancel().catchError((_) {}));
+      final String clean = nativeTxt.isNotEmpty ? nativeTxt : previewBackup;
+      if (!mounted) return;
+      setState(() {
+        _isDictating = false;
+        _isTranscribing = false;
+        _usingNativeSpeech = false;
+        _dictationPreview = '';
+        _dictationSeconds = 0;
+        _dictationLevel = 0.0;
+      });
+      if (clean.isNotEmpty) {
+        final String existing = _controller.text.trimRight();
+        _controller.text = existing.isEmpty ? clean : '$existing $clean';
+        _controller.selection = TextSelection.collapsed(offset: _controller.text.length);
+        if (_settings.autoSpeakVoiceReplies) {
+          setState(() => _nextPromptFromVoice = true);
+        }
+      } else {
+        _showNotice('Nenhuma fala detectada — fale normalmente e toque em ✓.');
+      }
+      return;
+    }
+
     await _dictationMicSub?.cancel();
     _dictationMicSub = null;
     try {
@@ -637,6 +728,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       if (mounted) {
         setState(() {
           _isDictating = false;
+          _dictationPreview = '';
           _dictationSeconds = 0;
           _dictationLevel = 0.0;
         });
@@ -649,6 +741,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       setState(() {
         _isDictating = false;
         _isTranscribing = true;
+        _dictationPreview = '';
         _dictationSeconds = 0;
         _dictationLevel = 0.0;
       });
@@ -761,7 +854,6 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _activeRunSawServerRun = false;
     _activeRunAutoSpeak = false;
     _activeRunLockedThink = false;
-    _resumePending = false;
     _reconnectAttempts = 0;
     _activeRunMsg = null;
     _activeRunWatch = null;
@@ -815,7 +907,6 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     // Se o usuário saiu para o WhatsApp / bloqueou a tela, aguarda silenciosamente:
     // o servidor continua gerando tudo e retomamos instantaneamente ao voltar!
     if (_appLifecycle != AppLifecycleState.resumed) {
-      _resumePending = true;
       return;
     }
 
@@ -836,7 +927,6 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _reconnectTimer = Timer(Duration(milliseconds: delayMs), () {
       if (!mounted || _activeRunId != runId) return;
       if (_appLifecycle != AppLifecycleState.resumed) {
-        _resumePending = true;
         return;
       }
       unawaited(_catchUpAndResumeActiveRun());
@@ -1102,7 +1192,6 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _activeRunSawServerRun = false;
     _activeRunAutoSpeak = autoSpeakTurn;
     _activeRunLockedThink = false;
-    _resumePending = false;
     _reconnectAttempts = 0;
     _activeRunMsg = assistantMsg;
     _activeRunWatch = Stopwatch()..start();
@@ -1136,6 +1225,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   void _startAutoSpeakFor(String messageId) {
     _speakCompleteTimer?.cancel();
     _speakCompleteTimer = null;
+    _autoSpeakGen += 1;
     _autoSpeakActive = true;
     _autoSpeakDraining = false;
     _autoSpeakStreamEnded = false;
@@ -1162,6 +1252,32 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     });
   }
 
+  Future<List<Uint8List>> _prefetchSpeechChunks(String clause, int gen) async {
+    final List<Uint8List> out = <Uint8List>[];
+    try {
+      await for (final Uint8List pcm in ChatbotApiClient.streamSpeech(
+        serverUrl: _settings.serverUrl,
+        text: clause,
+        voice: _settings.voice,
+      )) {
+        if (!_autoSpeakActive || _autoSpeakGen != gen) break;
+        if (pcm.isNotEmpty) out.add(pcm);
+      }
+    } catch (_) {}
+    return out;
+  }
+
+  void _pushSpeechClause(String seg) {
+    final String clean = seg.trim();
+    if (clean.isEmpty) return;
+    final bool isFirst = !_autoSpeakFirstClauseSent;
+    _autoSpeakFirstClauseSent = true;
+    // Cláusula 0 faz streaming direto 40ms no alto-falante; cláusulas 1+ já fazem prefetch em paralelo (0ms de pausa)!
+    final Future<List<Uint8List>>? prefetched =
+        isFirst ? null : _prefetchSpeechChunks(clean, _autoSpeakGen);
+    _autoSpeakQueue.add(_SpeechQueueItem(text: clean, prefetched: prefetched));
+  }
+
   void _enqueueAutoSpeakDelta(String delta) {
     if (!_autoSpeakActive || delta.isEmpty) return;
     _autoSpeakBuf += delta;
@@ -1170,7 +1286,8 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     while (true) {
       int chosenCut = -1;
       final RegExp splitter = _autoSpeakFirstClauseSent ? nextSplitter : firstSplitter;
-      final int minLen = _autoSpeakFirstClauseSent ? 20 : 12;
+      // 1ª cláusula dispara logo nas primeiras palavras (8+ chars com pontuação ou 20+ chars em espaço)
+      final int minLen = _autoSpeakFirstClauseSent ? 18 : 8;
       for (final RegExpMatch m in splitter.allMatches(_autoSpeakBuf)) {
         final String cand = _autoSpeakBuf.substring(0, m.end).trim();
         if (cand.length >= minLen || m.group(1)!.contains('\n')) {
@@ -1178,15 +1295,17 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
           break;
         }
       }
-      if (chosenCut < 0 && !_autoSpeakFirstClauseSent && _autoSpeakBuf.trim().length >= 42) {
-        final int sp = _autoSpeakBuf.lastIndexOf(' ', 44);
-        if (sp >= 18) chosenCut = sp + 1;
+      if (chosenCut < 0 && !_autoSpeakFirstClauseSent && _autoSpeakBuf.trim().length >= 22) {
+        final int sp = _autoSpeakBuf.lastIndexOf(' ', math.min(28, _autoSpeakBuf.length - 1));
+        if (sp >= 10) chosenCut = sp + 1;
+      } else if (chosenCut < 0 && _autoSpeakFirstClauseSent && _autoSpeakBuf.trim().length >= 96) {
+        final int sp = _autoSpeakBuf.lastIndexOf(' ', math.min(96, _autoSpeakBuf.length - 1));
+        if (sp >= 40) chosenCut = sp + 1;
       }
       if (chosenCut < 0) break;
       final String seg = _autoSpeakBuf.substring(0, chosenCut).trim();
       if (seg.isNotEmpty) {
-        _autoSpeakQueue.add(seg);
-        _autoSpeakFirstClauseSent = true;
+        _pushSpeechClause(seg);
       }
       _autoSpeakBuf = _autoSpeakBuf.substring(chosenCut);
     }
@@ -1199,37 +1318,50 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
     _autoSpeakStreamEnded = true;
     final String tail = _autoSpeakBuf.trim();
     _autoSpeakBuf = '';
-    if (tail.isNotEmpty) _autoSpeakQueue.add(tail);
+    if (tail.isNotEmpty) _pushSpeechClause(tail);
     if (!_autoSpeakDraining) unawaited(_drainAutoSpeakQueue());
   }
 
   Future<void> _drainAutoSpeakQueue() async {
     if (_autoSpeakDraining) return;
     _autoSpeakDraining = true;
+    final int gen = _autoSpeakGen;
     try {
-      while (_autoSpeakActive && _autoSpeakQueue.isNotEmpty && mounted) {
-        final String clause = _autoSpeakQueue.removeAt(0);
-        final Completer<void> done = Completer<void>();
-        _ttsSub = ChatbotApiClient.streamSpeech(
-          serverUrl: _settings.serverUrl,
-          text: clause,
-          voice: _settings.voice,
-        ).listen(
-          (Uint8List pcm) {
-            if (_autoSpeakActive) _ttsPlayer.add(pcm);
-          },
-          onError: (_) {
-            if (!done.isCompleted) done.complete();
-          },
-          onDone: () {
-            if (!done.isCompleted) done.complete();
-          },
-          cancelOnError: true,
-        );
-        await done.future;
-        _ttsSub = null;
+      while (_autoSpeakActive && _autoSpeakGen == gen && _autoSpeakQueue.isNotEmpty && mounted) {
+        final _SpeechQueueItem item = _autoSpeakQueue.removeAt(0);
+        if (item.prefetched != null) {
+          final List<Uint8List> chunks = await item.prefetched!;
+          if (!_autoSpeakActive || _autoSpeakGen != gen || !mounted) break;
+          for (final Uint8List pcm in chunks) {
+            if (!_autoSpeakActive || _autoSpeakGen != gen) break;
+            _ttsPlayer.add(pcm);
+          }
+        } else {
+          final Completer<void> done = Completer<void>();
+          _ttsSub = ChatbotApiClient.streamSpeech(
+            serverUrl: _settings.serverUrl,
+            text: item.text,
+            voice: _settings.voice,
+          ).listen(
+            (Uint8List pcm) {
+              if (_autoSpeakActive && _autoSpeakGen == gen) _ttsPlayer.add(pcm);
+            },
+            onError: (_) {
+              if (!done.isCompleted) done.complete();
+            },
+            onDone: () {
+              if (!done.isCompleted) done.complete();
+            },
+            cancelOnError: true,
+          );
+          await done.future;
+          _ttsSub = null;
+        }
       }
-      if (_autoSpeakActive && _autoSpeakStreamEnded && _autoSpeakQueue.isEmpty) {
+      if (_autoSpeakActive &&
+          _autoSpeakGen == gen &&
+          _autoSpeakStreamEnded &&
+          _autoSpeakQueue.isEmpty) {
         _ttsPlayer.endTurn();
         _autoSpeakActive = false;
         final String? activeId = _speakingMessageId;
@@ -1243,6 +1375,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   void _stopSpeaking() {
     _speakCompleteTimer?.cancel();
     _speakCompleteTimer = null;
+    _autoSpeakGen += 1;
     _autoSpeakActive = false;
     _autoSpeakStreamEnded = true;
     _autoSpeakBuf = '';
@@ -1261,26 +1394,36 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       return;
     }
     _stopSpeaking();
-    _ttsPlayer.warmUp();
-    setState(() => _speakingMessageId = msg.id);
+    final String clean = msg.text.trim();
+    if (clean.isEmpty) return;
 
-    _ttsSub = ChatbotApiClient.streamSpeech(
-      serverUrl: _settings.serverUrl,
-      text: msg.text,
-      voice: _settings.voice,
-    ).listen(
-      (Uint8List pcm) => _ttsPlayer.add(pcm),
-      onError: (Object err) {
-        if (mounted) {
-          setState(() => _speakingMessageId = null);
-          _showNotice(ChatbotApiClient.explainError(err));
-        }
-      },
-      onDone: () {
-        _ttsPlayer.endTurn();
-        _scheduleSpeakCompletionCleanup(msg.id);
-      },
-    );
+    // Respostas curtas: 1 stream direto; respostas longas: quebra por frase com prefetch paralelo
+    if (clean.length <= 160) {
+      _ttsPlayer.warmUp();
+      setState(() => _speakingMessageId = msg.id);
+      _ttsSub = ChatbotApiClient.streamSpeech(
+        serverUrl: _settings.serverUrl,
+        text: clean,
+        voice: _settings.voice,
+      ).listen(
+        (Uint8List pcm) => _ttsPlayer.add(pcm),
+        onError: (Object err) {
+          if (mounted) {
+            setState(() => _speakingMessageId = null);
+            _showNotice(ChatbotApiClient.explainError(err));
+          }
+        },
+        onDone: () {
+          _ttsPlayer.endTurn();
+          _scheduleSpeakCompletionCleanup(msg.id);
+        },
+      );
+      return;
+    }
+
+    _startAutoSpeakFor(msg.id);
+    _enqueueAutoSpeakDelta(clean);
+    _finishAutoSpeakStream();
   }
 
   Future<void> _openLiveVoice({bool startWithCamera = false}) async {
@@ -1637,7 +1780,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
             onToggleWebSearch: () => _updateSettings(
               _settings.copyWith(webSearchEnabled: !_settings.webSearchEnabled),
             ),
-            dictationPreview: '',
+            dictationPreview: _dictationPreview,
             dictationLevel: _dictationLevel,
             onModeChanged: (ChatMode mode) => _updateSettings(_settings.copyWith(mode: mode)),
             onClearAttachment: () => setState(() => _attachment = null),
@@ -1693,42 +1836,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
               },
             ),
 
-            // Gesto nativo da borda esquerda para puxar o Menu com física 1:1 + projeção WWDC18
-            if (!_drawerOpen && !_searchOpen)
-              Positioned(
-                left: 0,
-                top: 84,
-                bottom: 120,
-                width: 22,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onHorizontalDragStart: (_) {
-                    _drawerSpring.stop(canceled: true);
-                    _drawerDragRaw = _drawerSpring.value * drawerWidth;
-                    setState(() => _drawerOpen = true);
-                  },
-                  onHorizontalDragUpdate: (DragUpdateDetails d) {
-                    _drawerDragRaw += d.delta.dx;
-                    final double clamped = _drawerDragRaw <= drawerWidth
-                        ? _drawerDragRaw.clamp(0.0, drawerWidth)
-                        : drawerWidth + ChatbotMotion.rubberBand(_drawerDragRaw - drawerWidth, 28.0);
-                    _drawerSpring.value = clamped / drawerWidth;
-                  },
-                  onHorizontalDragEnd: (DragEndDetails d) {
-                    final double vx = d.velocity.pixelsPerSecond.dx;
-                    final double projected =
-                        (_drawerSpring.value * drawerWidth) + ChatbotMotion.projectVelocity(vx, decelerationRate: 0.992);
-                    final double normVel = vx / drawerWidth;
-                    if (projected > drawerWidth * 0.42 || vx > 500) {
-                      _openDrawer(velocity: normVel);
-                    } else {
-                      _closeDrawer(velocity: normVel);
-                    }
-                  },
-                ),
-              ),
-
-            // Menu lateral com mola Apple (sem a animação rígida de 246 ms do Android Material)
+            // Menu lateral com mola Apple (sem a faixa esquerda conflitante com gesto Voltar do Android)
             _buildAppleSpringDrawerOverlay(drawerWidth, reduceMotion),
 
             // Transição "Buscar" estilo Apple TV (morph espacial contínuo + arraste elástico)
@@ -1854,33 +1962,34 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
   }
 
   Widget _buildMessageList() {
-    return SelectionArea(
-      child: Listener(
-        behavior: HitTestBehavior.translucent,
-        onPointerDown: (_) => _cancelProgrammaticScroll(),
-        child: ListView.builder(
-          key: const ValueKey<String>('chat-message-list'),
-          controller: _chatScroll,
-          physics: ChatbotMotion.scrollPhysics,
-          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
-          itemCount: _activeChat.messages.length,
-          itemBuilder: (BuildContext context, int index) {
-            final ChatMessage msg = _activeChat.messages[index];
-            final bool isLastAssistant = !msg.isUser && index == _activeChat.messages.length - 1;
-            return ChatMessageBubble(
-              key: ValueKey<String>(msg.id),
-              message: msg,
-              isSpeakingThis: _speakingMessageId == msg.id,
-              onSpeakTap: msg.isUser ? null : () => _toggleSpeakMessage(msg),
-              onOpenSourceUrl: msg.isUser ? null : (String url) => unawaited(_openSourceUrl(url)),
-              onRegenerateTap:
-                  (isLastAssistant && !msg.isStreaming && !_isSending)
-                      ? () => _regenerateAssistantAt(index)
-                      : null,
-            );
-          },
-        ),
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => _cancelProgrammaticScroll(),
+      child: ListView.builder(
+        key: const ValueKey<String>('chat-message-list'),
+        controller: _chatScroll,
+        scrollCacheExtent: const ScrollCacheExtent.pixels(1400),
+        physics: ChatbotMotion.scrollPhysics,
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+        itemCount: _activeChat.messages.length,
+        itemBuilder: (BuildContext context, int index) {
+          final ChatMessage msg = _activeChat.messages[index];
+          final bool isLastAssistant = !msg.isUser && index == _activeChat.messages.length - 1;
+          final bool animateEntrance = index >= _activeChat.messages.length - 2;
+          return ChatMessageBubble(
+            key: ValueKey<String>(msg.id),
+            message: msg,
+            animateEntrance: animateEntrance,
+            isSpeakingThis: _speakingMessageId == msg.id,
+            onSpeakTap: msg.isUser ? null : () => _toggleSpeakMessage(msg),
+            onOpenSourceUrl: msg.isUser ? null : (String url) => unawaited(_openSourceUrl(url)),
+            onRegenerateTap:
+                (isLastAssistant && !msg.isStreaming && !_isSending)
+                    ? () => _regenerateAssistantAt(index)
+                    : null,
+          );
+        },
       ),
     );
   }
@@ -1898,7 +2007,7 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
       listenable: _drawerSpring,
       builder: (BuildContext ctx, Widget? _) {
         final double v = _drawerSpring.value;
-        if (!_drawerOpen && v <= 0.002) {
+        if (!_drawerOpen && v <= 0.015) {
           return const SizedBox.shrink();
         }
         final double scrimOpacity = (v.clamp(0.0, 1.0) * 0.62);
@@ -1948,16 +2057,18 @@ class _ChatbotHomeScreenState extends State<ChatbotHomeScreen>
                     child: ClipRRect(
                       borderRadius: const BorderRadius.horizontal(right: Radius.circular(26)),
                       child: Container(
-                        decoration: const BoxDecoration(
-                          gradient: LinearGradient(
+                        decoration: BoxDecoration(
+                          gradient: const LinearGradient(
                             begin: Alignment.topLeft,
                             end: Alignment.bottomRight,
                             colors: <Color>[Color(0xFF18181B), ChatbotColors.surface],
                           ),
-                          borderRadius: BorderRadius.horizontal(right: Radius.circular(26)),
-                          border: Border(
-                            right: BorderSide(color: ChatbotColors.specular, width: 0.6),
-                          ),
+                          borderRadius: const BorderRadius.horizontal(right: Radius.circular(26)),
+                          border: v > 0.08
+                              ? const Border(
+                                  right: BorderSide(color: ChatbotColors.specular, width: 0.6),
+                                )
+                              : null,
                         ),
                         child: Material(
                           type: MaterialType.transparency,
@@ -2616,4 +2727,11 @@ class _StarterCard extends StatelessWidget {
       ),
     );
   }
+}
+
+class _SpeechQueueItem {
+  const _SpeechQueueItem({required this.text, this.prefetched});
+
+  final String text;
+  final Future<List<Uint8List>>? prefetched;
 }

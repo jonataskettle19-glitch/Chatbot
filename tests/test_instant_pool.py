@@ -74,7 +74,7 @@ def test_chat_transcribe_synthesize_routes(monkeypatch: pytest.MonkeyPatch) -> N
 
     h = client.get("/health")
     assert h.status_code == 200
-    assert h.json()["version"] == "5.7.0"
+    assert h.json()["version"] == "5.8.0"
     assert h.json()["web_research"] is True
     assert h.json()["streaming_tts"] is True
     assert h.json()["background_runs"] is True
@@ -195,7 +195,13 @@ def test_web_research_distillation_and_sse_integration(monkeypatch: pytest.Monke
     monkeypatch.setenv("NANOGPT_API_KEY", "sk-nano-test")
     captured: Dict[str, Any] = {}
 
-    async def _fake_research(raw_prompt: str, *, max_results: int = 6, read_pages: int = 3) -> web_research.WebResearchResult:
+    async def _fake_research(
+        raw_prompt: str,
+        *,
+        max_results: int = 12,
+        read_pages: int = 6,
+        history: Any = None,
+    ) -> web_research.WebResearchResult:
         return web_research.WebResearchResult(
             query="EB-2 NIW Matter Dhanasar",
             lang="pt",
@@ -323,3 +329,11 @@ def test_detached_background_run_resume_and_web_spam_filter(monkeypatch: pytest.
     canc = client.post(f"/chat/runs/{rid}/cancel")
     assert canc.status_code == 200
     assert canc.json()["ok"] is True
+
+    # 3. Follow-up curto ("e ai cade a respota") herda o assunto real do histórico (nunca busca "respota")
+    q_ctx, _ = web_research.resolve_contextual_query(
+        "e ai cade a respota",
+        history=[{"role": "user", "content": "últimas notícias de jansen huang"}],
+    )
+    assert "huang" in q_ctx.lower()
+    assert "respota" not in q_ctx.lower()

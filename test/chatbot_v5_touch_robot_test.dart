@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -57,6 +58,15 @@ void _mockNativeChannels() {
   messenger.setMockMethodCallHandler(
     const MethodChannel('com.chatbot/browser'),
     (MethodCall call) async => true,
+  );
+  messenger.setMockMethodCallHandler(
+    const MethodChannel('com.chatbot/speech'),
+    (MethodCall call) async {
+      if (call.method == 'isAvailable') return false;
+      if (call.method == 'start') return false;
+      if (call.method == 'stop') return '';
+      return true;
+    },
   );
 }
 
@@ -775,6 +785,130 @@ void main() {
       await tester.pumpAndSettle();
       expect(listScrollable.position.pixels, lessThan(afterDown - 150.0));
 
+      ChatbotApiClient.closeSharedClient();
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Microfone nativo 0ms (Android SpeechRecognizer) dita sem nuvem e fala já nas primeiras palavras',
+        (WidgetTester tester) async {
+      final HttpOverrides? prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+
+      int transcribeCalls = 0;
+      final List<String> spokenClauses = <String>[];
+      int clausesBeforeChunk2 = 0;
+      final List<String> speechCalls = <String>[];
+      final List<String> httpPaths = <String>[];
+
+      final TestDefaultBinaryMessenger messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('com.chatbot/speech'),
+        (MethodCall call) async {
+          speechCalls.add(call.method);
+          if (call.method == 'isAvailable') return true;
+          if (call.method == 'start') return true;
+          if (call.method == 'stop') return 'Oi, como você está?';
+          return true;
+        },
+      );
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('com.chatbot/speech_events'),
+        (MethodCall call) async => null,
+      );
+
+      final HttpServer srv = await tester.runAsync<HttpServer>(
+        () => HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+      ) as HttpServer;
+      addTearDown(() => srv.close(force: true));
+
+      srv.listen((HttpRequest req) async {
+        httpPaths.add('${req.method} ${req.uri.path}');
+        req.response.persistentConnection = false;
+        if (req.uri.path == '/transcribe') {
+          transcribeCalls++;
+          await req.drain<void>();
+          req.response.statusCode = HttpStatus.ok;
+          req.response.write('{"text":""}');
+        } else if (req.uri.path == '/chat/stream') {
+          await req.drain<void>();
+          req.response.statusCode = HttpStatus.ok;
+          req.response.bufferOutput = false;
+          req.response.headers.set('content-type', 'text/event-stream; charset=utf-8');
+          req.response.write('data: ${jsonEncode(<String, Object?>{'type': 'content', 'delta': 'Tudo ótimo por aqui! '})}\n\n');
+          await req.response.flush();
+          await Zone.root.run(() => Future<void>.delayed(const Duration(milliseconds: 220)));
+          clausesBeforeChunk2 = spokenClauses.length;
+          req.response.write('data: ${jsonEncode(<String, Object?>{'type': 'content', 'delta': 'Pronto para executar o que você mandar.'})}\n\n');
+          req.response.write('data: ${jsonEncode(<String, Object?>{'type': 'done'})}\n\n');
+        } else if (req.uri.path == '/synthesize') {
+          final String body = await utf8.decoder.bind(req).join();
+          final Map<String, dynamic> dec = (jsonDecode(body) as Map).cast<String, dynamic>();
+          spokenClauses.add('${dec['text'] ?? ''}');
+          final List<int> pcm = List<int>.filled(4800, 0);
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.contentType = ContentType.binary;
+          req.response.contentLength = pcm.length;
+          req.response.add(pcm);
+        } else {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.write('{"status":"ok","active":true}');
+        }
+        await req.response.close();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: ChatbotColors.background),
+          home: ChatbotHomeScreen(
+            initialSettings: ChatbotSettings(
+              serverUrl: 'http://127.0.0.1:${srv.port}',
+              voice: 'fem',
+              mode: ChatMode.fast,
+            ),
+            initialHistory: const <ChatConversation>[],
+            autoCheckCloud: false,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 1. Toca no microfone -> inicia nativo 0ms -> toca em ✓ -> texto aparece na hora SEM chamar /transcribe!
+      await tester.tap(find.byTooltip('Ditar pergunta ao vivo'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Confirmar texto ditado'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pumpAndSettle();
+
+      expect(transcribeCalls, 0);
+      expect(find.text('Oi, como você está?'), findsOneWidget, reason: 'speechCalls=$speechCalls');
+      expect(find.byKey(const ValueKey<String>('voice-modality-pill')), findsOneWidget);
+
+      // 2. Envia -> começa a sintetizar já na 1ª frase ("Tudo ótimo por aqui!") antes do fim!
+      await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+      await tester.pump();
+      await tester.runAsync(() async {
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 40));
+          await tester.pump();
+          if (spokenClauses.length >= 2) break;
+        }
+      });
+      await tester.pump(const Duration(milliseconds: 250));
+
+      expect(
+        spokenClauses.length,
+        greaterThanOrEqualTo(2),
+        reason: 'httpPaths=$httpPaths spokenClauses=$spokenClauses beforeChunk2=$clausesBeforeChunk2',
+      );
+      expect(clausesBeforeChunk2, greaterThanOrEqualTo(1));
+      expect(spokenClauses.first, contains('Tudo ótimo por aqui!'));
+      expect(spokenClauses[1], contains('Pronto para executar'));
       ChatbotApiClient.closeSharedClient();
       expect(tester.takeException(), isNull);
     });

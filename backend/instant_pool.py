@@ -428,17 +428,38 @@ async def stream_instant_pool_chat(
                 else:
                     yield {"type": "content", "delta": piece}
 
-    emitted_any = False
-    try:
-        async for ev in _run_model(chosen_model):
-            emitted_any = True
-            yield ev
-    except Exception:
-        if not emitted_any and fallback_model and fallback_model != chosen_model:
-            async for ev in _run_model(fallback_model):
+    emitted_content = False
+    max_attempts = 3 if not voice_mode else 2
+    for attempt in range(max_attempts):
+        attempt_body = body
+        if attempt > 0:
+            # Se o upstream retornou stream vazio (ex: prompt muito longo no ArliAI),
+            # tenta novamente com o MESMO modelo 31B Heretic reduzindo apenas o excesso do contexto web.
+            wc = str(body.get("web_context") or "")
+            if len(wc) > 4200:
+                attempt_body = dict(body)
+                attempt_body["web_context"] = wc[:4200] + "\n[FIM DAS FONTES WEB]"
+            oai_messages = build_openai_messages(attempt_body, voice_mode=voice_mode)
+            await asyncio.sleep(0.25 * attempt)
+
+        got_content_this_try = False
+        try:
+            async for ev in _run_model(chosen_model):
+                if ev.get("type") == "content" and str(ev.get("delta") or ""):
+                    got_content_this_try = True
+                    emitted_content = True
                 yield ev
-        else:
+        except Exception:
+            if not emitted_content and attempt + 1 < max_attempts:
+                continue
+            if not emitted_content and fallback_model and fallback_model != chosen_model:
+                async for ev in _run_model(fallback_model):
+                    yield ev
+                break
             raise
+
+        if got_content_this_try:
+            break
 
     yield {"type": "done"}
 
