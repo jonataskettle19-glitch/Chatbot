@@ -470,7 +470,7 @@ async def _fetch_clean_page_excerpt(client: httpx.AsyncClient, url: str, *, max_
     if not _is_valid_http_url(url) or "news.google.com/rss/" in url:
         return ""
     try:
-        resp = await client.get(url, timeout=2.6)
+        resp = await client.get(url, timeout=1.8)
         if resp.status_code != 200:
             return ""
         ct = (resp.headers.get("content-type") or "").lower()
@@ -538,12 +538,18 @@ async def run_web_research(
 
         ddgs_sources, extra_snippets, other_sources = await _fanout(query, lang)
 
-        # Fallback automático: se a consulta foi restrita demais (<2 fontes), amplia para os 3 termos-chave
+        # Fallback ultra-rápido (sem ddgs): se a consulta foi restrita (<2 fontes), amplia via GNews+Wiki (~0.8s)
         if len(ddgs_sources) + len(other_sources) < 2 and broad_q and broad_q != query:
-            fb_ddgs, fb_snips, fb_other = await _fanout(broad_q, "en" if has_global_en_terms else lang)
-            ddgs_sources.extend(fb_ddgs)
-            extra_snippets.extend(fb_snips)
-            other_sources.extend(fb_other)
+            fb_lang = "en" if has_global_en_terms else lang
+            fb_tasks = [
+                _search_google_news_rss(client, broad_q, lang=fb_lang, limit=4),
+                _search_wikipedia(client, broad_q, lang=fb_lang, limit=2),
+            ]
+            if fb_lang != "pt" and lang == "pt":
+                fb_tasks.append(_search_google_news_rss(client, broad_q, lang="pt", limit=2))
+            for item in await asyncio.gather(*fb_tasks, return_exceptions=True):
+                if isinstance(item, list):
+                    other_sources.extend(item)
 
         # Intercala fontes dando prioridade aos links web diretos + notícias frescas + Wikipedia/HN
         merged: List[WebSource] = []

@@ -212,7 +212,7 @@ def create_render_app(store: Optional[SupabaseStore] = None) -> FastAPI:
                 effective_body = dict(body)
                 if do_web_search and last_user.strip():
                     yield f"data: {json.dumps({'type': 'status', 'delta': 'Pesquisando na web...'}, ensure_ascii=False)}\n\n".encode("utf-8")
-                    research = await run_web_research(last_user, max_results=6, read_pages=3)
+                    research = await run_web_research(last_user, max_results=6, read_pages=2)
                     pub_sources = research.public_sources()
                     if pub_sources:
                         yield f"data: {json.dumps({'type': 'sources', 'query': research.query, 'elapsed_ms': research.elapsed_ms, 'sources': pub_sources}, ensure_ascii=False)}\n\n".encode("utf-8")
