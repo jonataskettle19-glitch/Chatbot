@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Enterprise Local CI/CD Factory v3 — Bare-Metal 8C/12T (Superior ao GitHub Actions, R$ 0,00).
+  Enterprise Local CI/CD Factory v4 — Bare-Metal 8C/12T (Android + Windows 11 + Microsoft Store, R$ 0,00).
   Executa 6 GATES DE QA 100% EM PARALELO:
     1. Secret Scan Gate (zero chaves/tokens/keystores vazados)
     2. Apple HIG Enterprise Gate (OLED, >=44pt, WWDC18/23, Reduce Motion, Haptics, Grabber, Zero Legado)
@@ -8,13 +8,19 @@
     4. Flutter Static Analyzer
     5. Flutter Widget + Touch Robot + Responsive Overflow Tests (320x640@2.0x + 412x915)
     6. Pytest Backend Tests
-  Compila APK (Universal ou ARM64 Galaxy A36) ou AAB Play Store com ofuscacao opcional (--obfuscate),
-  calcula checksum SHA-256 verificavel, encerra Gradle para liberar RAM e publica direto no GitHub Releases.
+  Compila:
+    - Android APK (Universal ou -Arm64 Galaxy A36)
+    - Android Play Store App Bundle (-Aab, opcional -Obfuscate)
+    - Windows 11 Native Release (-Windows -> .exe Impeller + ZIP portatil + SHA-256)
+    - Microsoft Store MSIX (-Msix -> dart run msix:create + SHA-256)
+  Encerra Gradle automaticamente para liberar RAM e publica direto no GitHub Releases (-Publish).
 #>
 param(
   [switch]$FastBuild,
   [switch]$Arm64,
   [switch]$Aab,
+  [switch]$Windows,
+  [switch]$Msix,
   [switch]$Obfuscate,
   [switch]$Publish
 )
@@ -26,7 +32,8 @@ Set-Location $RepoRoot
 # Garante gh, just, uv e ruff no PATH mesmo em shells antigos
 $extraPaths = @(
   "$env:LOCALAPPDATA\Microsoft\WinGet\Links",
-  "$env:APPDATA\Python\Python311\Scripts"
+  "$env:APPDATA\Python\Python311\Scripts",
+  "$env:USERPROFILE\.local\bin"
 )
 foreach ($ep in $extraPaths) {
   if ((Test-Path $ep) -and ($env:Path -notlike "*$ep*")) {
@@ -37,6 +44,9 @@ foreach ($ep in $extraPaths) {
 $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
 $stages = @()
 $artifactPath = ""
+$artifactExt = "apk"
+$artifactContentType = "application/vnd.android.package-archive"
+$artifactSuffix = ""
 
 try {
   if ($Publish) {
@@ -126,13 +136,50 @@ try {
     $obfArgs = @("--obfuscate", "--split-debug-info=build/symbols")
   }
 
-  if ($Aab) {
+  if ($Windows -or $Msix) {
+    if (-not (Test-Path "$RepoRoot\windows")) {
+      throw "Pasta 'windows/' ausente neste projeto. Habilite desktop primeiro com: flutter create --platforms=windows ."
+    }
+    $buildLabel = if ($Msix) { "2. Release Windows 11 + Microsoft Store MSIX" } else { "2. Release Windows 11 Native (Impeller x64)" }
+    if ($Obfuscate) { $buildLabel += " (Ofuscado)" }
+    Write-Host "`n>>> [$buildLabel]" -ForegroundColor Cyan
+    $bSw = [System.Diagnostics.Stopwatch]::StartNew()
+
+    flutter build windows --release --no-pub @obfArgs
+    if ($LASTEXITCODE -ne 0) { throw "flutter build windows failed ($LASTEXITCODE)" }
+
+    $releaseDir = "$RepoRoot\build\windows\x64\runner\Release"
+    if ($Msix) {
+      $hasMsix = Select-String -Path "$RepoRoot\pubspec.yaml" -Pattern '^\s*msix\s*:' -Quiet
+      if (-not $hasMsix) {
+        throw "Pacote 'msix' nao encontrado no pubspec.yaml. Adicione com: flutter pub add --dev msix"
+      }
+      dart run msix:create
+      if ($LASTEXITCODE -ne 0) { throw "dart run msix:create failed ($LASTEXITCODE)" }
+      $msixFile = Get-ChildItem -Path $releaseDir -Filter "*.msix" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+      if (-not $msixFile) { throw "Arquivo .msix nao gerado em $releaseDir" }
+      $artifactPath = $msixFile.FullName
+      $artifactExt = "msix"
+      $artifactSuffix = "-win64"
+      $artifactContentType = "application/octet-stream"
+    } else {
+      $zipPath = "$RepoRoot\build\windows\x64\runner\app-windows-x64.zip"
+      if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+      Compress-Archive -Path "$releaseDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
+      $artifactPath = $zipPath
+      $artifactExt = "zip"
+      $artifactSuffix = "-win64"
+      $artifactContentType = "application/zip"
+    }
+  } elseif ($Aab) {
     $buildLabel = "2. Release Play Store AAB" + $(if ($Obfuscate) { " (Ofuscado)" } else { "" })
     Write-Host "`n>>> [$buildLabel]" -ForegroundColor Cyan
     $bSw = [System.Diagnostics.Stopwatch]::StartNew()
     flutter build appbundle --release --no-pub @obfArgs
     if ($LASTEXITCODE -ne 0) { throw "flutter build appbundle failed ($LASTEXITCODE)" }
     $artifactPath = "$RepoRoot\build\app\outputs\bundle\release\app-release.aab"
+    $artifactExt = "aab"
+    $artifactContentType = "application/octet-stream"
   } elseif ($Arm64) {
     $buildLabel = "2. Release APK ARM64 (Galaxy A36 Turbo)" + $(if ($Obfuscate) { " (Ofuscado)" } else { "" })
     Write-Host "`n>>> [$buildLabel]" -ForegroundColor Cyan
@@ -140,6 +187,8 @@ try {
     flutter build apk --release --no-pub --target-platform android-arm64 @obfArgs
     if ($LASTEXITCODE -ne 0) { throw "flutter build apk failed ($LASTEXITCODE)" }
     $artifactPath = "$RepoRoot\build\app\outputs\flutter-apk\app-release.apk"
+    $artifactExt = "apk"
+    $artifactSuffix = "-arm64"
   } else {
     $buildLabel = "2. Release APK Universal (Todas ABIs)" + $(if ($Obfuscate) { " (Ofuscado)" } else { "" })
     Write-Host "`n>>> [$buildLabel]" -ForegroundColor Cyan
@@ -147,6 +196,7 @@ try {
     flutter build apk --release --no-pub @obfArgs
     if ($LASTEXITCODE -ne 0) { throw "flutter build apk failed ($LASTEXITCODE)" }
     $artifactPath = "$RepoRoot\build\app\outputs\flutter-apk\app-release.apk"
+    $artifactExt = "apk"
   }
 
   $bSw.Stop()
@@ -162,20 +212,26 @@ try {
   if ($Publish) {
     Write-Host "`n>>> [3. Publish GitHub Releases ($0,00 — Zero Actions Minutes)]" -ForegroundColor Cyan
     $pSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $nameLine = Select-String -Path "$RepoRoot\pubspec.yaml" -Pattern '^name:\s*([A-Za-z0-9_\-]+)' | Select-Object -First 1
+    $appName = if ($nameLine) { $nameLine.Matches[0].Groups[1].Value } else { "App" }
     $verLine = Select-String -Path "$RepoRoot\pubspec.yaml" -Pattern '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)' | Select-Object -First 1
     if (-not $verLine) { throw "Versao nao encontrada no pubspec.yaml" }
     $ver = $verLine.Matches[0].Groups[1].Value
     $tag = "v$ver"
-    $ext = if ($Aab) { "aab" } else { "apk" }
-    $suffix = if ($Arm64 -and -not $Aab) { "-arm64" } else { "" }
-    $assetName = "Chatbot-$tag$suffix.$ext"
-    $ctype = if ($Aab) { "application/octet-stream" } else { "application/vnd.android.package-archive" }
+    $assetName = "$appName-$tag$artifactSuffix.$artifactExt"
+    $remoteUrl = (git remote get-url origin).Trim()
+    if ($remoteUrl -match 'github\.com[:/]([^/]+/[^/.]+)') {
+      $repoSlug = $Matches[1]
+    } else {
+      throw "Nao foi possivel identificar owner/repo do git remote origin: $remoteUrl"
+    }
     python -c "
 import subprocess
 from pathlib import Path
 import httpx
 
-repo = 'jonataskettle19-glitch/Chatbot'
+repo = '$repoSlug'
+app_name = '$appName'
 tag = '$tag'
 asset_name = '$assetName'
 sha = '$sha256'
@@ -194,12 +250,12 @@ with httpx.Client(timeout=180.0, follow_redirects=False) as c:
             if a.get('name') == asset_name:
                 c.delete(a['url'], headers=hdr)
     else:
-        cr = c.post(f'https://api.github.com/repos/{repo}/releases', headers=hdr, json={'tag_name': tag, 'name': f'Chatbot {tag}', 'body': f'Enterprise Local CI/CD Factory v3 {tag}\nSHA-256: {sha}', 'draft': False, 'prerelease': False})
+        cr = c.post(f'https://api.github.com/repos/{repo}/releases', headers=hdr, json={'tag_name': tag, 'name': f'{app_name} {tag}', 'body': f'Enterprise Local CI/CD Factory v4 {tag}\nSHA-256: {sha}', 'draft': False, 'prerelease': False})
         cr.raise_for_status()
         rel = cr.json()
     up_url = rel['upload_url'].split('{',1)[0] + f'?name={asset_name}'
     data = art.read_bytes()
-    ur = c.post(up_url, headers={**hdr, 'Content-Type': '$ctype'}, content=data)
+    ur = c.post(up_url, headers={**hdr, 'Content-Type': '$artifactContentType'}, content=data)
     ur.raise_for_status()
     dl = ur.json()['browser_download_url']
     hr = c.head(dl)
@@ -211,7 +267,7 @@ with httpx.Client(timeout=180.0, follow_redirects=False) as c:
     $stages += [PSCustomObject]@{ Stage = "3. Publish GitHub Release"; Seconds = [math]::Round($pSw.Elapsed.TotalSeconds, 1) }
   }
 } finally {
-  if (Test-Path "$RepoRoot\android\gradlew.bat") {
+  if ((-not $Windows) -and (-not $Msix) -and (Test-Path "$RepoRoot\android\gradlew.bat")) {
     Write-Host "`n>>> Liberando RAM (encerrando Gradle Daemon)..." -ForegroundColor DarkGray
     & "$RepoRoot\android\gradlew.bat" --stop | Out-Null
   }
@@ -219,7 +275,7 @@ with httpx.Client(timeout=180.0, follow_redirects=False) as c:
 
 $totalSw.Stop()
 $artInfo = if ($artifactPath) { Get-Item $artifactPath -ErrorAction SilentlyContinue } else { $null }
-Write-Host "`n================ ENTERPRISE LOCAL CI/CD FACTORY v3 ================" -ForegroundColor Yellow
+Write-Host "`n================ ENTERPRISE LOCAL CI/CD FACTORY v4 ================" -ForegroundColor Yellow
 $stages | Format-Table -AutoSize
 if ($artInfo) {
   Write-Host ("ARTEFATO : {0} ({1:N2} MB)" -f $artInfo.FullName, ($artInfo.Length/1MB)) -ForegroundColor Cyan

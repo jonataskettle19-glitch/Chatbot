@@ -1,6 +1,6 @@
 set shell := ["powershell.exe", "-NoLogo", "-Command"]
 
-# Lista todos os comandos da fabrica CI/CD local enterprise v3
+# Lista todos os comandos da fabrica CI/CD local enterprise v4 (Android + Windows 11 + Store)
 default:
     @just --list
 
@@ -30,13 +30,25 @@ apk:
 playstore:
     powershell -ExecutionPolicy Bypass -File ci.ps1 -Aab -Obfuscate
 
-# Pipeline Enterprise completo: 6 Gates QA + APK ARM64 ofuscado + SHA-256 + GitHub Release ($0,00)
+# Compila binario nativo Windows 11 (Impeller x64 .exe + ZIP portatil + SHA-256 + 6 gates QA)
+windows:
+    powershell -ExecutionPolicy Bypass -File ci.ps1 -Windows -Obfuscate
+
+# Compila pacote oficial Microsoft Store (.msix + SHA-256 + 6 gates QA)
+msix:
+    powershell -ExecutionPolicy Bypass -File ci.ps1 -Msix -Obfuscate
+
+# Pipeline Enterprise completo Android ARM64 + GitHub Release ($0,00)
 ship-a36:
     powershell -ExecutionPolicy Bypass -File ci.ps1 -Arm64 -Obfuscate -Publish
 
-# Pipeline Enterprise completo: 6 Gates QA + APK Universal + SHA-256 + GitHub Release ($0,00)
+# Pipeline Enterprise completo Android Universal + GitHub Release ($0,00)
 ship:
     powershell -ExecutionPolicy Bypass -File ci.ps1 -Publish
+
+# Pipeline Enterprise completo Windows 11 + GitHub Release ($0,00)
+ship-windows:
+    powershell -ExecutionPolicy Bypass -File ci.ps1 -Windows -Obfuscate -Publish
 
 # Encerra Gradle Daemon e ADB para liberar RAM imediatamente
 clean-ram:
